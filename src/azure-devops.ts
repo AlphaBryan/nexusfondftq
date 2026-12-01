@@ -11,6 +11,7 @@ const workItemSchema = z.object({
     'System.Title': z.string(),
     'System.State': z.string(),
     'System.WorkItemType': z.string(),
+    'System.ChangedDate': z.string(),
   }),
 });
 const pullRequestSchema = z.object({
@@ -18,11 +19,29 @@ const pullRequestSchema = z.object({
   title: z.string(),
   repository: z.object({ id: z.string(), name: z.string() }),
 });
+const prThreadSchema = z.object({
+  comments: z.array(z.object({ commentType: z.string().optional(), isDeleted: z.boolean().optional() })).default([]),
+});
 type Project = z.infer<typeof projectSchema>;
 
 export interface AzureDashboard {
-  workItems: Array<{ id: number; title: string; state: string; type: string; project: string; url: string }>;
-  pullRequests: Array<{ id: number; title: string; project: string; repository: string; url: string }>;
+  workItems: Array<{
+    id: number;
+    title: string;
+    state: string;
+    type: string;
+    project: string;
+    url: string;
+    changedDate: string;
+  }>;
+  pullRequests: Array<{
+    id: number;
+    title: string;
+    project: string;
+    repository: string;
+    url: string;
+    commentCount: number;
+  }>;
   errors: Array<{ project: string; section: string; message: string }>;
 }
 
@@ -49,6 +68,21 @@ export async function getAzureDashboard(
     const result = schema.safeParse(json);
     if (!result.success) throw new Error('Azure DevOps : reponse inattendue');
     return { data: result.data, response };
+  }
+
+  async function countComments(projectPath: string, repositoryId: string, pullRequestId: number): Promise<number> {
+    try {
+      const threads = await call(
+        `/${projectPath}/_apis/git/repositories/${encodeURIComponent(repositoryId)}/pullRequests/${pullRequestId}/threads?api-version=7.1`,
+        collection(prThreadSchema),
+      );
+      return threads.data.value.reduce(
+        (sum, thread) => sum + (thread.comments ?? []).filter((c) => c.commentType !== 'system' && !c.isDeleted).length,
+        0,
+      );
+    } catch {
+      return 0;
+    }
   }
 
   const identity = await call(
@@ -84,7 +118,11 @@ export async function getAzureDashboard(
           const batch = await call(
             `/${projectPath}/_apis/wit/workitemsbatch?api-version=7.1`,
             collection(workItemSchema),
-            { ids: ids.slice(i, i + 200), fields: ['System.Title', 'System.State', 'System.WorkItemType'], errorPolicy: 'Fail' },
+            {
+              ids: ids.slice(i, i + 200),
+              fields: ['System.Title', 'System.State', 'System.WorkItemType', 'System.ChangedDate'],
+              errorPolicy: 'Fail',
+            },
           );
           items.push(...batch.data.value.map((item) => ({
             id: item.id,
@@ -93,6 +131,7 @@ export async function getAzureDashboard(
             type: item.fields['System.WorkItemType'],
             project: project.name,
             url: `${ORGANIZATION}/${projectPath}/_workitems/edit/${item.id}`,
+            changedDate: item.fields['System.ChangedDate'],
           })));
         }
         return items;
@@ -108,13 +147,17 @@ export async function getAzureDashboard(
             '$skip': String(skip),
           });
           const page = await call(`/${projectPath}/_apis/git/pullrequests?${params}`, collection(pullRequestSchema));
-          items.push(...page.data.value.map((item) => ({
-            id: item.pullRequestId,
-            title: item.title,
-            project: project.name,
-            repository: item.repository.name,
-            url: `${ORGANIZATION}/${projectPath}/_git/${encodeURIComponent(item.repository.id)}/pullrequest/${item.pullRequestId}`,
-          })));
+          const withCounts = await Promise.all(
+            page.data.value.map(async (item) => ({
+              id: item.pullRequestId,
+              title: item.title,
+              project: project.name,
+              repository: item.repository.name,
+              url: `${ORGANIZATION}/${projectPath}/_git/${encodeURIComponent(item.repository.id)}/pullrequest/${item.pullRequestId}`,
+              commentCount: await countComments(projectPath, item.repository.id, item.pullRequestId),
+            })),
+          );
+          items.push(...withCounts);
           if (page.data.value.length < PAGE_SIZE) break;
         }
         return items;

@@ -28,7 +28,13 @@ describe('Azure DevOps dashboard', () => {
         batchSizes.push(body.ids.length);
         expect(body.errorPolicy).toBe('Fail');
         return json({ value: body.ids.map((id) => ({
-          id, fields: { 'System.Title': `Item ${id}`, 'System.State': 'Active', 'System.WorkItemType': 'Task' },
+          id,
+          fields: {
+            'System.Title': `Item ${id}`,
+            'System.State': 'Active',
+            'System.WorkItemType': 'Task',
+            'System.ChangedDate': '2026-11-20T00:00:00Z',
+          },
         })) });
       }
       if (url.pathname.endsWith('/pullrequests')) {
@@ -39,6 +45,14 @@ describe('Azure DevOps dashboard', () => {
           pullRequestId: i + 1, title: `PR ${i + 1}`, repository: { id: 'repo', name: 'Repo' },
         })) });
       }
+      if (url.pathname.includes('/threads')) {
+        return json({
+          value: [
+            { comments: [{ commentType: 'text' }, { commentType: 'system' }, { commentType: 'text', isDeleted: true }] },
+            { comments: [{ commentType: 'text' }] },
+          ],
+        });
+      }
       throw new Error(`Unexpected request: ${url.pathname}`);
     };
 
@@ -48,7 +62,28 @@ describe('Azure DevOps dashboard', () => {
     expect(result.pullRequests).toHaveLength(100);
     expect(result.errors).toEqual([]);
     expect(result.workItems[0]?.url).toBe('https://fstq.visualstudio.com/p1/_workitems/edit/1');
+    expect(result.workItems[0]?.changedDate).toBe('2026-11-20T00:00:00Z');
     expect(result.pullRequests[0]?.url).toBe('https://fstq.visualstudio.com/p1/_git/repo/pullrequest/1');
+    expect(result.pullRequests[0]?.commentCount).toBe(2);
+  });
+
+  it('ignore les threads inaccessibles plutot que de faire echouer tout le tableau de bord', async () => {
+    const fetchMock: typeof fetch = async (input) => {
+      const path = new URL(String(input)).pathname;
+      if (path.endsWith('/connectionData')) return json({ authenticatedUser: { id: userId } });
+      if (path.endsWith('/projects')) return json({ value: [{ id: 'p1', name: 'Projet 1' }] });
+      if (path.endsWith('/wiql')) return json({ workItems: [] });
+      if (path.endsWith('/pullrequests')) {
+        return json({ value: [{ pullRequestId: 1, title: 'PR', repository: { id: 'repo', name: 'Repo' } }] });
+      }
+      if (path.includes('/threads')) return new Response(null, { status: 500 });
+      throw new Error(`Unexpected request: ${path}`);
+    };
+
+    const result = await getAzureDashboard(async () => 'Bearer test-token', fetchMock);
+    expect(result.pullRequests).toHaveLength(1);
+    expect(result.pullRequests[0]?.commentCount).toBe(0);
+    expect(result.errors).toEqual([]);
   });
 
   it('affiche les erreurs par section sans perdre les autres resultats', async () => {
