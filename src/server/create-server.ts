@@ -14,6 +14,13 @@ function vendorDir(packageJsonSubpath: string): string {
 
 export function createServer(deps: RouteDeps): Server {
   const app = express();
+  app.use((req, res, next) => {
+    if (!/^127\.0\.0\.1:\d+$/.test(req.get('host') ?? '')) {
+      res.status(403).send('Accès local uniquement');
+      return;
+    }
+    next();
+  });
   app.use(express.json());
   app.use('/api', createApiRouter(deps));
 

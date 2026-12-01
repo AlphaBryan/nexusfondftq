@@ -2,6 +2,7 @@ import { Router, type Response } from 'express';
 import { buildLocalCommand } from '../actions/build-command.js';
 import { resolveAction } from '../actions/resolve.js';
 import { getAzureDashboard } from '../azure-devops.js';
+import { azureConnection, type AzureConnection } from '../azure-connection.js';
 import type { ActionsFile, FormValues, ResolvedAction } from '../actions/types.js';
 import type { RepoContext } from '../context/types.js';
 import type { PtySessionManager } from './pty-session-manager.js';
@@ -10,6 +11,7 @@ export interface RouteDeps {
   actionsFile: ActionsFile;
   getRepoContext: () => RepoContext;
   sessions: PtySessionManager;
+  azureConnection?: Pick<AzureConnection, 'method' | 'connectCli' | 'connectPat' | 'disconnect'>;
 }
 
 function toMessage(error: unknown): string {
@@ -29,6 +31,7 @@ function resolveRequestedAction(deps: RouteDeps, id: string, res: Response): Res
 
 export function createApiRouter(deps: RouteDeps): Router {
   const router = Router();
+  const connection = deps.azureConnection ?? azureConnection;
 
   router.get('/state', (_req, res) => {
     const repoContext = deps.getRepoContext();
@@ -41,6 +44,43 @@ export function createApiRouter(deps: RouteDeps): Router {
     res.set('Cache-Control', 'no-store');
     try {
       res.json(await getAzureDashboard());
+    } catch (error) {
+      res.status(502).json({ error: toMessage(error) });
+    }
+  });
+
+  router.get('/connections/azure-devops', async (_req, res) => {
+    res.set('Cache-Control', 'no-store');
+    try {
+      res.json({ method: await connection.method() });
+    } catch (error) {
+      res.status(502).json({ error: toMessage(error) });
+    }
+  });
+
+  router.post('/connections/azure-devops', async (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    if (req.hostname !== '127.0.0.1' || req.get('origin') !== `http://${req.get('host')}` || !req.is('application/json')) {
+      res.status(403).json({ error: 'Requête locale invalide.' });
+      return;
+    }
+    const body: unknown = req.body;
+    if (!body || typeof body !== 'object' || !('method' in body)) {
+      res.status(400).json({ error: 'Méthode de connexion invalide.' });
+      return;
+    }
+    try {
+      if (body.method === 'cli') {
+        await connection.connectCli();
+      } else if (body.method === 'pat' && 'token' in body && typeof body.token === 'string') {
+        await connection.connectPat(body.token);
+      } else if (body.method === 'none') {
+        await connection.disconnect();
+      } else {
+        res.status(400).json({ error: 'Méthode de connexion invalide.' });
+        return;
+      }
+      res.json({ method: body.method });
     } catch (error) {
       res.status(502).json({ error: toMessage(error) });
     }

@@ -42,7 +42,7 @@ describe('Azure DevOps dashboard', () => {
       throw new Error(`Unexpected request: ${url.pathname}`);
     };
 
-    const result = await getAzureDashboard(async () => 'test-token', fetchMock);
+    const result = await getAzureDashboard(async () => 'Bearer test-token', fetchMock);
     expect(batchSizes).toEqual([200, 1]);
     expect(result.workItems).toHaveLength(201);
     expect(result.pullRequests).toHaveLength(100);
@@ -63,8 +63,19 @@ describe('Azure DevOps dashboard', () => {
       throw new Error(`Unexpected request: ${path}`);
     };
 
-    const result = await getAzureDashboard(async () => 'test-token', fetchMock);
+    const result = await getAzureDashboard(async () => 'Bearer test-token', fetchMock);
     expect(result.pullRequests).toHaveLength(1);
     expect(result.errors).toEqual([{ project: 'Projet 1', section: 'Elements de travail', message: 'Azure DevOps : erreur HTTP 403' }]);
+  });
+
+  it('transmet la méthode Basic choisie pour un PAT à Azure DevOps', async () => {
+    const fetchMock: typeof fetch = async (input, init) => {
+      expect(init?.headers).toHaveProperty('Authorization', 'Basic test-value');
+      return new URL(String(input)).pathname.endsWith('/connectionData')
+        ? json({ authenticatedUser: { id: userId } })
+        : json({ value: [] });
+    };
+    const result = await getAzureDashboard(async () => 'Basic test-value', fetchMock);
+    expect(result.errors).toEqual([]);
   });
 });

@@ -2,6 +2,7 @@ import { Terminal } from '/vendor/xterm/xterm.mjs';
 import { FitAddon } from '/vendor/xterm-addon-fit/addon-fit.mjs';
 
 const appEl = document.getElementById('app');
+const SHOW_COPILOT_ACTIONS = false;
 
 const state = {
   repoContext: null,
@@ -54,8 +55,16 @@ function findSelectedAction() {
 function renderHome() {
   const ctx = state.repoContext;
   const container = h('div', { class: 'screen' });
-  container.appendChild(h('h1', {}, 'copilot-hub'));
+  container.appendChild(h('header', { class: 'home-header' }, [
+    h('h1', {}, 'copilot-hub'),
+    h('button', { class: 'secondary account-button', 'aria-label': 'Compte et connexions', onclick: renderConnections }, '👤 Connexions'),
+  ]));
   container.appendChild(renderAzureDashboard());
+
+  if (!SHOW_COPILOT_ACTIONS) {
+    renderScreen(container);
+    return;
+  }
 
   if (!ctx.inGitRepo) {
     container.appendChild(
@@ -135,6 +144,79 @@ function renderHome() {
   }
   container.appendChild(list);
   renderScreen(container);
+}
+
+async function renderConnections() {
+  const container = h('div', { class: 'screen' });
+  container.appendChild(h('h1', {}, 'Compte et connexions'));
+  container.appendChild(h('h2', {}, 'Azure DevOps'));
+  container.appendChild(h('p', { class: 'muted' }, 'Organisation : fstq.visualstudio.com'));
+  const status = h('p', { class: 'muted' }, 'Chargement de la connexion…');
+  container.appendChild(status);
+
+  container.appendChild(h('h3', {}, 'Azure CLI'));
+  container.appendChild(h('p', {}, [
+    'Connecte-toi avec ton compte Microsoft dans un terminal : ',
+    h('code', {}, 'az login --allow-no-subscriptions'),
+    ', puis sélectionne cette connexion ici.',
+  ]));
+  const cliButton = h('button', { class: 'secondary', type: 'button' }, 'Utiliser Azure CLI');
+  container.appendChild(cliButton);
+
+  container.appendChild(h('h3', {}, 'Jeton personnel (PAT)'));
+  container.appendChild(h('p', { class: 'muted' }, "Le jeton est conservé dans le coffre sécurisé de cet ordinateur. Il doit avoir les droits de lecture des projets, éléments de travail et dépôts."));
+  const form = h('form', { class: 'action-form' });
+  const token = h('input', { type: 'password', name: 'token', autocomplete: 'off', required: 'true' });
+  form.appendChild(h('label', {}, ['Jeton personnel', token]));
+  const patButton = h('button', { class: 'secondary', type: 'submit' }, 'Enregistrer et vérifier le jeton');
+  form.appendChild(patButton);
+  container.appendChild(form);
+
+  const message = h('p', { 'aria-live': 'polite' });
+  container.appendChild(message);
+  const disconnectButton = h('button', { class: 'secondary', type: 'button' }, 'Déconnecter du hub');
+  container.appendChild(disconnectButton);
+  container.appendChild(h('p', { class: 'muted' }, "La déconnexion retire le jeton du hub, sans déconnecter Azure CLI des autres outils."));
+  container.appendChild(h('div', { class: 'row' }, h('button', { class: 'secondary', onclick: renderHome }, "Retour à l'accueil")));
+  renderScreen(container);
+  for (const button of [cliButton, patButton, disconnectButton]) button.disabled = true;
+
+  const labels = { cli: 'Azure CLI', pat: 'jeton personnel', none: 'aucune' };
+  function showMethod(method) {
+    status.textContent = `Méthode active : ${labels[method]}`;
+  }
+  async function changeConnection(body) {
+    for (const button of [cliButton, patButton, disconnectButton]) button.disabled = true;
+    message.className = 'muted';
+    message.textContent = 'Vérification en cours…';
+    try {
+      const result = await api('/api/connections/azure-devops', { method: 'POST', body });
+      token.value = '';
+      showMethod(result.method);
+      message.textContent = result.method === 'none' ? 'Connexion supprimée du hub.' : 'Connexion vérifiée et enregistrée.';
+    } catch (err) {
+      message.className = 'error';
+      message.textContent = err.message;
+    } finally {
+      for (const button of [cliButton, patButton, disconnectButton]) button.disabled = false;
+    }
+  }
+  cliButton.addEventListener('click', () => changeConnection({ method: 'cli' }));
+  form.addEventListener('submit', (event) => {
+    event.preventDefault();
+    changeConnection({ method: 'pat', token: token.value });
+  });
+  disconnectButton.addEventListener('click', () => changeConnection({ method: 'none' }));
+
+  try {
+    const result = await api('/api/connections/azure-devops');
+    showMethod(result.method);
+  } catch (err) {
+    status.className = 'error';
+    status.textContent = `Impossible de lire la connexion : ${err.message}`;
+  } finally {
+    for (const button of [cliButton, patButton, disconnectButton]) button.disabled = false;
+  }
 }
 
 async function selectAction(id) {

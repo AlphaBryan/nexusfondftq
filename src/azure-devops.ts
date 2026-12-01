@@ -1,8 +1,7 @@
-import { execa } from 'execa';
 import { z } from 'zod';
+import { azureConnection } from './azure-connection.js';
 
 const ORGANIZATION = 'https://fstq.visualstudio.com';
-const RESOURCE = '499b84ac-1321-427f-aa17-267ca6975798';
 const PAGE_SIZE = 100;
 const collection = <T extends z.ZodTypeAny>(item: T) => z.object({ value: z.array(item) });
 const projectSchema = z.object({ id: z.string(), name: z.string() });
@@ -27,29 +26,17 @@ export interface AzureDashboard {
   errors: Array<{ project: string; section: string; message: string }>;
 }
 
-async function getAccessToken(): Promise<string> {
-  try {
-    const result = await execa('az', [
-      'account', 'get-access-token', '--resource', RESOURCE, '--query', 'accessToken', '--output', 'tsv',
-    ], { timeout: 30000 });
-    if (!result.stdout.trim()) throw new Error('Jeton vide');
-    return result.stdout.trim();
-  } catch {
-    throw new Error("Impossible d'obtenir un jeton Azure DevOps. Verifie Azure CLI et connecte-toi avec `az login` au bon tenant.");
-  }
-}
-
 export async function getAzureDashboard(
-  tokenProvider: () => Promise<string> = getAccessToken,
+  authorizationProvider: () => Promise<string> = () => azureConnection.authorization(),
   request: typeof fetch = fetch,
 ): Promise<AzureDashboard> {
-  const token = await tokenProvider();
+  const authorization = await authorizationProvider();
 
   async function call<T>(path: string, schema: z.ZodType<T>, body?: object): Promise<{ data: T; response: Response }> {
     const response = await request(`${ORGANIZATION}${path}`, {
       method: body ? 'POST' : 'GET',
       headers: {
-        Authorization: `Bearer ${token}`,
+        Authorization: authorization,
         Accept: 'application/json',
         ...(body ? { 'Content-Type': 'application/json' } : {}),
       },
