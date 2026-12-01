@@ -55,6 +55,7 @@ function renderHome() {
   const ctx = state.repoContext;
   const container = h('div', { class: 'screen' });
   container.appendChild(h('h1', {}, 'copilot-hub'));
+  container.appendChild(renderAzureDashboard());
 
   if (!ctx.inGitRepo) {
     container.appendChild(
@@ -66,6 +67,50 @@ function renderHome() {
     );
     renderScreen(container);
     return;
+  }
+
+  function renderAzureDashboard() {
+    const section = h('section', { class: 'azure-dashboard' });
+    section.appendChild(h('h2', {}, 'Azure DevOps'));
+    const content = h('div');
+    const button = h('button', { class: 'secondary' }, 'Actualiser');
+    async function loadDashboard() {
+      button.disabled = true;
+      content.className = '';
+      content.textContent = 'Chargement Azure DevOps…';
+      try {
+        const data = await api('/api/azure-devops');
+        content.innerHTML = '';
+        for (const error of data.errors) {
+          content.appendChild(h('p', { class: 'error' }, `${error.project} — ${error.section} : ${error.message}`));
+        }
+        const renderList = (title, items, describe) => {
+          content.appendChild(h('h3', {}, `${title} (${items.length})`));
+          if (items.length === 0) {
+            content.appendChild(h('p', { class: 'muted' }, 'Aucun résultat disponible.'));
+            return;
+          }
+          const list = h('ul', { class: 'azure-list' });
+          for (const item of items) {
+            const link = h('a', { href: item.url, target: '_blank', rel: 'noopener noreferrer' }, `#${item.id} ${item.title}`);
+            list.appendChild(h('li', {}, [link, h('div', { class: 'muted' }, describe(item))]));
+          }
+          content.appendChild(list);
+        };
+        renderList('Éléments de travail attribués', data.workItems, (item) => `${item.project} · ${item.type} · ${item.state}`);
+        renderList('Mes PR ouvertes', data.pullRequests, (item) => `${item.project} · ${item.repository}`);
+      } catch (err) {
+        content.textContent = `Erreur Azure DevOps : ${err.message}`;
+        content.className = 'error';
+      } finally {
+        button.disabled = false;
+      }
+    }
+    button.addEventListener('click', loadDashboard);
+    section.appendChild(button);
+    section.appendChild(content);
+    loadDashboard();
+    return section;
   }
 
   const repoLabel = ctx.remote ? `${ctx.remote.owner}/${ctx.remote.repo}` : '(sans remote origin)';

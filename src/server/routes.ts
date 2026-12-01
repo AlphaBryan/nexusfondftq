@@ -1,6 +1,7 @@
 import { Router, type Response } from 'express';
 import { buildLocalCommand } from '../actions/build-command.js';
 import { resolveAction } from '../actions/resolve.js';
+import { getAzureDashboard } from '../azure-devops.js';
 import type { ActionsFile, FormValues, ResolvedAction } from '../actions/types.js';
 import type { RepoContext } from '../context/types.js';
 import type { PtySessionManager } from './pty-session-manager.js';
@@ -34,6 +35,15 @@ export function createApiRouter(deps: RouteDeps): Router {
     const detectedStacks = repoContext.inGitRepo ? repoContext.detectedStacks : [];
     const resolvedActions = deps.actionsFile.actions.map((raw) => resolveAction(raw, detectedStacks));
     res.json({ repoContext, resolvedActions });
+  });
+
+  router.get('/azure-devops', async (_req, res) => {
+    res.set('Cache-Control', 'no-store');
+    try {
+      res.json(await getAzureDashboard());
+    } catch (error) {
+      res.status(502).json({ error: toMessage(error) });
+    }
   });
 
   router.post('/actions/:id/preview', (req, res) => {

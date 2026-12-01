@@ -31,6 +31,33 @@ h1 {
   margin: 0 0 1rem;
 }
 
+h2 {
+  font-size: 1.1rem;
+}
+
+h3 {
+  font-size: 0.95rem;
+}
+
+a {
+  color: var(--accent);
+}
+
+.azure-dashboard {
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 1rem;
+  margin-bottom: 1.5rem;
+}
+
+.azure-list {
+  padding-left: 1.5rem;
+}
+
+.azure-list li {
+  margin-bottom: 0.75rem;
+}
+
 p {
   line-height: 1.5;
 }
