@@ -1,7 +1,7 @@
 {
   "name": "copilot-hub",
   "version": "0.1.0",
-  "description": "TUI qui transforme un ticket en bouton Copilot CLI, sans prompt a ecrire.",
+  "description": "Dashboard local qui transforme un ticket en bouton Copilot CLI, sans prompt a ecrire.",
   "type": "module",
   "bin": {
     "hub": "./bin/hub.js"
@@ -18,28 +18,33 @@
     "test:watch": "vitest"
   },
   "dependencies": {
+    "@xterm/addon-fit": "^0.11.0",
+    "@xterm/xterm": "^6.0.0",
     "execa": "^9.5.2",
+    "express": "^5.3.0",
     "fast-glob": "^3.3.3",
-    "ink": "^5.1.0",
-    "react": "^18.3.1",
+    "node-pty": "^1.1.0",
+    "open": "^11.0.4",
+    "ws": "^8.23.1",
     "yaml": "^2.6.1",
     "zod": "^3.24.1"
   },
   "devDependencies": {
     "@eslint/js": "^9.17.0",
+    "@types/express": "^5.0.0",
     "@types/node": "^22.10.2",
-    "@types/react": "^18.3.18",
+    "@types/ws": "^8.5.13",
     "@typescript-eslint/eslint-plugin": "^8.19.1",
     "@typescript-eslint/parser": "^8.19.1",
     "eslint": "^9.17.0",
     "eslint-config-prettier": "^9.1.0",
-    "eslint-plugin-react": "^7.37.3",
-    "eslint-plugin-react-hooks": "^5.1.0",
     "globals": "^15.14.0",
-    "ink-testing-library": "^4.0.0",
     "prettier": "^3.4.2",
     "tsx": "^4.19.2",
     "typescript": "^5.7.2",
     "vitest": "^5.1.2"
+  },
+  "allowScripts": {
+    "node-pty@1.1.0": true
   }
 }

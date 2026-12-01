@@ -1,22 +1,19 @@
-import { render, type Instance } from 'ink';
-import React from 'react';
+import open from 'open';
 import { buildLocalCommand } from './actions/build-command.js';
 import { loadActionsFile } from './actions/load.js';
 import { resolveAction } from './actions/resolve.js';
 import type { FormValues } from './actions/types.js';
-import { AppStore } from './app-store.js';
 import { buildRepoContext } from './context/index.js';
 import { ACTIONS_FILE_PATH } from './paths.js';
-import { ExecaLocalRunner } from './runners/local-runner.js';
-import type { TerminalHandoff } from './runners/types.js';
-import { App } from './screens/App.js';
-import { HubContext } from './screens/HubContext.js';
+import { PtySessionManager } from './server/pty-session-manager.js';
+import { createServer } from './server/create-server.js';
 
 interface ParsedArgs {
   printCommandFor?: string;
   description?: string;
   ticket?: string;
   context?: string;
+  noOpen?: boolean;
 }
 
 function parseArgs(argv: string[]): ParsedArgs {
@@ -32,6 +29,8 @@ function parseArgs(argv: string[]): ParsedArgs {
       result.ticket = next();
     } else if (arg === '--context') {
       result.context = next();
+    } else if (arg === '--no-open') {
+      result.noOpen = true;
     }
   }
   return result;
@@ -63,50 +62,33 @@ export async function runPrintCommand(actionId: string, formValues: FormValues, 
   return lines.filter((l) => l.length > 0 || l === '').join('\n');
 }
 
-async function runInteractive(cwd: string): Promise<void> {
+async function runServer(cwd: string, shouldOpenBrowser: boolean): Promise<void> {
   const actionsFile = loadActionsFile(ACTIONS_FILE_PATH);
   const repoContext = await buildRepoContext(cwd, actionsFile.stacks);
-  const detectedStacks = repoContext.inGitRepo ? repoContext.detectedStacks : [];
-  const resolvedActions = actionsFile.actions.map((raw) => resolveAction(raw, detectedStacks));
+  const sessions = new PtySessionManager();
 
-  const store = new AppStore();
-  // Assignee avant tout appel a renderRoot() ; reassignee par resume() a
-  // chaque remount (voir runners/local-runner.ts et le handoff ci-dessous).
-  let instance!: Instance;
+  const server = createServer({
+    actionsFile,
+    getRepoContext: () => repoContext,
+    sessions,
+  });
 
-  function renderRoot(): Instance {
-    return render(
-      React.createElement(
-        HubContext.Provider,
-        {
-          value: {
-            repoContext,
-            resolvedActions,
-            store,
-            localRunner,
-            exit: () => instance.unmount(),
-          },
-        },
-        React.createElement(App),
-      ),
-    );
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const address = server.address();
+  const port = typeof address === 'object' && address ? address.port : 0;
+  const url = `http://127.0.0.1:${port}/`;
+
+  console.log(`copilot-hub est demarre sur ${url} — Ctrl+C pour arreter.`);
+  if (shouldOpenBrowser) {
+    await open(url);
   }
 
-  const handoff: TerminalHandoff = {
-    suspend: async () => {
-      instance.clear();
-      instance.unmount();
-      await instance.waitUntilExit();
-    },
-    resume: () => {
-      instance = renderRoot();
-    },
+  const shutdown = (): void => {
+    sessions.killAll();
+    server.close(() => process.exit(0));
   };
-
-  const localRunner = new ExecaLocalRunner(handoff);
-
-  instance = renderRoot();
-  await instance.waitUntilExit();
+  process.on('SIGINT', shutdown);
+  process.on('SIGTERM', shutdown);
 }
 
 export async function main(argv: string[]): Promise<void> {
@@ -122,14 +104,5 @@ export async function main(argv: string[]): Promise<void> {
     return;
   }
 
-  if (!process.stdin.isTTY) {
-    console.error(
-      "hub doit etre lance depuis un vrai terminal interactif (pas de TTY detecte sur stdin).\n" +
-        'Si tu es dans un script ou une CI, utilise plutot `hub --print-command <action-id>`.',
-    );
-    process.exitCode = 1;
-    return;
-  }
-
-  await runInteractive(process.cwd());
+  await runServer(process.cwd(), !args.noOpen);
 }

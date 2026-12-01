@@ -21,3 +21,4 @@ function findHubRepoRoot(startDir: string): string {
 // sans dependre d'une profondeur de dossier figee.
 export const HUB_REPO_ROOT = findHubRepoRoot(dirname(fileURLToPath(import.meta.url)));
 export const ACTIONS_FILE_PATH = join(HUB_REPO_ROOT, 'hub.actions.yaml');
+export const PUBLIC_DIR = join(HUB_REPO_ROOT, 'public');
