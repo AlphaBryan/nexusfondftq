@@ -1,0 +1,125 @@
+# Source de verite unique de copilot-hub.
+# Ajouter ou modifier un bouton = modifier ce fichier, sans toucher au code.
+# Voir docs/AJOUTER-UNE-ACTION.md pour la procedure.
+
+stacks:
+  npm:
+    markers: ['package.json']
+  dotnet:
+    markers: ['*.csproj', '*.sln']
+  maven:
+    markers: ['pom.xml']
+
+actions:
+  - id: bug
+    label: '🐛 Bug'
+    description: 'Reproduire, corriger et tester un bug'
+    agent: bug-fixer
+    modes: [local, cloud]
+    fields:
+      - { name: ticket, label: 'Ticket (optionnel)', required: false }
+      - { name: description, label: 'Decris le bug', required: true, multiline: true }
+      - { name: context, label: 'Contexte additionnel (optionnel)', required: false, multiline: true }
+    allowTools:
+      - write
+      - 'shell(git diff)'
+      - 'shell(git status)'
+      - 'shell(git log)'
+      - 'shell(git add)'
+      - 'shell(git commit)'
+      - 'shell(git checkout)'
+    stackOverrides:
+      npm:
+        allowTools: ['shell(npm:*)', 'shell(npx:*)']
+      dotnet:
+        allowTools: ['shell(dotnet:*)']
+      maven:
+        allowTools: ['shell(mvn:*)']
+    prompt: |
+      Ticket {{ticket}} dans {{repo}} (branche {{branch}}).
+      Utilise la skill bug-triage : reproduis le probleme, ecris un test qui
+      echoue, corrige, verifie, puis resume le changement pour la PR.
+      Probleme : {{description}}
+      Contexte additionnel : {{context}}
+
+  - id: feature
+    label: '✨ Feature'
+    description: 'Clarifier, planifier et implementer une fonctionnalite'
+    agent: feature-builder
+    modes: [local, cloud]
+    fields:
+      - { name: ticket, label: 'Ticket (optionnel)', required: false }
+      - { name: description, label: 'Decris la fonctionnalite', required: true, multiline: true }
+      - { name: context, label: 'Contexte additionnel (optionnel)', required: false, multiline: true }
+    allowTools:
+      - write
+      - 'shell(git diff)'
+      - 'shell(git status)'
+      - 'shell(git log)'
+      - 'shell(git add)'
+      - 'shell(git commit)'
+      - 'shell(git checkout)'
+    stackOverrides:
+      npm:
+        allowTools: ['shell(npm:*)', 'shell(npx:*)']
+      dotnet:
+        allowTools: ['shell(dotnet:*)']
+      maven:
+        allowTools: ['shell(mvn:*)']
+    prompt: |
+      Ticket {{ticket}} dans {{repo}} (branche {{branch}}).
+      Utilise la skill feature-delivery : clarifie les criteres d'acceptation,
+      propose un plan, implemente par petites etapes, ajoute des tests, puis
+      resume le changement pour la PR.
+      Fonctionnalite demandee : {{description}}
+      Contexte additionnel : {{context}}
+
+  - id: task
+    label: '🔧 Task'
+    description: 'Tache technique : dependances, refactor, config'
+    agent: task-chore
+    modes: [local, cloud]
+    fields:
+      - { name: ticket, label: 'Ticket (optionnel)', required: false }
+      - { name: description, label: 'Decris la tache', required: true, multiline: true }
+      - { name: context, label: 'Contexte additionnel (optionnel)', required: false, multiline: true }
+    allowTools:
+      - write
+      - 'shell(git diff)'
+      - 'shell(git status)'
+      - 'shell(git log)'
+      - 'shell(git add)'
+      - 'shell(git commit)'
+      - 'shell(git checkout)'
+    stackOverrides:
+      npm:
+        allowTools: ['shell(npm:*)', 'shell(npx:*)']
+      dotnet:
+        allowTools: ['shell(dotnet:*)']
+      maven:
+        allowTools: ['shell(mvn:*)']
+    prompt: |
+      Ticket {{ticket}} dans {{repo}} (branche {{branch}}).
+      Utilise la skill task-chore : fais la tache technique demandee, puis
+      verifie que le build et les tests passent toujours.
+      Tache : {{description}}
+      Contexte additionnel : {{context}}
+
+  - id: review
+    label: '🔍 Review ma branche'
+    description: 'Revue en lecture seule de la branche courante vs la branche par defaut'
+    agent: reviewer
+    modes: [local]
+    fields: []
+    # Volontairement PAS shell(git:*) : cette wildcard matche aussi
+    # "git push"/"git reset"/"git commit". Voir docs/VERIFICATIONS.md section 3.
+    allowTools:
+      - 'shell(git diff)'
+      - 'shell(git log)'
+      - 'shell(git show)'
+      - 'shell(git status)'
+    stackOverrides: {}
+    prompt: |
+      Revue en lecture seule des changements de la branche {{branch}} dans
+      {{repo}}, par rapport a la branche par defaut. N'effectue aucune
+      modification de fichier. Resume les risques et suggestions.

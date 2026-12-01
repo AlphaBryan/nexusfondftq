@@ -1,0 +1,23 @@
+import { existsSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import { dirname, join } from 'node:path';
+
+function findHubRepoRoot(startDir: string): string {
+  let dir = startDir;
+  for (let i = 0; i < 6; i++) {
+    if (existsSync(join(dir, 'hub.actions.yaml'))) {
+      return dir;
+    }
+    const parent = dirname(dir);
+    if (parent === dir) {
+      break;
+    }
+    dir = parent;
+  }
+  throw new Error(`hub.actions.yaml introuvable en remontant depuis ${startDir}`);
+}
+
+// Marche que ce module tourne depuis src/ (dev, tsx) ou dist/src/ (build),
+// sans dependre d'une profondeur de dossier figee.
+export const HUB_REPO_ROOT = findHubRepoRoot(dirname(fileURLToPath(import.meta.url)));
+export const ACTIONS_FILE_PATH = join(HUB_REPO_ROOT, 'hub.actions.yaml');

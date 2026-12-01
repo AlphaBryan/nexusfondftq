@@ -1,0 +1,29 @@
+// Vitest Snapshot v1, https://vitest.dev/guide/snapshot.html
+
+exports[`garde-fou: aucune commande generee ne contient jamais --allow-all/--yolo > snapshot des argv generes pour "bug" sans stack detectee 1`] = `
+[
+  "-i",
+  "Ticket  dans acme/widgets (branche feature/x).
+Utilise la skill bug-triage : reproduis le probleme, ecris un test qui
+echoue, corrige, verifie, puis resume le changement pour la PR.
+Probleme : texte de test
+Contexte additionnel : 
+",
+  "--agent",
+  "bug-fixer",
+  "--allow-tool",
+  "write",
+  "--allow-tool",
+  "shell(git diff)",
+  "--allow-tool",
+  "shell(git status)",
+  "--allow-tool",
+  "shell(git log)",
+  "--allow-tool",
+  "shell(git add)",
+  "--allow-tool",
+  "shell(git commit)",
+  "--allow-tool",
+  "shell(git checkout)",
+]
+`;
