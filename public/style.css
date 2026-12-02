@@ -1111,6 +1111,7 @@ pre.command {
 
 .copilot-heading h2 {
   margin: 0;
+  font-weight: 700;
 }
 
 .copilot-heading .row,
@@ -1178,14 +1179,52 @@ pre.command {
   overflow-wrap: anywhere;
 }
 
-.copilot-partial {
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
-  font: inherit;
+.copilot-summary-table {
+  width: 100%;
+  max-width: 520px;
+  margin: 18px 0 12px;
+  border-collapse: collapse;
+  font-variant-numeric: tabular-nums;
 }
-
-.copilot-settings-link {
+.copilot-summary-table caption {
+  text-align: left;
+  color: var(--text-dim);
+  margin-bottom: 10px;
+  font-size: var(--text-xs);
+}
+.copilot-summary-table th,
+.copilot-summary-table td {
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--border);
+  text-align: left;
+}
+.copilot-summary-table tbody th {
+  font-weight: 400;
+}
+.copilot-summary-table th:last-child,
+.copilot-summary-table td:last-child {
+  text-align: right;
+  white-space: nowrap;
+}
+.copilot-summary-table tfoot {
+  font-weight: 700;
+  background: var(--raised);
+}
+.copilot-summary-details {
   margin-top: 12px;
+}
+.copilot-summary-details > summary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: fit-content;
+  min-height: 44px;
+  cursor: pointer;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.copilot-summary-details > summary svg {
+  flex: none;
 }
 
 .copilot-console {

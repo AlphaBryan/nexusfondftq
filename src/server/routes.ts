@@ -329,26 +329,27 @@ export function createApiRouter(deps: RouteDeps): Router {
     next();
   });
 
-  router.get('/copilot/workitems/:id', (req, res) => {
-    res.json({ job: copilot.get(Number(req.params.id)) });
-  });
-
-  router.post('/copilot/workitems/:id', (req, res) => {
-    const id = Number(req.params.id);
-    try {
-      res.status(202).json({ job: copilot.start(id, async () => (await loadAnalysis(id)).context) });
-    } catch (error) {
-      res.status(409).json({ error: toMessage(error) });
-    }
-  });
-
-  router.post('/copilot/workitems/:id/cancel', async (req, res) => {
-    try {
-      res.json({ job: await copilot.cancel(Number(req.params.id)) });
-    } catch (error) {
-      res.status(502).json({ error: `Impossible d’annuler l’estimation : ${toMessage(error)}` });
-    }
-  });
+  for (const kind of ['estimation', 'validation'] as const) {
+    const path = `/copilot/workitems/:id${kind === 'validation' ? '/validation' : ''}`;
+    router.get(path, (req, res) => {
+      res.json({ job: copilot.get(Number(req.params.id), kind) });
+    });
+    router.post(path, (req, res) => {
+      const id = Number(req.params.id);
+      try {
+        res.status(202).json({ job: copilot.start(id, async () => (await loadAnalysis(id)).context, kind) });
+      } catch (error) {
+        res.status(409).json({ error: toMessage(error) });
+      }
+    });
+    router.post<{ id: string }>(`${path}/cancel`, async (req, res) => {
+      try {
+        res.json({ job: await copilot.cancel(Number(req.params.id), kind) });
+      } catch (error) {
+        res.status(502).json({ error: `Impossible d’annuler ${kind === 'validation' ? 'la validation' : 'l’estimation'} : ${toMessage(error)}` });
+      }
+    });
+  }
 
   router.post('/actions/:id/preview', (req, res) => {
     const action = resolveRequestedAction(deps, req.params.id, res);

@@ -347,7 +347,7 @@ describe('navigation du tableau de bord', () => {
     const terminalDispose = vi.fn();
     const clearInterval = vi.fn();
     const fetchMock = vi.fn<typeof fetch>((input) => Promise.resolve(response(
-      String(input).includes('/api/copilot/') ? { job: running }
+      String(input).includes('/validation') ? { job: null } : String(input).includes('/api/copilot/') ? { job: running }
         : String(input).includes('/analysis') ? { sources: [], wikis: [], warnings: [] } : dashboard,
     )));
     const ui = app(fetchMock, undefined, new Map([['nexus-fondftq:copilot-terminal', 'true']]), {
@@ -357,11 +357,104 @@ describe('navigation du tableau de bord', () => {
     await vi.waitFor(() => expect(namedButton(ui.root, 'Estimation en cours…').disabled).toBe(true));
     expect(terminalWrite).toHaveBeenCalledWith(expect.stringContaining('Réponse progressive'));
     ui.navigate('overview');
-    expect(terminalDispose).toHaveBeenCalledOnce();
+    expect(terminalDispose).toHaveBeenCalledTimes(2);
     expect(clearInterval).toHaveBeenCalledOnce();
     await ui.openAnalysis(1);
     await vi.waitFor(() => expect(namedButton(ui.root, 'Estimation en cours…').disabled).toBe(true));
     expect(fetchMock.mock.calls.filter(([, options]) => options?.method === 'POST')).toHaveLength(0);
+    ui.navigate('overview');
+  });
+
+  it.each([true, false])('affiche le résumé d’estimation et garde les explications repliées (estimable : %s)', async (canEstimate) => {
+    const estimate = {
+      canEstimate,
+      steps: canEstimate ? [
+        { label: 'Développement', minimumHours: 8, maximumHours: 14 },
+        { label: 'Tests', minimumHours: 4, maximumHours: 8 },
+        { label: 'Validation', minimumHours: 2, maximumHours: 4 },
+      ] : [],
+      totalMinimumHours: canEstimate ? 14 : 0, totalMaximumHours: canEstimate ? 26 : 0, detailsHtml: '<p>Hypothèses détaillées.</p>',
+    };
+    const job = { id: 'estimate', status: 'completed', output: 'Résumé', html: '<p>Rapport complet.</p>', log: [], estimate };
+    const ui = app(async (input) => response(String(input).includes('/validation') ? { job: null }
+      : String(input).includes('/api/copilot/') ? { job } : { sources: [], wikis: [], warnings: [] }));
+    await ui.openAnalysis(1);
+    await vi.waitFor(() => expect(find(ui.root, (element) => element.className === 'copilot-estimate-summary')).toBeDefined());
+    const details = find(ui.root, (element) => element.className.includes('copilot-estimate-details'))!;
+    expect(details.tag).toBe('details');
+    expect(details.attributes.open).toBeUndefined();
+    expect(find(details, (element) => element.textContent === 'Hypothèses et explications')).toBeDefined();
+    const table = find(ui.root, (element) => element.tag === 'table');
+    if (canEstimate) {
+      expect(find(table!, (element) => element.tag === 'tfoot')).toBeDefined();
+      expect(find(table!, (element) => element.textContent === '14 – 26 h')).toBeDefined();
+    } else {
+      expect(table).toBeUndefined();
+      expect(find(ui.root, (element) => element.textContent === 'Contexte insuffisant pour proposer une fourchette fiable.')).toBeDefined();
+    }
+  });
+
+  it.each([[2, 3], [0, 0]])('affiche la synthèse, les compteurs %s/%s et les détails de relecture fermés', async (inconsistencyCount, gapCount) => {
+    const job = {
+      id: 'validation', status: 'completed', output: 'Relecture', html: '<p>Rapport complet.</p>', log: [],
+      review: {
+        summary: 'Une clarification est nécessaire.',
+        inconsistencyCount, gapCount, bugCount: null, detailsHtml: '<p>Questions détaillées.</p>',
+      },
+    };
+    const ui = app(async (input) => response(String(input).endsWith('/validation') ? { job }
+      : String(input).includes('/api/copilot/') ? { job: null } : { sources: [], wikis: [], warnings: [] }));
+    await ui.openAnalysis(1);
+    await vi.waitFor(() => expect(find(ui.root, (element) => element.className === 'copilot-review-summary')).toBeDefined());
+    const summary = find(ui.root, (element) => element.className === 'copilot-review-summary')!;
+    expect(summary.children[1]?.children[0]?.textContent).toBe('Une clarification est nécessaire.');
+    const rows = find(summary, (element) => element.tag === 'tbody')!.children;
+    expect(rows.map((row) => row.children.map((cell) => cell.children[0]?.textContent))).toEqual([
+      ['Incohérences', String(inconsistencyCount)], ['Trous et cas manquants', String(gapCount)], ['Bugs', 'Non vérifiés'],
+    ]);
+    const details = find(summary, (element) => element.tag === 'details')!;
+    expect(details.attributes.open).toBeUndefined();
+    expect(find(details, (element) => element.textContent === 'Détails et points à confirmer')).toBeDefined();
+  });
+
+  it('lance la validation uniquement sur clic et garde son suivi séparé de l’estimation', async () => {
+    const pending = deferred<Response>();
+    let validation: object | null = null;
+    const timers: Array<{ run: () => void; delay: number }> = [];
+    const estimate = {
+      id: 'estimate', status: 'completed', output: 'Estimation conservée', html: '', log: [],
+      estimate: { canEstimate: true, steps: [{ label: 'Développement', minimumHours: 8, maximumHours: 14 }],
+        totalMinimumHours: 8, totalMaximumHours: 14, detailsHtml: '<p>Hypothèses.</p>' },
+    };
+    const fetchMock = vi.fn<typeof fetch>((input, options) => {
+      if (String(input).endsWith('/validation')) return options?.method === 'POST' ? pending.promise : Promise.resolve(response({ job: validation }));
+      return Promise.resolve(response(String(input).includes('/api/copilot/') ? { job: estimate }
+        : String(input).includes('/analysis') ? { sources: [], wikis: [], warnings: [] } : dashboard));
+    });
+    const ui = app(fetchMock, undefined, undefined, {
+      setInterval: (run, delay) => { timers.push({ run, delay }); return timers.length; },
+    });
+    await ui.openAnalysis(1);
+    await vi.waitFor(() => expect(namedButton(ui.root, 'Valider l’analyse').disabled).toBe(false));
+    expect(fetchMock.mock.calls.some(([, options]) => options?.method === 'POST')).toBe(false);
+    const click = namedButton(ui.root, 'Valider l’analyse').listeners.click!;
+    const launched = click();
+    await click();
+    expect(fetchMock.mock.calls.filter(([, options]) => options?.method === 'POST')).toHaveLength(1);
+    expect(fetchMock.mock.calls.find(([, options]) => options?.method === 'POST')![0]).toBe('/api/copilot/workitems/1/validation');
+    validation = { id: 'validation', status: 'running', output: '{"summary":"Réponse incomplète', html: '', log: [] };
+    pending.resolve(response({ job: validation }));
+    await launched;
+    expect(namedButton(ui.root, 'Validation en cours…').disabled).toBe(true);
+    expect(namedButton(ui.root, 'Annuler la validation').hidden).toBe(false);
+    expect(namedButton(ui.root, 'Relancer l’estimation').disabled).toBe(false);
+    expect(find(ui.root, (element) => element.tag === 'pre')).toBeUndefined();
+    expect(timers).toHaveLength(1);
+    validation = { ...validation, status: 'completed', output: 'Points à confirmer', html: '<p>Points à confirmer.</p>' };
+    timers[0]!.run();
+    await vi.waitFor(() => expect(namedButton(ui.root, 'Relancer la validation').disabled).toBe(false));
+    expect(find(ui.root, (element) => element.tag === 'table')).toBeDefined();
+    expect(find(ui.root, (element) => element.textContent === 'Relecture documentaire terminée · Les remarques restent à confirmer.')).toBeDefined();
     ui.navigate('overview');
   });
 
@@ -375,7 +468,8 @@ describe('navigation du tableau de bord', () => {
     await ui.openAnalysis(1);
     await vi.waitFor(() => expect(namedButton(ui.root, 'Estimer avec Copilot').disabled).toBe(false));
     expect(find(ui.root, (element) => element.textContent === 'Copilot n’est pas connecté.')).toBeDefined();
-    expect(namedButton(ui.root, 'Configurer Copilot et le terminal')).toBeDefined();
+    expect(namedButton(ui.root, 'Configurer Copilot et le terminal')).toBeUndefined();
+    expect(find(ui.root, (element) => element.attributes['aria-label'] === 'Connexions')).toBeDefined();
   });
 
   it('montre le compte Copilot dans Connexions et mémorise la préférence du terminal', async () => {

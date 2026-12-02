@@ -88,6 +88,7 @@ const ICONS = {
   calendar: '<rect x="3" y="4.5" width="14" height="12.5" rx="1.5"/><path d="M6.5 2.5v4M13.5 2.5v4M3 8h14M6.5 11h2M11.5 11h2M6.5 14h2"/>',
   refresh: '<path d="M16.5 7A7 7 0 1 0 17 12M16.5 2.5V7H12"/>',
   check: '<circle cx="10" cy="10" r="7.5"/><path d="m6.5 10 2.5 2.5 4.5-5"/>',
+  info: '<circle cx="10" cy="10" r="7.5"/><path d="M10 9v5M10 6v.2"/>',
 };
 
 function icon(name, { filled = false, size = 18 } = {}) {
@@ -373,8 +374,8 @@ async function openAnalysis(id, returnNav = state.activeNav, refresh = false) {
     disposeCopilotView?.();
     disposeCopilotView = null;
     body.innerHTML = '';
-    body.appendChild(h('p', { class: 'muted' }, 'Lecture seule · Copilot reçoit du contenu uniquement si tu lances une estimation.'));
-    body.appendChild(renderCopilotEstimate(id));
+    body.appendChild(h('p', { class: 'muted' }, 'Lecture seule · Ces actions transmettent le contenu à Copilot uniquement sur ton clic.'));
+    body.appendChild(renderCopilotActions(id));
     for (const warning of context.warnings) body.appendChild(h('p', { class: 'error', role: 'alert' }, warning));
     const layout = h('div', { class: 'analysis-layout' });
     const sources = h('aside', { class: 'analysis-sources', 'aria-label': 'Sources de l’analyse' }, h('h2', {}, 'Sources'));
@@ -440,7 +441,7 @@ async function openAnalysis(id, returnNav = state.activeNav, refresh = false) {
   }
 }
 
-// ---------- estimation Copilot ----------
+// ---------- actions documentaires Copilot ----------
 
 function showCopilotTerminal() {
   try {
@@ -451,7 +452,66 @@ function showCopilotTerminal() {
   }
 }
 
-function renderCopilotEstimate(id) {
+function renderCopilotActions(id) {
+  const views = ['estimation', 'validation'].map((kind) => renderCopilotAction(id, kind));
+  disposeCopilotView = () => { for (const view of views) view.dispose(); };
+  return h('div', { class: 'copilot-actions' }, views.map((view) => view.panel));
+}
+
+function renderEstimateSummary(estimate) {
+  const range = (minimum, maximum) => `${minimum.toLocaleString('fr-CA')} – ${maximum.toLocaleString('fr-CA')} h`;
+  const summary = h('div', { class: 'copilot-estimate-summary' });
+  if (estimate.canEstimate) {
+    summary.appendChild(h('table', { class: 'copilot-summary-table copilot-estimate-table' }, [
+      h('caption', {}, 'Estimation en heures de travail'),
+      h('thead', {}, h('tr', {}, [
+        h('th', { scope: 'col' }, 'Étape'), h('th', { scope: 'col' }, 'Fourchette'),
+      ])),
+      h('tbody', {}, estimate.steps.map((step) => h('tr', {}, [
+        h('th', { scope: 'row' }, step.label), h('td', {}, range(step.minimumHours, step.maximumHours)),
+      ]))),
+      h('tfoot', {}, h('tr', {}, [
+        h('th', { scope: 'row' }, 'Total'), h('td', {}, range(estimate.totalMinimumHours, estimate.totalMaximumHours)),
+      ])),
+    ]));
+  } else summary.appendChild(h('p', { class: 'muted' }, 'Contexte insuffisant pour proposer une fourchette fiable.'));
+  summary.appendChild(h('details', { class: 'copilot-summary-details copilot-estimate-details' }, [
+    h('summary', {}, [icon('info', { size: 16 }), 'Hypothèses et explications']),
+    renderAnalysisHtml(estimate.detailsHtml, 'https://fstq.visualstudio.com', []),
+  ]));
+  return summary;
+}
+
+function renderReviewSummary(review) {
+  return h('div', { class: 'copilot-review-summary' }, [
+    h('h3', {}, 'Synthèse'),
+    h('p', {}, review.summary),
+    h('table', { class: 'copilot-summary-table copilot-review-table' }, [
+      h('caption', {}, 'Points relevés dans les documents fournis'),
+      h('thead', {}, h('tr', {}, [
+        h('th', { scope: 'col' }, 'Catégorie'), h('th', { scope: 'col' }, 'Nombre'),
+      ])),
+      h('tbody', {}, [
+        ['Incohérences', review.inconsistencyCount.toLocaleString('fr-CA')],
+        ['Trous et cas manquants', review.gapCount.toLocaleString('fr-CA')],
+        ['Bugs', 'Non vérifiés'],
+      ].map(([label, count]) => h('tr', {}, [
+        h('th', { scope: 'row' }, label), h('td', {}, count),
+      ]))),
+    ]),
+    h('p', { class: 'muted' }, 'La recherche de bugs techniques viendra plus tard. Aucun point relevé ne signifie pas que l’analyse est sans erreur.'),
+    h('details', { class: 'copilot-summary-details copilot-review-details' }, [
+      h('summary', {}, [icon('info', { size: 16 }), 'Détails et points à confirmer']),
+      renderAnalysisHtml(review.detailsHtml, 'https://fstq.visualstudio.com', []),
+    ]),
+  ]);
+}
+
+function renderCopilotAction(id, kind) {
+  const validation = kind === 'validation';
+  const name = validation ? 'validation' : 'estimation';
+  const actionLabel = validation ? 'Valider l’analyse' : 'Estimer avec Copilot';
+  const endpoint = `/api/copilot/workitems/${id}${validation ? '/validation' : ''}`;
   let disposed = false;
   let job = null;
   let busy = false;
@@ -463,28 +523,29 @@ function renderCopilotEstimate(id) {
   let term = null;
   let fit = null;
   let transcript = '';
-  const status = h('p', { class: 'muted', role: 'status', 'aria-live': 'polite' }, 'Vérification des estimations précédentes…');
+  const status = h('p', { class: 'muted', role: 'status', 'aria-live': 'polite' }, `Vérification des résultats de ${name}…`);
   const output = h('div', { class: 'copilot-result' });
-  const start = h('button', { type: 'button', class: 'icon-button refresh-button' }, [icon('refresh', { size: 15 }), 'Estimer avec Copilot']);
-  const cancel = h('button', { type: 'button' }, 'Annuler l’estimation');
+  const start = h('button', { type: 'button', class: 'icon-button refresh-button' }, [icon('refresh', { size: 15 }), actionLabel]);
+  const cancel = h('button', { type: 'button' }, `Annuler ${validation ? 'la validation' : 'l’estimation'}`);
   cancel.hidden = true;
   start.disabled = true;
   const retry = h('button', { type: 'button', onclick: () => refresh() }, 'Réessayer le suivi');
   retry.hidden = true;
-  const panel = h('section', { class: 'copilot-panel', 'aria-labelledby': 'copilot-heading' }, [
+  const panel = h('section', { class: 'copilot-panel', 'aria-labelledby': `copilot-${kind}-heading` }, [
     h('div', { class: 'copilot-heading' }, [
-      h('h2', { id: 'copilot-heading' }, 'Estimation Copilot'),
+      h('h2', { id: `copilot-${kind}-heading` }, validation ? 'Relecture de l’analyse' : 'Estimation'),
       h('div', { class: 'row' }, [start, cancel]),
     ]),
-    h('p', { class: 'muted' }, 'Fourchette en heures, étapes et hypothèses. Le texte des descriptions, des wikis liés et les surlignages seront transmis à Copilot sur ton clic. Images exclues ; aucun accès au code ni aux commandes.'),
+    h('p', { class: 'muted' }, validation
+      ? 'Repère les incohérences, cas manquants et points à confirmer avec l’analyste. Le texte et les surlignages sont transmis sur ton clic ; ni le code ni les images ne sont vérifiés.'
+      : 'Fourchette en heures de travail, avec les explications à la demande. Le texte et les surlignages sont transmis sur ton clic ; images exclues, aucun accès au code ni aux commandes.'),
     status, output, retry,
-    h('button', { type: 'button', class: 'copilot-settings-link', onclick: () => navigate('connexions') }, 'Configurer Copilot et le terminal'),
   ]);
   if (showCopilotTerminal()) {
-    const terminalEl = h('div', { class: 'copilot-terminal', 'aria-label': 'Terminal de l’estimation Copilot, lecture seule' });
+    const terminalEl = h('div', { class: 'copilot-terminal', 'aria-label': `Terminal de ${name} Copilot, lecture seule` });
     const consoleDetails = h('details', { class: 'copilot-console', open: '' }, [
       h('summary', {}, 'Terminal d’exécution · lecture seule'),
-      h('p', { class: 'muted' }, 'Suit la même estimation en arrière-plan, sans lancer une deuxième session.'),
+      h('p', { class: 'muted' }, 'Suit le même traitement en arrière-plan, sans lancer une deuxième session.'),
       terminalEl,
     ]);
     consoleDetails.addEventListener('toggle', fitTerminal);
@@ -510,22 +571,24 @@ function renderCopilotEstimate(id) {
     start.setAttribute('aria-busy', String(busy || running));
     start.innerHTML = '';
     start.appendChild(icon('refresh', { size: 15 }));
-    start.appendChild(document.createTextNode(running ? 'Estimation en cours…' : busy ? 'Lancement…' : job?.status === 'completed' ? 'Relancer l’estimation' : 'Estimer avec Copilot'));
+    start.appendChild(document.createTextNode(running ? validation ? 'Validation en cours…' : 'Estimation en cours…'
+      : busy ? 'Lancement…' : job?.status === 'completed' ? validation ? 'Relancer la validation' : 'Relancer l’estimation' : actionLabel));
     cancel.hidden = !running;
     cancel.disabled = busy;
     cancel.setAttribute('aria-busy', String(busy));
-    cancel.textContent = busy ? 'Annulation…' : 'Annuler l’estimation';
+    cancel.textContent = busy ? 'Annulation…' : `Annuler ${validation ? 'la validation' : 'l’estimation'}`;
     if (job) {
       status.className = job.status === 'failed' ? 'error' : 'muted';
       status.setAttribute('role', job.status === 'failed' ? 'alert' : 'status');
-      status.textContent = running ? 'Estimation en arrière-plan… Tu peux changer de page et revenir ici.'
-        : job.status === 'completed' ? 'Estimation indicative terminée · À valider par le développeur.'
+      status.textContent = running ? `${validation ? 'Validation' : 'Estimation'} en arrière-plan… Tu peux changer de page et revenir ici.`
+        : job.status === 'completed' ? validation ? 'Relecture documentaire terminée · Les remarques restent à confirmer.' : 'Estimation indicative terminée · À valider par le développeur.'
           : job.error;
       const currentOutput = `${job.status}:${job.output}`;
       if (currentOutput !== lastOutput) {
         output.innerHTML = '';
-        if (job.status === 'completed' && job.html) output.appendChild(renderAnalysisHtml(job.html, 'https://fstq.visualstudio.com', []));
-        else if (job.output) output.appendChild(h('pre', { class: 'copilot-partial' }, job.output));
+        if (!validation && job.status === 'completed' && job.estimate) output.appendChild(renderEstimateSummary(job.estimate));
+        else if (validation && job.status === 'completed' && job.review) output.appendChild(renderReviewSummary(job.review));
+        else if (job.status === 'completed' && job.html) output.appendChild(renderAnalysisHtml(job.html, 'https://fstq.visualstudio.com', []));
         lastOutput = currentOutput;
       }
       if (term) {
@@ -536,7 +599,7 @@ function renderCopilotEstimate(id) {
         transcript = next;
       }
     } else if (!loading) {
-      status.textContent = 'Aucune estimation lancée. Le résultat restera disponible ici pendant cette session du hub.';
+      status.textContent = `Aucune ${name} lancée. Le résultat restera disponible ici pendant cette session du hub.`;
     }
     if (running && polling === null) polling = window.setInterval(() => { if (!pending) refresh(); }, 1000);
     if (!running) stopPolling();
@@ -554,7 +617,7 @@ function renderCopilotEstimate(id) {
     const request = revision;
     pending = true;
     try {
-      const data = await api(`/api/copilot/workitems/${id}`);
+      const data = await api(endpoint);
       if (disposed || request !== revision) return;
       job = data.job;
       loading = false;
@@ -572,9 +635,9 @@ function renderCopilotEstimate(id) {
     revision++;
     stopPolling();
     update();
-    status.textContent = action === 'cancel' ? 'Annulation de l’estimation…' : 'Lancement de Copilot…';
+    status.textContent = action === 'cancel' ? `Annulation de ${name}…` : 'Lancement de Copilot…';
     try {
-      const data = await api(`/api/copilot/workitems/${id}${action === 'cancel' ? '/cancel' : ''}`, { method: 'POST', body: {} });
+      const data = await api(`${endpoint}${action === 'cancel' ? '/cancel' : ''}`, { method: 'POST', body: {} });
       if (disposed) return;
       job = data.job;
       loading = false;
@@ -589,7 +652,7 @@ function renderCopilotEstimate(id) {
   }
   start.addEventListener('click', () => change('start'));
   cancel.addEventListener('click', () => change('cancel'));
-  disposeCopilotView = () => {
+  const dispose = () => {
     disposed = true;
     stopPolling();
     if (term) {
@@ -598,7 +661,7 @@ function renderCopilotEstimate(id) {
     }
   };
   void refresh();
-  return panel;
+  return { panel, dispose };
 }
 
 // ---------- calendrier ----------

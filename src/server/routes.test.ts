@@ -4,7 +4,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import type { ActionsFile } from '../actions/types.js';
 import type { RepoContext } from '../context/types.js';
 import type { AnalysisContext } from '../azure-analysis.js';
-import type { CopilotJob } from '../copilot.js';
+import type { CopilotJob, CopilotJobKind } from '../copilot.js';
 import type { RepositoryAssociations } from '../repository-associations.js';
 import { PtySessionManager } from './pty-session-manager.js';
 import { createApiRouter } from './routes.js';
@@ -85,7 +85,7 @@ const history = {
 };
 const getPullRequestHistory = vi.fn(async () => history);
 const copilotJob: CopilotJob = {
-  id: 'demo-job', workItemId: 93, status: 'running', createdAt: '2026-12-02T12:00:00Z',
+  id: 'demo-job', workItemId: 93, kind: 'estimation', status: 'running', createdAt: '2026-12-02T12:00:00Z',
   output: '', html: '', log: ['Préparation…'],
 };
 const copilot = {
@@ -97,9 +97,9 @@ const copilot = {
     },
   })),
   cancelLogin: vi.fn(async () => {}),
-  get: vi.fn<(_id: number) => CopilotJob | null>(() => null),
-  start: vi.fn((_id: number, _load: () => Promise<AnalysisContext>) => copilotJob),
-  cancel: vi.fn(async (_id: number) => ({ ...copilotJob, status: 'cancelled' as const })),
+  get: vi.fn<(_id: number, _kind?: CopilotJobKind) => CopilotJob | null>(() => null),
+  start: vi.fn((_id: number, _load: () => Promise<AnalysisContext>, _kind?: CopilotJobKind) => copilotJob),
+  cancel: vi.fn(async (_id: number, _kind?: CopilotJobKind) => ({ ...copilotJob, status: 'cancelled' as const })),
   clear: vi.fn(async () => {}),
   associateRepositories: vi.fn(async (_prompt: string, _signal: AbortSignal) => '{"items":[]}'),
 };
@@ -369,7 +369,7 @@ describe('Copilot local', () => {
       { Origin: 'https://example.invalid', 'Content-Type': 'application/json' },
       { Origin: baseUrl },
     ];
-    for (const path of ['/connections/copilot', '/connections/copilot/cancel', '/copilot/workitems/93', '/copilot/workitems/93/cancel']) {
+    for (const path of ['/connections/copilot', '/connections/copilot/cancel', '/copilot/workitems/93', '/copilot/workitems/93/cancel', '/copilot/workitems/93/validation', '/copilot/workitems/93/validation/cancel']) {
       for (const headers of invalidHeaders) {
         expect((await fetch(`${baseUrl}/api${path}`, { method: 'POST', headers, body: '{}' })).status).toBe(403);
       }
@@ -423,10 +423,33 @@ describe('Copilot local', () => {
       method: 'POST', headers: { Origin: baseUrl, 'Content-Type': 'application/json' }, body: '{}',
     });
     expect(await cancelled.json()).toMatchObject({ job: { status: 'cancelled' } });
-    expect(copilot.cancel).toHaveBeenCalledWith(93);
+    expect(copilot.cancel).toHaveBeenCalledWith(93, 'estimation');
     copilot.start.mockImplementationOnce(() => { throw new Error('Une estimation est déjà en cours.'); });
     expect((await fetch(`${baseUrl}/api/copilot/workitems/94`, {
       method: 'POST', headers: { Origin: baseUrl, 'Content-Type': 'application/json' }, body: '{}',
     })).status).toBe(409);
+  });
+
+  it('lance, retrouve et annule la validation indépendamment avec le contexte documentaire serveur', async () => {
+    const job = { ...copilotJob, kind: 'validation' as const };
+    copilot.start.mockReturnValueOnce(job);
+    const launched = await fetch(`${baseUrl}/api/copilot/workitems/95/validation`, {
+      method: 'POST', headers: { Origin: baseUrl, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ prompt: 'Ne doit pas être transmis' }),
+    });
+    expect(launched.status).toBe(202);
+    const [id, load, kind] = copilot.start.mock.calls.at(-1)!;
+    expect([id, kind]).toEqual([95, 'validation']);
+    expect(await load()).toEqual(analysisContext);
+    copilot.get.mockReturnValueOnce(job);
+    expect(await (await fetch(`${baseUrl}/api/copilot/workitems/95/validation`)).json()).toEqual({ job });
+    expect(copilot.get).toHaveBeenLastCalledWith(95, 'validation');
+    copilot.cancel.mockResolvedValueOnce({ ...job, status: 'cancelled' });
+    const cancelled = await fetch(`${baseUrl}/api/copilot/workitems/95/validation/cancel`, {
+      method: 'POST', headers: { Origin: baseUrl, 'Content-Type': 'application/json' }, body: '{}',
+    });
+    expect(cancelled.status).toBe(200);
+    expect(copilot.cancel).toHaveBeenLastCalledWith(95, 'validation');
+    expect((await fetch(`${baseUrl}/api/copilot/workitems/invalid/validation`)).status).toBe(400);
   });
 });

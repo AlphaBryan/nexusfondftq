@@ -13,6 +13,26 @@ const item = (id: number, fields: Record<string, string> = {}, relations: Array<
 const service = (request: typeof fetch) => new AzureAnalysis(async () => 'Bearer test', request);
 
 describe('contexte d’analyse Azure', () => {
+  it.each(['', '   ', '<div><p><br></p></div>', '<p>&nbsp; &#160;</p>', '<!-- Notes --><style>p { color: red; }</style>'])(
+    'omet les notes sans contenu visible même si le champ contient du HTML : %s', async (notes) => {
+      const request: typeof fetch = async () => json(item(1, {
+        'System.Description': '<p>Description utile.</p>', 'AgileFonds.Notes': notes,
+      }));
+      const context = await service(request).getContext(1);
+      expect(context.sources[0]?.sections.map((section) => section.name)).toEqual(['Description']);
+    },
+  );
+
+  it.each([
+    '<p>Notes utiles.</p>',
+    `<img src="${imageUrl}" alt="Capture">`,
+    '<a href="https://example.invalid/document"></a>',
+  ])('conserve les notes contenant du texte, une image ou un lien : %s', async (notes) => {
+    const request: typeof fetch = async () => json(item(1, { 'AgileFonds.Notes': notes }));
+    const context = await service(request).getContext(1);
+    expect(context.sources[0]?.sections).toEqual([expect.objectContaining({ name: 'Notes', html: notes })]);
+  });
+
   it('extrait les passages mark avec leur contexte sans perdre les balises ni la provenance', async () => {
     const markdown = '# Changements\n\n<table><tr><td>Type de document</td><td><mark>Réimmatriculation – <strong>Fiduciaire</strong> cessionnaire</mark></td><td>Obligatoire</td></tr></table>\n\n<p>Valider <mark>le format&nbsp;&amp; la date</mark> avant envoi.</p>';
     const request: typeof fetch = async (input) => {

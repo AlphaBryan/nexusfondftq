@@ -196,7 +196,9 @@ export class AzureAnalysis {
       const url = `${AZURE_ORGANIZATION}/${encodeURIComponent(item.fields['System.TeamProject'])}/_workitems/edit/${item.id}`;
       const sections = fields.flatMap(([field, name]) => {
         const html = item.fields[field];
-        return typeof html === 'string' && html.trim() ? [{ name, html, ...htmlInfo(html, url) }] : [];
+        if (typeof html !== 'string' || !html.trim()) return [];
+        const info = htmlInfo(html, url);
+        return analysisText(html) || info.links.length || info.images.length ? [{ name, html, ...info }] : [];
       });
       context.sources.push({ id: item.id, title: item.fields['System.Title'], url, via: next.via, sections });
       const allLinks = [...sections.flatMap((section) => section.links), ...item.relations

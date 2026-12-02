@@ -64,6 +64,16 @@ const context: AnalysisContext = {
   warnings: ['Le dépôt n’a pas été inspecté.'],
 };
 
+const estimateOutput = JSON.stringify({
+  canEstimate: true,
+  steps: [
+    { label: 'Développement', minimumHours: 8, maximumHours: 14 },
+    { label: 'Tests', minimumHours: 4, maximumHours: 8 },
+    { label: 'Validation', minimumHours: 2, maximumHours: 4 },
+  ],
+  details: '## Hypothèses\n\nContexte fictif uniquement. Estimation à valider par le développeur.',
+});
+
 function deferred<T>() {
   let resolve!: (value: T) => void;
   const promise = new Promise<T>((done) => { resolve = done; });
@@ -87,7 +97,7 @@ beforeEach(() => {
   sdk.getAuthStatus.mockResolvedValue({ isAuthenticated: true, login: 'demo' });
   sdk.createSession.mockResolvedValue(sdk.session);
   sdk.deleteSession.mockResolvedValue();
-  sdk.session.sendAndWait.mockResolvedValue({ data: { content: '## Effort\n**4 à 8 heures**\n\nTests inclus. Estimation à valider.' } });
+  sdk.session.sendAndWait.mockResolvedValue({ data: { content: estimateOutput } });
   sdk.session.abort.mockResolvedValue();
   sdk.session.disconnect.mockResolvedValue();
   sdk.session.rpc.options.update.mockResolvedValue();
@@ -250,11 +260,95 @@ describe('Copilot', () => {
     expect(options.permissions!.onRequest!({ kind: 'read', path: 'example.txt', intention: 'Inspecter' }, { sessionId: 'test' })).toMatchObject({ kind: 'reject' });
     sdk.session.on.mock.calls[0]![1]({ data: { deltaContent: 'Réponse en cours' } });
     expect(service.get(42)).toMatchObject({ id: job.id, status: 'running', output: 'Réponse en cours' });
-    answer.resolve({ data: { content: '**4 à 8 heures** · À valider.' } });
+    answer.resolve({ data: { content: estimateOutput } });
     await vi.waitFor(() => expect(service.get(42)?.finishedAt).toBeDefined());
-    expect(service.get(42)).toMatchObject({ status: 'completed', html: expect.stringContaining('<strong>4 à 8 heures</strong>') });
+    expect(service.get(42)).toMatchObject({
+      status: 'completed', kind: 'estimation', html: expect.stringContaining('<table>'),
+      estimate: { totalMinimumHours: 14, totalMaximumHours: 26, detailsHtml: expect.stringContaining('Hypothèses') },
+    });
+    expect(sdk.session.sendAndWait.mock.calls[0]![0].responseSchema).toMatchObject({ type: 'object', required: ['canEstimate', 'steps', 'details'] });
     expect(sdk.deleteSession).toHaveBeenCalledWith('synthetic-session');
     expect(existsSync(options.workingDirectory!)).toBe(false);
+  });
+
+  it('conserve séparément la relecture documentaire et l’estimation et annule une validation bloquée', async () => {
+    const estimation = service.start(42, async () => context);
+    await vi.waitFor(() => expect(service.get(42)?.status).toBe('completed'));
+    sdk.session.sendAndWait.mockImplementationOnce(() => new Promise(() => {}));
+    const validation = service.start(42, async () => context, 'validation');
+    expect(service.start(42, async () => context, 'validation').id).toBe(validation.id);
+    expect(() => service.start(43, async () => context, 'validation')).toThrow('validation est déjà en cours');
+    await vi.waitFor(() => expect(sdk.session.sendAndWait).toHaveBeenCalledTimes(2));
+    expect(sdk.createSession.mock.calls[1]![0].systemMessage).toMatchObject({
+      content: expect.stringContaining('# Relecture critique de l\'analyse'),
+    });
+    expect(sdk.session.sendAndWait.mock.calls[1]![0].responseSchema).toMatchObject({
+      type: 'object', required: ['summary', 'inconsistencies', 'gaps', 'questions', 'limitations'],
+    });
+    expect(sdk.session.sendAndWait.mock.calls[1]![0].prompt).toContain('validation-analyse');
+    expect(await service.cancel(42, 'validation')).toMatchObject({ kind: 'validation', status: 'cancelled' });
+    expect(service.get(42)).toMatchObject({ id: estimation.id, status: 'completed', estimate: { totalMinimumHours: 14 } });
+  });
+
+  it.each([
+    { inconsistencies: ['Source A : limite 10, source B : limite 20.', 'Deux dates de fin différentes.'], gaps: ['Aucune règle pour les doublons.'] },
+    { inconsistencies: [], gaps: [] },
+  ])('calcule les compteurs de relecture depuis les remarques, sans inventer un nombre de bugs', async ({ inconsistencies, gaps }) => {
+    sdk.session.sendAndWait.mockResolvedValueOnce({ data: { content: JSON.stringify({
+      summary: 'Des points restent à confirmer.',
+      inconsistencies, gaps, questions: ['Quelle règle fait foi ?'], limitations: 'Aucun code inspecté.',
+    }) } });
+    service.start(42, async () => context, 'validation');
+    await vi.waitFor(() => expect(service.get(42, 'validation')?.finishedAt).toBeDefined());
+    expect(service.get(42, 'validation')).toMatchObject({
+      status: 'completed', review: {
+        summary: 'Des points restent à confirmer.',
+        inconsistencyCount: inconsistencies.length, gapCount: gaps.length, bugCount: null,
+        detailsHtml: expect.stringContaining('Quelle règle fait foi ?'),
+      },
+      output: expect.stringContaining('| Bugs | Non vérifiés |'),
+    });
+    for (const finding of [...inconsistencies, ...gaps]) expect(service.get(42, 'validation')?.review?.detailsHtml).toContain(finding);
+    expect(service.get(42)).toBeNull();
+  });
+
+  it.each([
+    'Rapport non structuré',
+    JSON.stringify({ summary: 'Résumé', inconsistencies: 2, gaps: [], questions: [], limitations: 'Sans code.' }),
+    JSON.stringify({ summary: ' ', inconsistencies: [], gaps: [], questions: [], limitations: 'Sans code.' }),
+  ])('signale une relecture invalide sans afficher de compteurs de remplacement', async (output) => {
+    sdk.session.sendAndWait.mockResolvedValueOnce({ data: { content: output } });
+    service.start(42, async () => context, 'validation');
+    await vi.waitFor(() => expect(service.get(42, 'validation')?.finishedAt).toBeDefined());
+    expect(service.get(42, 'validation')).toMatchObject({
+      status: 'failed', error: expect.stringContaining('Réponse de relecture invalide'),
+    });
+    expect(service.get(42, 'validation')?.review).toBeUndefined();
+  });
+
+  it.each([
+    'Texte au lieu de JSON',
+    JSON.stringify({ canEstimate: true, steps: [], details: 'Étapes manquantes.' }),
+    estimateOutput.replace('"minimumHours":8', '"minimumHours":-1'),
+    estimateOutput.replace('"maximumHours":14', '"maximumHours":1'),
+  ])('refuse une estimation incohérente sans afficher un total de remplacement', async (output) => {
+    sdk.session.sendAndWait.mockResolvedValueOnce({ data: { content: output } });
+    service.start(42, async () => context);
+    await vi.waitFor(() => expect(service.get(42)?.finishedAt).toBeDefined());
+    expect(service.get(42)).toMatchObject({ status: 'failed', error: expect.stringContaining('Réponse d’estimation invalide') });
+    expect(service.get(42)?.estimate).toBeUndefined();
+  });
+
+  it('signale un contexte insuffisant sans inventer des heures', async () => {
+    sdk.session.sendAndWait.mockResolvedValueOnce({ data: { content: JSON.stringify({
+      canEstimate: false, steps: [], details: 'Les règles métier et le périmètre restent à préciser.',
+    }) } });
+    service.start(42, async () => context);
+    await vi.waitFor(() => expect(service.get(42)?.finishedAt).toBeDefined());
+    expect(service.get(42)).toMatchObject({
+      status: 'completed', estimate: { canEstimate: false, steps: [] },
+      output: expect.stringContaining('Estimation indisponible'),
+    });
   });
 
   it('refuse de charger les données Azure ou de lancer une estimation sans connexion Copilot', async () => {
