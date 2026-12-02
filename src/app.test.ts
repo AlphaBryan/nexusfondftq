@@ -52,6 +52,7 @@ const response = (body: object, status = 200) =>
 
 function app(fetchMock: typeof fetch, session = new Map<string, string>(), storage = new Map<string, string>(), options: {
   writeClipboard?: (text: string) => Promise<void>;
+  writeRichClipboard?: (items: Array<{ getType: (type: string) => Promise<Blob> }>) => Promise<void>;
   confirm?: (message: string) => boolean;
   setInterval?: (callback: () => void, delay: number) => number;
   visibilityState?: () => string;
@@ -83,6 +84,16 @@ function app(fetchMock: typeof fetch, session = new Map<string, string>(), stora
     },
     console,
     Date,
+    URL,
+    Blob,
+    ClipboardItem: class {
+      constructor(private readonly data: Record<string, Blob>) {}
+      async getType(type: string): Promise<Blob> {
+        const blob = this.data[type];
+        if (!blob) throw new Error(`Type de presse-papiers absent : ${type}`);
+        return blob;
+      }
+    },
     Terminal: class {
       loadAddon(): void {}
       open(): void {}
@@ -91,7 +102,10 @@ function app(fetchMock: typeof fetch, session = new Map<string, string>(), stora
       dispose(): void { options.terminalDispose?.(); }
     },
     FitAddon: class { fit(): void {} },
-    navigator: { clipboard: { writeText: options.writeClipboard ?? (async () => {}) } },
+    navigator: { clipboard: {
+      writeText: options.writeClipboard ?? (async () => {}),
+      ...(options.writeRichClipboard ? { write: options.writeRichClipboard } : {}),
+    } },
     fetch: fetchMock,
     window: {
       setInterval: options.setInterval ?? (() => 1),
@@ -136,6 +150,77 @@ function namedButton(root: Element, text: string) {
 }
 
 describe('navigation du tableau de bord', () => {
+  it('copie une demande de revue avec lien HTML sûr, @ final et retour visuel sans double copie', async () => {
+    const pending = deferred<void>();
+    const writeRichClipboard = vi.fn((_items: Array<{ getType: (type: string) => Promise<Blob> }>) => pending.promise);
+    const writeClipboard = vi.fn(async (_text: string) => {});
+    const pr = {
+      id: 42, title: 'Feature/42 <script>alert("x")</script> & [recette]', repository: 'demo', project: 'Projet', commentCount: 0,
+      url: 'https://fstq.visualstudio.com/Projet/_git/demo/pullrequest/42?iteration=1&view=files',
+    };
+    const fetchMock = vi.fn<typeof fetch>(async () => response(dashboard));
+    const ui = app(fetchMock, undefined, undefined, { writeRichClipboard, writeClipboard });
+    ui.state.azure = { ...dashboard, pullRequests: [pr] };
+    ui.renderOverview({ refresh: false });
+    const copy = namedButton(ui.root, 'Copier la demande de revue');
+    const running = copy.listeners.click!();
+    expect(copy.disabled).toBe(true);
+    expect(copy.textContent).toBe('Copie…');
+    expect(copy.attributes['aria-busy']).toBe('true');
+    await copy.listeners.click!();
+    expect(writeRichClipboard).toHaveBeenCalledOnce();
+    const item = writeRichClipboard.mock.calls[0]![0][0]!;
+    expect(await (await item.getType('text/plain')).text()).toBe(
+      `Bonjour [Pull request 42: Feature/42 <script>alert("x")</script> & \\[recette\\] - Repos](${pr.url})\n\nMerci 🙂\n@`,
+    );
+    const html = await (await item.getType('text/html')).text();
+    expect(html).toBe('<p>Bonjour <a href="https://fstq.visualstudio.com/Projet/_git/demo/pullrequest/42?iteration=1&amp;view=files">Pull request 42: Feature/42 &lt;script&gt;alert(&quot;x&quot;)&lt;/script&gt; &amp; [recette] - Repos</a></p><p>Merci 🙂<br>@</p>');
+    expect(writeClipboard).not.toHaveBeenCalled();
+    expect(fetchMock).not.toHaveBeenCalled();
+    pending.resolve();
+    await running;
+    expect(copy.disabled).toBe(false);
+    expect(copy.attributes['aria-busy']).toBe('false');
+    expect(copy.textContent).toBe('Copié');
+    expect(find(ui.root, (element) => element.textContent === 'Message copié avec le lien. Complète le @ dans Teams.')).toBeDefined();
+    const link = find(ui.root, (element) => element.tag === 'a' && element.attributes.href === pr.url)!;
+    expect(namedButton(link, 'Copier la demande de revue')).toBeUndefined();
+  });
+
+  it('copie le modèle exact en texte brut quand la copie HTML n’est pas disponible', async () => {
+    const writeClipboard = vi.fn(async (_text: string) => {});
+    const ui = app(async () => response(dashboard), undefined, undefined, { writeClipboard });
+    ui.state.azure = { ...dashboard, pullRequests: [{
+      id: 42, title: 'Feature/42 Details demo', repository: 'demo', project: 'Projet', commentCount: 0,
+      url: 'https://fstq.visualstudio.com/Projet/_git/demo/pullrequest/42',
+    }] };
+    ui.renderOverview({ refresh: false });
+    await namedButton(ui.root, 'Copier la demande de revue').listeners.click!();
+    expect(writeClipboard).toHaveBeenCalledWith('Bonjour [Pull request 42: Feature/42 Details demo - Repos](https://fstq.visualstudio.com/Projet/_git/demo/pullrequest/42)\n\nMerci 🙂\n@');
+    expect(find(ui.root, (element) => element.textContent === 'Message copié en texte brut. Complète le @ dans Teams.')).toBeDefined();
+  });
+
+  it('rend le message copiable manuellement si le presse-papiers est refusé sans masquer cet échec', async () => {
+    const writeClipboard = vi.fn(async (_text: string) => {});
+    const writeRichClipboard = vi.fn(async () => { throw new Error('Accès refusé'); });
+    const ui = app(async () => response(dashboard), undefined, undefined, { writeClipboard, writeRichClipboard });
+    ui.state.azure = { ...dashboard, pullRequests: [{
+      id: 42, title: 'Demonstration', repository: 'demo', project: 'Projet', commentCount: 0,
+      url: 'https://fstq.visualstudio.com/Projet/_git/demo/pullrequest/42',
+    }] };
+    ui.renderOverview({ refresh: false });
+    const copy = namedButton(ui.root, 'Copier la demande de revue');
+    await copy.listeners.click!();
+    expect(writeClipboard).not.toHaveBeenCalled();
+    expect(find(ui.root, (element) => element.attributes.role === 'alert' && element.textContent.startsWith('Copie impossible : Accès refusé'))).toBeDefined();
+    const manual = find(ui.root, (element) => element.tag === 'textarea')!;
+    expect(manual.hidden).toBe(false);
+    expect(manual.value).toBe('Bonjour [Pull request 42: Demonstration - Repos](https://fstq.visualstudio.com/Projet/_git/demo/pullrequest/42)\n\nMerci 🙂\n@');
+    expect(copy.textContent).toBe('Copier la demande de revue');
+    expect(copy.disabled).toBe(false);
+    expect(copy.attributes['aria-busy']).toBe('false');
+  });
+
   it('associe automatiquement les dépôts dans Éléments de travail et actualise les preuves sans reconstruire les filtres', async () => {
     const timers: Array<{ run: () => void; delay: number }> = [];
     const clearInterval = vi.fn();
@@ -731,6 +816,8 @@ describe('navigation du tableau de bord', () => {
     expect(badge(ui.root, 'Pull requests').hidden).toBe(true);
     data = { ...data, pullRequests: [{ ...pr, commentIds: ['1:2'] }] };
     await ui.refreshAzure();
+    expect(badge(ui.root, 'Pull requests').textContent).toBe('1');
+    await namedButton(ui.root, 'Copier la demande de revue').listeners.click!();
     expect(badge(ui.root, 'Pull requests').textContent).toBe('1');
     ui.navigate('pullrequests');
     expect(badge(ui.root, 'Pull requests').textContent).toBe('1');

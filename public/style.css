@@ -707,6 +707,38 @@ p {
   padding-right: 0;
 }
 
+.pr-review-row {
+  position: relative;
+}
+.pr-review-row:hover {
+  background: var(--raised-2);
+}
+.pr-title-link::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+}
+.pr-review-copy {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 10px;
+  font-weight: 400;
+}
+.pr-review-copy button {
+  min-height: 36px;
+  font-size: var(--text-xs);
+}
+.pr-review-feedback {
+  font-size: var(--text-xs);
+}
+.pr-review-copy textarea {
+  width: 100%;
+}
+
 .empty {
   padding: 28px 16px;
   text-align: center;
@@ -1265,6 +1297,9 @@ pre.command {
   .pr-history .c-when {
     display: block;
     grid-column: 3;
+  }
+  .pr-review-copy button {
+    min-height: 44px;
   }
 }
 

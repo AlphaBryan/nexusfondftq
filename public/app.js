@@ -952,6 +952,74 @@ function strip({ clipFlag, href, cells }) {
   return h(tag, attrs, [clip, body]);
 }
 
+function preparePullRequestReview(pr) {
+  const url = analysisUrl(pr.url);
+  if (!url) throw new Error('Le lien de cette PR est invalide.');
+  const label = `Pull request ${pr.id}: ${pr.title} - Repos`;
+  const escape = (value) => value.replace(/[&<>"']/g, (character) => ({
+    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
+  })[character]);
+  return {
+    text: `Bonjour [${label.replace(/[\\[\]]/g, '\\$&')}](${url.replace(/\(/g, '%28').replace(/\)/g, '%29')})\n\nMerci 🙂\n@`,
+    html: `<p>Bonjour <a href="${escape(url)}">${escape(label)}</a></p><p>Merci 🙂<br>@</p>`,
+  };
+}
+
+function renderPullRequestReviewCopy(pr) {
+  const label = 'Copier la demande de revue';
+  const feedback = h('span', { class: 'pr-review-feedback muted', role: 'status' });
+  const manual = h('textarea', { rows: '5', readonly: 'true', 'aria-label': `Demande de revue pour la PR !${pr.id}` });
+  manual.hidden = true;
+  const copy = h('button', {
+    type: 'button', 'aria-label': `${label} pour la PR !${pr.id}`, 'aria-busy': 'false',
+    onclick: async () => {
+      if (copy.disabled) return;
+      copy.disabled = true;
+      copy.textContent = 'Copie…';
+      copy.setAttribute('aria-busy', 'true');
+      feedback.className = 'pr-review-feedback muted';
+      feedback.setAttribute('role', 'status');
+      feedback.textContent = 'Copie en cours…';
+      manual.hidden = true;
+      let text = '';
+      try {
+        const message = preparePullRequestReview(pr);
+        text = message.text;
+        const rich = navigator.clipboard?.write && typeof ClipboardItem !== 'undefined'
+          && (typeof ClipboardItem.supports !== 'function' || ClipboardItem.supports('text/html'));
+        if (rich) {
+          await navigator.clipboard.write([new ClipboardItem({
+            'text/plain': new Blob([text], { type: 'text/plain' }),
+            'text/html': new Blob([message.html], { type: 'text/html' }),
+          })]);
+        } else {
+          if (!navigator.clipboard?.writeText) throw new Error('Le presse-papiers n’est pas disponible dans ce navigateur.');
+          await navigator.clipboard.writeText(text);
+        }
+        copy.textContent = 'Copié';
+        feedback.textContent = rich
+          ? 'Message copié avec le lien. Complète le @ dans Teams.'
+          : 'Message copié en texte brut. Complète le @ dans Teams.';
+      } catch (error) {
+        copy.textContent = label;
+        feedback.className = 'pr-review-feedback error';
+        feedback.setAttribute('role', 'alert');
+        feedback.textContent = `Copie impossible : ${error.message}${text ? ' Sélectionne le message ci-dessous pour le copier manuellement.' : ''}`;
+        if (text) {
+          manual.value = text;
+          manual.hidden = false;
+          manual.focus();
+          manual.select();
+        }
+      } finally {
+        copy.disabled = false;
+        copy.setAttribute('aria-busy', 'false');
+      }
+    },
+  }, label);
+  return h('div', { class: 'pr-review-copy' }, [copy, feedback, manual]);
+}
+
 function renderRackRow(item, contextOnly = false, toggle = null, group = { item, children: [] }, showRepositories = false) {
   const flag = itemFlag(item.changedDate);
   const title = `${item.title}${contextOnly ? ' (parent)' : ''}`;
@@ -1382,6 +1450,11 @@ function renderOverview({ focus, refresh = true } = {}) {
   if (!focus || focus === 'pullrequests') {
     const prRows = d.pullRequests.map((pr) => {
       const newComments = hasNewComments(pr);
+      const titleLink = h('a', {
+        class: 'pr-title-link', href: pr.url, target: '_blank', rel: 'noopener noreferrer',
+        onclick: () => markPullRequestRead(pr),
+        onauxclick: (event) => { if (event.button === 1) markPullRequestRead(pr); },
+      }, pr.title);
       const commentLabel = h(
         'span',
         { class: newComments ? 'c-when comment-count is-new' : 'c-when comment-count' },
@@ -1389,17 +1462,16 @@ function renderOverview({ focus, refresh = true } = {}) {
       );
       const row = strip({
         clipFlag: newComments ? 'new' : null,
-        href: pr.url,
+        href: null,
         cells: [
           h('span', { class: 'c-id' }, `!${pr.id}`),
-          h('span', { class: 'c-title' }, pr.title),
+          h('div', { class: 'c-title' }, [titleLink, renderPullRequestReviewCopy(pr)]),
           h('span', { class: 'c-project', title: pr.repository }, pr.repository),
           h('span', { class: 'c-state' }, 'Active'),
           commentLabel,
         ],
       });
-      row.addEventListener('click', () => markPullRequestRead(pr));
-      row.addEventListener('auxclick', (event) => { if (event.button === 1) markPullRequestRead(pr); });
+      row.className = 'strip pr-review-row';
       notificationIndicators.push(() => {
         const unread = hasNewComments(pr);
         row.children[0].className = unread ? 'clip new' : 'clip';
