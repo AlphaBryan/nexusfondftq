@@ -211,10 +211,20 @@ que de supposer son type.
 
 ## 6. Lecture des dépôts locaux pour confirmer un contrat d'API
 
-Quand l'analyse ou le contexte cite un microservice interne, cherche son dépôt sous
-`C:\Codezone\Fond\<nom-du-depot>` et lis le contrôleur/DTO réel (`grep`/`cat`) avant
-d'affirmer la forme exacte d'une route ou d'un type — ne te fie jamais au nom du
-endpoint seul.
+Quand l'analyse ou le contexte cite un microservice/une Logic App interne, déduis
+son nom de dépôt probable (conventions `az-la-...`/`az-af-...`/`az-ms-...` observées
+dans `C:\Codezone\Fond`, à partir du titre de la tâche et des systèmes cités) puis
+vérifie s'il existe réellement : `ls C:\Codezone\Fond\<nom-depot>` (ou équivalent).
+
+- **S'il existe** : lis le contrôleur/DTO réel (`grep`/`cat`) avant d'affirmer la
+  forme exacte d'une route ou d'un type — ne te fie jamais au nom de l'endpoint
+  seul.
+- **S'il n'existe pas localement** (dépôt non cloné sur ce poste) : ne classe pas
+  silencieusement en `untestable`. Dis-le explicitement dans l'élément concerné —
+  précise le nom de dépôt que tu as déduit et dis au développeur de le cloner
+  (`git clone <url Azure DevOps du dépôt>`) avant de pouvoir vérifier quoi que ce
+  soit dans son code. Si plusieurs noms de dépôt sont plausibles et qu'aucun
+  n'existe localement, liste-les tous plutôt que de n'en mentionner qu'un.
 
 ## 7. Publication d'événements (MS Gestion Événements)
 

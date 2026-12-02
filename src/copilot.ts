@@ -463,11 +463,22 @@ export class CopilotService {
         directory = await mkdtemp(join(tmpdir(), `nexus-${kind}-`));
         cleanupDirectory = directory;
       }
+      if (isVerification) {
+        job.log.push(`Outils demandés pour cette session : ${JSON.stringify(new ToolSet().addBuiltIn('bash').toArray())}`);
+      }
       session = await client.createSession({
         ...sessionOptions(directory),
         ...(isVerification ? {
           tools: { availableTools: new ToolSet().addBuiltIn('bash'), manageScheduleEnabled: false },
-          permissions: { onRequest: (request) => evaluateVerificationPermission(request, FOND_WORKSPACE_ROOT) },
+          permissions: {
+            onRequest: (request) => {
+              const decision = evaluateVerificationPermission(request, FOND_WORKSPACE_ROOT);
+              const commandText = request.kind === 'shell' ? ` cmd="${request.fullCommandText}"` : '';
+              const reason = decision.kind === 'reject' ? ` (${decision.feedback})` : '';
+              job.log.push(`[permission] kind=${request.kind}${commandText} → ${decision.kind}${reason}`);
+              return decision;
+            },
+          },
         } : {}),
         systemMessage: {
           mode: 'replace',
