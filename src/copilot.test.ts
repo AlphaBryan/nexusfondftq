@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { CopilotClientOptions, CopilotSession, CreateSessionOptions, GetAuthStatusResponse, MessageOptions } from '@microsoft/copilot-sdk';
 import type { AnalysisContext } from './azure-analysis.js';
 import { CopilotService, copilotContext } from './copilot.js';
-import { HUB_REPO_ROOT } from './paths.js';
+import { FOND_WORKSPACE_ROOT, HUB_REPO_ROOT } from './paths.js';
 
 type LoginBegin = Awaited<ReturnType<CopilotSession['rpc']['accounts']['login']['begin']>>;
 type LoginStep = Awaited<ReturnType<CopilotSession['rpc']['accounts']['login']['advance']>>;
@@ -42,6 +42,11 @@ vi.mock('@microsoft/copilot-sdk', () => ({
     deleteSession = sdk.deleteSession;
   },
   RuntimeConnection: { forSpawnedStdio: (options: object) => ({ kind: 'spawned-stdio', ...options }) },
+  ToolSet: class {
+    private readonly names: string[] = [];
+    addBuiltIn(name: string) { this.names.push(name); return this; }
+    toArray() { return [...this.names]; }
+  },
 }));
 
 const context: AnalysisContext = {
@@ -310,6 +315,53 @@ describe('Copilot', () => {
     });
     for (const finding of [...inconsistencies, ...gaps]) expect(service.get(42, 'validation')?.review?.detailsHtml).toContain(finding);
     expect(service.get(42)).toBeNull();
+  });
+
+  it('lance la vérification active avec un vrai accès shell borné au dossier Fond et rejette une permission hors périmètre', async () => {
+    sdk.session.sendAndWait.mockResolvedValueOnce({ data: { content: JSON.stringify({
+      summary: 'Un secret est introuvable.', confirmed: [], denied: ['Secret absent du coffre.'], untestable: [], limitations: 'az non testé ici.',
+    }) } });
+    service.start(42, async () => context, 'verification');
+    await vi.waitFor(() => expect(service.get(42, 'verification')?.finishedAt).toBeDefined());
+    const options = sdk.createSession.mock.calls[0]![0];
+    expect(options.workingDirectory).toBe(FOND_WORKSPACE_ROOT);
+    expect(options.tools).toMatchObject({ manageScheduleEnabled: false });
+    expect(options.systemMessage).toMatchObject({ content: expect.stringContaining('# Vérification active des accès réels') });
+    expect(options.permissions!.onRequest!({ kind: 'write', intention: 'x', fileName: 'x', diff: '', canOfferSessionApproval: false }, { sessionId: 'test' }))
+      .toMatchObject({ kind: 'reject' });
+    expect(options.permissions!.onRequest!({
+      kind: 'shell', intention: 'x', canOfferSessionApproval: false, hasWriteFileRedirection: false,
+      possiblePaths: [], possibleUrls: [], fullCommandText: 'rm -rf /', commands: [{ identifier: 'rm', readOnly: false }],
+    }, { sessionId: 'test' })).toMatchObject({ kind: 'reject' });
+    expect(existsSync(FOND_WORKSPACE_ROOT)).toBe(true);
+    expect(service.get(42, 'verification')).toMatchObject({
+      status: 'completed', verification: { summary: 'Un secret est introuvable.', confirmedCount: 0, deniedCount: 1, untestableCount: 0 },
+    });
+  });
+
+  it.each([
+    { confirmed: ['Secret trouvé et accessible.'], denied: [], untestable: ['az cli non connecté.'] },
+    { confirmed: [], denied: [], untestable: [] },
+  ])('calcule les compteurs de vérification active depuis les résultats réels, sans inventer un test non exécuté', async ({ confirmed, denied, untestable }) => {
+    sdk.session.sendAndWait.mockResolvedValueOnce({ data: { content: JSON.stringify({
+      summary: 'Résultats de la vérification active.', confirmed, denied, untestable, limitations: 'Aucune écriture testée.',
+    }) } });
+    service.start(42, async () => context, 'verification');
+    await vi.waitFor(() => expect(service.get(42, 'verification')?.finishedAt).toBeDefined());
+    expect(service.get(42, 'verification')).toMatchObject({
+      status: 'completed', verification: {
+        summary: 'Résultats de la vérification active.',
+        confirmedCount: confirmed.length, deniedCount: denied.length, untestableCount: untestable.length,
+      },
+    });
+  });
+
+  it('signale une réponse de vérification active invalide sans afficher de compteurs de remplacement', async () => {
+    sdk.session.sendAndWait.mockResolvedValueOnce({ data: { content: 'Rapport non structuré' } });
+    service.start(42, async () => context, 'verification');
+    await vi.waitFor(() => expect(service.get(42, 'verification')?.finishedAt).toBeDefined());
+    expect(service.get(42, 'verification')).toMatchObject({ status: 'failed', error: expect.stringContaining('Réponse de vérification active invalide') });
+    expect(service.get(42, 'verification')?.verification).toBeUndefined();
   });
 
   it.each([

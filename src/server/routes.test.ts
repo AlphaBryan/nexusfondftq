@@ -370,7 +370,7 @@ describe('Copilot local', () => {
       { Origin: 'https://example.invalid', 'Content-Type': 'application/json' },
       { Origin: baseUrl },
     ];
-    for (const path of ['/connections/copilot', '/connections/copilot/cancel', '/copilot/workitems/93', '/copilot/workitems/93/cancel', '/copilot/workitems/93/validation', '/copilot/workitems/93/validation/cancel']) {
+    for (const path of ['/connections/copilot', '/connections/copilot/cancel', '/copilot/workitems/93', '/copilot/workitems/93/cancel', '/copilot/workitems/93/validation', '/copilot/workitems/93/validation/cancel', '/copilot/workitems/93/verification', '/copilot/workitems/93/verification/cancel']) {
       for (const headers of invalidHeaders) {
         expect((await fetch(`${baseUrl}/api${path}`, { method: 'POST', headers, body: '{}' })).status).toBe(403);
       }
@@ -452,5 +452,28 @@ describe('Copilot local', () => {
     expect(cancelled.status).toBe(200);
     expect(copilot.cancel).toHaveBeenLastCalledWith(95, 'validation');
     expect((await fetch(`${baseUrl}/api/copilot/workitems/invalid/validation`)).status).toBe(400);
+  });
+
+  it('lance, retrouve et annule la vérification active indépendamment avec le contexte documentaire serveur', async () => {
+    const job = { ...copilotJob, kind: 'verification' as const };
+    copilot.start.mockReturnValueOnce(job);
+    const launched = await fetch(`${baseUrl}/api/copilot/workitems/96/verification`, {
+      method: 'POST', headers: { Origin: baseUrl, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ prompt: 'Ne doit pas être transmis' }),
+    });
+    expect(launched.status).toBe(202);
+    const [id, load, kind] = copilot.start.mock.calls.at(-1)!;
+    expect([id, kind]).toEqual([96, 'verification']);
+    expect(await load()).toEqual(analysisContext);
+    copilot.get.mockReturnValueOnce(job);
+    expect(await (await fetch(`${baseUrl}/api/copilot/workitems/96/verification`)).json()).toEqual({ job });
+    expect(copilot.get).toHaveBeenLastCalledWith(96, 'verification');
+    copilot.cancel.mockResolvedValueOnce({ ...job, status: 'cancelled' });
+    const cancelled = await fetch(`${baseUrl}/api/copilot/workitems/96/verification/cancel`, {
+      method: 'POST', headers: { Origin: baseUrl, 'Content-Type': 'application/json' }, body: '{}',
+    });
+    expect(cancelled.status).toBe(200);
+    expect(copilot.cancel).toHaveBeenLastCalledWith(96, 'verification');
+    expect((await fetch(`${baseUrl}/api/copilot/workitems/invalid/verification`)).status).toBe(400);
   });
 });

@@ -350,8 +350,9 @@ describe('navigation du tableau de bord', () => {
     const terminalDispose = vi.fn();
     const clearInterval = vi.fn();
     const fetchMock = vi.fn<typeof fetch>((input) => Promise.resolve(response(
-      String(input).includes('/validation') ? { job: null } : String(input).includes('/api/copilot/') ? { job: running }
-        : String(input).includes('/analysis') ? { sources: [], wikis: [], warnings: [] } : dashboard,
+      String(input).includes('/validation') || String(input).includes('/verification') ? { job: null }
+        : String(input).includes('/api/copilot/') ? { job: running }
+          : String(input).includes('/analysis') ? { sources: [], wikis: [], warnings: [] } : dashboard,
     )));
     const ui = app(fetchMock, undefined, new Map([['nexus-fondftq:copilot-terminal', 'true']]), {
       terminalWrite, terminalDispose, clearInterval,
@@ -360,7 +361,7 @@ describe('navigation du tableau de bord', () => {
     await vi.waitFor(() => expect(namedButton(ui.root, 'Estimation en cours…').disabled).toBe(true));
     expect(terminalWrite).toHaveBeenCalledWith(expect.stringContaining('Réponse progressive'));
     ui.navigate('overview');
-    expect(terminalDispose).toHaveBeenCalledTimes(2);
+    expect(terminalDispose).toHaveBeenCalledTimes(3);
     expect(clearInterval).toHaveBeenCalledOnce();
     await ui.openAnalysis(1);
     await vi.waitFor(() => expect(namedButton(ui.root, 'Estimation en cours…').disabled).toBe(true));

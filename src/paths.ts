@@ -22,3 +22,8 @@ function findHubRepoRoot(startDir: string): string {
 export const HUB_REPO_ROOT = findHubRepoRoot(dirname(fileURLToPath(import.meta.url)));
 export const ACTIONS_FILE_PATH = join(HUB_REPO_ROOT, 'hub.actions.yaml');
 export const PUBLIC_DIR = join(HUB_REPO_ROOT, 'public');
+
+// Le hub vit lui-meme comme un depot parmi la centaine clones sous ce dossier
+// partage ; la verification active en a besoin pour lire le vrai code source
+// des microservices voisins (cf. skills/verification-active).
+export const FOND_WORKSPACE_ROOT = dirname(HUB_REPO_ROOT);

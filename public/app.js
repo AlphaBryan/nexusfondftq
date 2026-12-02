@@ -452,8 +452,47 @@ function showCopilotTerminal() {
   }
 }
 
+const COPILOT_KIND_CONFIG = {
+  estimation: {
+    endpointSuffix: '',
+    heading: 'Estimation',
+    actionLabel: 'Estimer avec Copilot',
+    relaunchLabel: 'Relancer l’estimation',
+    runningLabel: 'Estimation en cours…',
+    cancelNoun: 'l’estimation',
+    description: 'Fourchette en heures de travail, avec les explications à la demande. Le texte et les surlignages sont transmis sur ton clic ; images exclues, aucun accès au code ni aux commandes.',
+    runningStatus: 'Estimation en arrière-plan… Tu peux changer de page et revenir ici.',
+    completedStatus: 'Estimation indicative terminée · À valider par le développeur.',
+    idleStatus: 'Aucune estimation lancée. Le résultat restera disponible ici pendant cette session du hub.',
+  },
+  validation: {
+    endpointSuffix: '/validation',
+    heading: 'Relecture de l’analyse',
+    actionLabel: 'Valider l’analyse',
+    relaunchLabel: 'Relancer la validation',
+    runningLabel: 'Validation en cours…',
+    cancelNoun: 'la validation',
+    description: 'Repère les incohérences, cas manquants et points à confirmer avec l’analyste. Le texte et les surlignages sont transmis sur ton clic ; ni le code ni les images ne sont vérifiés. Pour tester réellement les accès et secrets, utilise la Vérification active ci-dessous.',
+    runningStatus: 'Relecture en arrière-plan… Tu peux changer de page et revenir ici.',
+    completedStatus: 'Relecture documentaire terminée · Les remarques restent à confirmer.',
+    idleStatus: 'Aucune validation lancée. Le résultat restera disponible ici pendant cette session du hub.',
+  },
+  verification: {
+    endpointSuffix: '/verification',
+    heading: 'Vérification active',
+    actionLabel: 'Lancer la vérification active',
+    relaunchLabel: 'Relancer la vérification active',
+    runningLabel: 'Vérification en cours…',
+    cancelNoun: 'la vérification active',
+    description: 'Teste réellement, avec un accès Azure CLI/curl/dépôts en lecture seule, les accès, secrets et permissions mentionnés dans l’analyse — confirme ou infirme chaque élément plutôt que de se fier au texte seul.',
+    runningStatus: 'Vérification active en cours (accès réels : Azure CLI, API, dépôts) — peut prendre jusqu’à 10 minutes. En attendant, tu peux lire l’analyse complète ou la relecture rapide ci-dessus.',
+    completedStatus: 'Vérification active terminée · Résultats réels, limites incluses ci-dessous.',
+    idleStatus: 'Aucune vérification active lancée. Le résultat restera disponible ici pendant cette session du hub.',
+  },
+};
+
 function renderCopilotActions(id) {
-  const views = ['estimation', 'validation'].map((kind) => renderCopilotAction(id, kind));
+  const views = ['validation', 'verification', 'estimation'].map((kind) => renderCopilotAction(id, kind));
   disposeCopilotView = () => { for (const view of views) view.dispose(); };
   return h('div', { class: 'copilot-actions' }, views.map((view) => view.panel));
 }
@@ -499,7 +538,7 @@ function renderReviewSummary(review) {
         h('th', { scope: 'row' }, label), h('td', {}, count),
       ]))),
     ]),
-    h('p', { class: 'muted' }, 'La recherche de bugs techniques viendra plus tard. Aucun point relevé ne signifie pas que l’analyse est sans erreur.'),
+    h('p', { class: 'muted' }, 'Relecture documentaire seulement. Pour tester réellement les accès, secrets et permissions, utilise la Vérification active ci-dessous. Aucun point relevé ici ne signifie pas que l’analyse est sans erreur.'),
     h('details', { class: 'copilot-summary-details copilot-review-details' }, [
       h('summary', {}, [icon('info', { size: 16 }), 'Détails et points à confirmer']),
       renderAnalysisHtml(review.detailsHtml, 'https://fstq.visualstudio.com', []),
@@ -507,11 +546,34 @@ function renderReviewSummary(review) {
   ]);
 }
 
+function renderVerificationSummary(verification) {
+  return h('div', { class: 'copilot-verification-summary' }, [
+    h('h3', {}, 'Synthèse'),
+    h('p', {}, verification.summary),
+    h('table', { class: 'copilot-summary-table copilot-verification-table' }, [
+      h('caption', {}, 'Résultats testés réellement (Azure CLI, API internes, dépôts)'),
+      h('thead', {}, h('tr', {}, [
+        h('th', { scope: 'col' }, 'Catégorie'), h('th', { scope: 'col' }, 'Nombre'),
+      ])),
+      h('tbody', {}, [
+        ['Confirmés', verification.confirmedCount.toLocaleString('fr-CA')],
+        ['Infirmés', verification.deniedCount.toLocaleString('fr-CA')],
+        ['Non testables', verification.untestableCount.toLocaleString('fr-CA')],
+      ].map(([label, count]) => h('tr', {}, [
+        h('th', { scope: 'row' }, label), h('td', {}, count),
+      ]))),
+    ]),
+    h('p', { class: 'muted' }, 'Ces résultats viennent de vrais appels (Azure CLI, API internes, lecture des dépôts) ; les éléments non testables n’ont été ni confirmés ni infirmés.'),
+    h('details', { class: 'copilot-summary-details copilot-verification-details' }, [
+      h('summary', {}, [icon('info', { size: 16 }), 'Détails et preuves']),
+      renderAnalysisHtml(verification.detailsHtml, 'https://fstq.visualstudio.com', []),
+    ]),
+  ]);
+}
+
 function renderCopilotAction(id, kind) {
-  const validation = kind === 'validation';
-  const name = validation ? 'validation' : 'estimation';
-  const actionLabel = validation ? 'Valider l’analyse' : 'Estimer avec Copilot';
-  const endpoint = `/api/copilot/workitems/${id}${validation ? '/validation' : ''}`;
+  const config = COPILOT_KIND_CONFIG[kind];
+  const endpoint = `/api/copilot/workitems/${id}${config.endpointSuffix}`;
   let disposed = false;
   let job = null;
   let busy = false;
@@ -523,26 +585,24 @@ function renderCopilotAction(id, kind) {
   let term = null;
   let fit = null;
   let transcript = '';
-  const status = h('p', { class: 'muted', role: 'status', 'aria-live': 'polite' }, `Vérification des résultats de ${name}…`);
+  const status = h('p', { class: 'muted', role: 'status', 'aria-live': 'polite' }, `Vérification des résultats · ${config.heading}…`);
   const output = h('div', { class: 'copilot-result' });
-  const start = h('button', { type: 'button', class: 'icon-button refresh-button' }, [icon('refresh', { size: 15 }), actionLabel]);
-  const cancel = h('button', { type: 'button' }, `Annuler ${validation ? 'la validation' : 'l’estimation'}`);
+  const start = h('button', { type: 'button', class: 'icon-button refresh-button' }, [icon('refresh', { size: 15 }), config.actionLabel]);
+  const cancel = h('button', { type: 'button' }, `Annuler ${config.cancelNoun}`);
   cancel.hidden = true;
   start.disabled = true;
   const retry = h('button', { type: 'button', onclick: () => refresh() }, 'Réessayer le suivi');
   retry.hidden = true;
   const panel = h('section', { class: 'copilot-panel', 'aria-labelledby': `copilot-${kind}-heading` }, [
     h('div', { class: 'copilot-heading' }, [
-      h('h2', { id: `copilot-${kind}-heading` }, validation ? 'Relecture de l’analyse' : 'Estimation'),
+      h('h2', { id: `copilot-${kind}-heading` }, config.heading),
       h('div', { class: 'row' }, [start, cancel]),
     ]),
-    h('p', { class: 'muted' }, validation
-      ? 'Repère les incohérences, cas manquants et points à confirmer avec l’analyste. Le texte et les surlignages sont transmis sur ton clic ; ni le code ni les images ne sont vérifiés.'
-      : 'Fourchette en heures de travail, avec les explications à la demande. Le texte et les surlignages sont transmis sur ton clic ; images exclues, aucun accès au code ni aux commandes.'),
+    h('p', { class: 'muted' }, config.description),
     status, output, retry,
   ]);
   if (showCopilotTerminal()) {
-    const terminalEl = h('div', { class: 'copilot-terminal', 'aria-label': `Terminal de ${name} Copilot, lecture seule` });
+    const terminalEl = h('div', { class: 'copilot-terminal', 'aria-label': `Terminal de ${config.heading}, lecture seule` });
     const consoleDetails = h('details', { class: 'copilot-console', open: '' }, [
       h('summary', {}, 'Terminal d’exécution · lecture seule'),
       h('p', { class: 'muted' }, 'Suit le même traitement en arrière-plan, sans lancer une deuxième session.'),
@@ -571,23 +631,24 @@ function renderCopilotAction(id, kind) {
     start.setAttribute('aria-busy', String(busy || running));
     start.innerHTML = '';
     start.appendChild(icon('refresh', { size: 15 }));
-    start.appendChild(document.createTextNode(running ? validation ? 'Validation en cours…' : 'Estimation en cours…'
-      : busy ? 'Lancement…' : job?.status === 'completed' ? validation ? 'Relancer la validation' : 'Relancer l’estimation' : actionLabel));
+    start.appendChild(document.createTextNode(running ? config.runningLabel
+      : busy ? 'Lancement…' : job?.status === 'completed' ? config.relaunchLabel : config.actionLabel));
     cancel.hidden = !running;
     cancel.disabled = busy;
     cancel.setAttribute('aria-busy', String(busy));
-    cancel.textContent = busy ? 'Annulation…' : `Annuler ${validation ? 'la validation' : 'l’estimation'}`;
+    cancel.textContent = busy ? 'Annulation…' : `Annuler ${config.cancelNoun}`;
     if (job) {
       status.className = job.status === 'failed' ? 'error' : 'muted';
       status.setAttribute('role', job.status === 'failed' ? 'alert' : 'status');
-      status.textContent = running ? `${validation ? 'Validation' : 'Estimation'} en arrière-plan… Tu peux changer de page et revenir ici.`
-        : job.status === 'completed' ? validation ? 'Relecture documentaire terminée · Les remarques restent à confirmer.' : 'Estimation indicative terminée · À valider par le développeur.'
+      status.textContent = running ? config.runningStatus
+        : job.status === 'completed' ? config.completedStatus
           : job.error;
       const currentOutput = `${job.status}:${job.output}`;
       if (currentOutput !== lastOutput) {
         output.innerHTML = '';
-        if (!validation && job.status === 'completed' && job.estimate) output.appendChild(renderEstimateSummary(job.estimate));
-        else if (validation && job.status === 'completed' && job.review) output.appendChild(renderReviewSummary(job.review));
+        if (kind === 'estimation' && job.status === 'completed' && job.estimate) output.appendChild(renderEstimateSummary(job.estimate));
+        else if (kind === 'validation' && job.status === 'completed' && job.review) output.appendChild(renderReviewSummary(job.review));
+        else if (kind === 'verification' && job.status === 'completed' && job.verification) output.appendChild(renderVerificationSummary(job.verification));
         else if (job.status === 'completed' && job.html) output.appendChild(renderAnalysisHtml(job.html, 'https://fstq.visualstudio.com', []));
         lastOutput = currentOutput;
       }
@@ -599,7 +660,7 @@ function renderCopilotAction(id, kind) {
         transcript = next;
       }
     } else if (!loading) {
-      status.textContent = `Aucune ${name} lancée. Le résultat restera disponible ici pendant cette session du hub.`;
+      status.textContent = config.idleStatus;
     }
     if (running && polling === null) polling = window.setInterval(() => { if (!pending) refresh(); }, 1000);
     if (!running) stopPolling();
@@ -635,7 +696,7 @@ function renderCopilotAction(id, kind) {
     revision++;
     stopPolling();
     update();
-    status.textContent = action === 'cancel' ? `Annulation de ${name}…` : 'Lancement de Copilot…';
+    status.textContent = action === 'cancel' ? `Annulation de ${config.cancelNoun}…` : 'Lancement de Copilot…';
     try {
       const data = await api(`${endpoint}${action === 'cancel' ? '/cancel' : ''}`, { method: 'POST', body: {} });
       if (disposed) return;

@@ -38,6 +38,8 @@ Ne regroupe pas plusieurs problèmes indépendants dans un même élément.
 N'invente pas de problème pour remplir une liste vide : utilise `[]`.
 Un nombre nul de remarques ne garantit pas l'absence d'erreurs.
 
-La recherche de bugs techniques sera ajoutée plus tard : ne fournis aucun
-compteur de bugs et ne prétends pas avoir vérifié les accès HTTP, le code
-ou le fonctionnement réel des systèmes.
+Ne fournis aucun compteur de bugs et ne prétends pas avoir vérifié les accès
+HTTP, le code ou le fonctionnement réel des systèmes : cette relecture reste
+documentaire. Le test réel des accès, secrets et permissions (Azure CLI, appels
+API, lecture des dépôts) est fait séparément par la vérification active, une
+action distincte et plus lente proposée après cette relecture.

@@ -348,8 +348,10 @@ export function createApiRouter(deps: RouteDeps): Router {
     next();
   });
 
-  for (const kind of ['estimation', 'validation'] as const) {
-    const path = `/copilot/workitems/:id${kind === 'validation' ? '/validation' : ''}`;
+  const KIND_PATH_SUFFIXES = { estimation: '', validation: '/validation', verification: '/verification' } as const;
+  const KIND_CANCEL_LABELS = { estimation: 'l’estimation', validation: 'la validation', verification: 'la vérification active' } as const;
+  for (const kind of ['estimation', 'validation', 'verification'] as const) {
+    const path = `/copilot/workitems/:id${KIND_PATH_SUFFIXES[kind]}`;
     router.get(path, (req, res) => {
       res.json({ job: copilot.get(Number(req.params.id), kind) });
     });
@@ -365,7 +367,7 @@ export function createApiRouter(deps: RouteDeps): Router {
       try {
         res.json({ job: await copilot.cancel(Number(req.params.id), kind) });
       } catch (error) {
-        res.status(502).json({ error: `Impossible d’annuler ${kind === 'validation' ? 'la validation' : 'l’estimation'} : ${toMessage(error)}` });
+        res.status(502).json({ error: `Impossible d’annuler ${KIND_CANCEL_LABELS[kind]} : ${toMessage(error)}` });
       }
     });
   }
