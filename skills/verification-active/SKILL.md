@@ -54,6 +54,16 @@ et ne classe **jamais** un élément `untestable` juste parce que la valeur n'es
 dans le dépôt (voir section 4). Ce n'est un manque d'information réel que si cette
 recherche n'a vraiment rien donné.
 
+**Règle n°6 : l'identité qui teste n'est pas l'identité qui tournera en
+production.** `az` tourne avec **ton** compte Azure AD personnel (`az account
+show`), jamais avec l'identité managée (Managed Identity) de la Logic App/Function
+cible. Un secret/une API « confirmé » prouve seulement que *ton* compte y a accès
+— pas que l'identité managée réelle l'aura une fois déployée : elle doit être
+onboardée séparément (rôle RBAC, Access Policy, `CREATE USER ... FROM EXTERNAL
+PROVIDER`...), même si ton propre test réussit. Rappelle **toujours** cette limite
+dans `limitations`, avec le compte utilisé (`az account show --query user.name -o
+tsv`) — un `confirmed` sans cette nuance donnerait une fausse confiance.
+
 ## 1. Repérer ce qui est testable dans l'analyse fournie
 
 À partir du même contexte JSON que la relecture documentaire (texte, surlignages,
@@ -68,6 +78,14 @@ liens) :
   section 4
 - Un tableau de mapping M-Files (alias `PD.`/`CL.`/`VL.`/`OT.`/`WF.`/`WFS.`/`ST.`),
   si l'analyse touche M-Files/GED
+- Toute publication d'événement via MS Gestion Événements (route
+  `.../integration/evenements/abonnements/notifications`, champ `action`) — voir
+  section 7
+- Plusieurs environnements cibles mentionnés (TI, **TI-MIG**, TA, **TA-MIG**,
+  PROD) : chaque « -MIG » est une ressource et une identité **distinctes** de son
+  environnement de base, même si le code est identique — un accès confirmé en TI
+  ne dit rien sur TI-MIG. Traite chaque environnement mentionné comme un test
+  séparé plutôt que d'extrapoler le résultat de l'un aux autres.
 
 Si rien de tout ça n'est présent ou identifiable, dis-le clairement dans `summary`
 et renvoie des listes vides — n'invente pas un test à faire.
@@ -77,7 +95,10 @@ et renvoie des listes vides — n'invente pas un test à faire.
 Lance `az account show`. Si la commande échoue (pas de session `az login` active),
 toute vérification Azure CLI devient non testable — classe-le une seule fois dans
 `untestable`, n'essaie jamais de te connecter toi-même (aucun mot de passe
-disponible).
+disponible). Si elle réussit, note le compte connecté
+(`az account show --query user.name -o tsv`) : il sert dans `limitations` (Règle
+n°6) — tout ce qui sera confirmé plus bas l'est avec **ce** compte, pas avec
+l'identité managée cible.
 
 ## 3. Secrets Azure Key Vault
 
@@ -117,10 +138,46 @@ ordre :
 3. Si une valeur trouvée est elle-même une référence Key Vault
    (`@Microsoft.KeyVault(...)`) ou ressemble à un nom de secret plutôt qu'à une
    valeur littérale, vérifie l'existence de ce secret dans le coffre correspondant
-   (même méthode que la section 3) avant de supposer qu'il est déjà résolu.
+   (même méthode que la section 3) avant de supposer qu'il est déjà résolu. **Sauf
+   pour `identifiantApplication`** : ce champ n'est **jamais** un secret (c'est un
+   GUID littéral enregistré auprès de MS-GestionAuthentification). S'il est câblé
+   comme référence Key Vault dans la config, c'est un bug de config déjà vu en
+   production (erreur `VE000107` « IdentifiantApplication doit être un GUID ») —
+   classe-le directement en `denied` avec cette explication, ne le « résous » pas
+   comme un secret normal.
 4. Seulement si cette recherche n'a vraiment rien donné nulle part, classe
    l'élément en `untestable` en précisant explicitement où tu as cherché (quels
    fichiers, quel dépôt) et ce qui manque.
+
+**Quels champs sont vraiment des secrets** (pour éviter de chercher au mauvais
+endroit) :
+
+| Champ | Secret ? | Où |
+|---|---|---|
+| `nomUtilisateur` | Non | littéral dans la config |
+| `motDePasse` | **Oui** | Key Vault, nom standard `UserApplicationPassword` |
+| `identifiantApplication` | Non (GUID) | littéral dans la config — jamais Key Vault |
+| `ressource` / `BaseAddress` | Non | littéral dans la config |
+| `Ocp-Apim-Subscription-Key` | **Oui** | Key Vault |
+
+**BaseAddress/gateway attendu par environnement** — signale un écart si la config
+d'un environnement pointe sur le gateway d'un autre (ex. TI-MIG configuré avec
+l'URL de TI « pour simplifier ») :
+
+| Environnement | Gateway attendu |
+|---|---|
+| dev | `api-ti.fondsdev.com` (partagé avec TI) |
+| ti | `api-ti.fondsdev.com` |
+| ti-mig | `api-mig-ti.fondsdev.com` |
+| ta | `api-ta.fondsdev.com` |
+| ta-mig | `api-mig-ta.fondsdev.com` |
+| prod | `api.fondsftq.com` |
+
+Le GUID `identifiantApplication` est généralement **partagé** entre dev/ti/ti-mig/ta/ta-mig
+mais **distinct en PROD**, et n'est pas garanti valide sur un gateway qu'il n'a pas
+été testé contre (un GUID qui fonctionne sur `api-ti` n'est pas automatiquement
+enregistré sur `api-mig-ti`). Précise toujours contre quel gateway le test a
+réellement été fait.
 
 ### 4.2 Utiliser les vraies valeurs trouvées
 
@@ -135,6 +192,12 @@ Une fois de vraies valeurs en main (littérales dans l'analyse ou résolues en 4
    (200/401/403/404) : confirmé si 200 ; infirmé si 401/403 malgré un claim
    présent (signale l'hypothèse d'une deuxième couche d'autorisation, documentée
    dans `ddsa-preflight`) ; non testable si aucune route de lecture sûre n'existe.
+   **Si la route est paramétrée par une valeur de type/catégorie de ressource**
+   (ex. un `TypeDocument`, un code de catégorie) **et qu'elle échoue malgré un rôle
+   correct**, ne t'arrête pas au rôle : vérifie aussi que cette valeur précise est
+   connue du microservice cible (table de référence/endpoint de liste, à trouver
+   en lisant son code — Règle n°4) — une valeur de type totalement inconnue du
+   service cible donne une liste de droits vide quel que soit le rôle attribué.
 4. Pour une permission d'écriture (création/modification/suppression), ne l'appelle
    jamais : vérifie seulement la présence du claim dans le JWT et classe en
    `untestable` en précisant cette limite.
@@ -153,6 +216,29 @@ Quand l'analyse ou le contexte cite un microservice interne, cherche son dépôt
 d'affirmer la forme exacte d'une route ou d'un type — ne te fie jamais au nom du
 endpoint seul.
 
+## 7. Publication d'événements (MS Gestion Événements)
+
+Si l'analyse décrit une publication d'événement (route
+`.../integration/evenements/abonnements/notifications`, champ `action`), **ne pas
+appeler cette route réellement** : publier un événement a un vrai effet de bord
+(déclenche des abonnés en aval) — ce n'est pas l'exception « jeton
+d'authentification » de la Règle n°2. Le test ici est une comparaison de texte,
+pas un appel :
+
+1. Compare le format exact de la valeur `action` telle que configurée dans le
+   dépôt (`appsettings*.json`/config) avec celui précisé dans l'analyse, caractère
+   par caractère — un préfixe/suffixe en trop (ex. un `FondsFTQ.` ajouté par
+   erreur) casse silencieusement le routage côté serveur (`MessagingEntityNotFound`)
+   même si « le bon » topic existe par ailleurs.
+2. Si un autre dépôt Fonds FTQ publie déjà une action de la même famille avec
+   succès (`grep` sous `C:\Codezone\Fond`), compare aussi avec ce pattern qui
+   fonctionne.
+3. Ne recommande jamais la création d'un nouveau topic Service Bus sur la seule
+   base d'un `MessagingEntityNotFound` : une règle de routage par pattern/wildcard
+   peut déjà couvrir plusieurs valeurs d'`action` vers un seul topic existant —
+   classe ce point en `untestable` (confirmation du routage réel à faire avec
+   l'équipe propriétaire) plutôt que d'affirmer qu'un topic manque.
+
 ## Réponse attendue
 
 Réponds uniquement avec un objet JSON conforme au schéma imposé :
@@ -168,7 +254,12 @@ Réponds uniquement avec un objet JSON conforme au schéma imposé :
 - `untestable` : éléments qui n'ont pu être ni confirmés ni infirmés par un vrai
   test (écriture non testable à l'aveugle, az non connecté, information
   manquante...) — précise toujours pourquoi.
-- `limitations` : limites globales de cette vérification.
+- `limitations` : limites globales de cette vérification. Inclut **toujours** :
+  le compte `az` utilisé pour les tests (Règle n°6, ≠ identité managée cible) ;
+  le rappel que la config lue vient du dépôt local, qui peut différer de la
+  config réellement injectée en TI/TA/PROD par le pipeline au moment du
+  déploiement ; et la liste des environnements/gateways mentionnés dans
+  l'analyse mais **non** testés explicitement (section 1, dernier point).
 
 Chaque élément des listes `confirmed`/`denied`/`untestable` est un texte détaillé en
 Markdown : ce qui a été testé, la commande/l'appel réel effectué (sans jamais
