@@ -30,9 +30,12 @@ const state = {
 };
 
 let azureRequest = null;
+let manualAzureRequest = null;
 let pullRequestHistory = null;
 let greetingEl = null;
 let analysisRequest = 0;
+let disposeCopilotView = null;
+const COPILOT_TERMINAL_KEY = 'nexus-fondftq:copilot-terminal';
 const analysisCache = new Map();
 const ANALYSIS_CACHE_TTL = 5 * 60_000;
 let analysisPrefetch = null;
@@ -44,7 +47,7 @@ let calendarSync = null;
 let calendarTimer = null;
 let calendarLastSyncAt = 0;
 let azureGeneration = 0;
-const AZURE_REFRESH_INTERVAL = 60_000;
+const AZURE_REFRESH_INTERVAL = 10 * 60_000;
 
 // ---------- tiny DOM helper ----------
 
@@ -80,6 +83,8 @@ const ICONS = {
   external: '<path d="M8 5H4.6A1.6 1.6 0 0 0 3 6.6v8.8A1.6 1.6 0 0 0 4.6 17h8.8A1.6 1.6 0 0 0 15 15.4V12M11 3h6v6M9.5 10.5 17 3"/>',
   comment: '<path d="M3 4.5h14v9H8.2L5 17v-3.5H3Z"/>',
   calendar: '<rect x="3" y="4.5" width="14" height="12.5" rx="1.5"/><path d="M6.5 2.5v4M13.5 2.5v4M3 8h14M6.5 11h2M11.5 11h2M6.5 14h2"/>',
+  refresh: '<path d="M16.5 7A7 7 0 1 0 17 12M16.5 2.5V7H12"/>',
+  check: '<circle cx="10" cy="10" r="7.5"/><path d="m6.5 10 2.5 2.5 4.5-5"/>',
 };
 
 function icon(name, { filled = false, size = 18 } = {}) {
@@ -198,6 +203,8 @@ function updateGreeting() {
 }
 
 function renderScreen(screenEl) {
+  disposeCopilotView?.();
+  disposeCopilotView = null;
   appEl.innerHTML = '';
   appEl.appendChild(screenEl);
 }
@@ -360,8 +367,11 @@ async function openAnalysis(id, returnNav = state.activeNav, refresh = false) {
   content.appendChild(body);
   renderShell(nav, content);
   function display(context) {
+    disposeCopilotView?.();
+    disposeCopilotView = null;
     body.innerHTML = '';
-    body.appendChild(h('p', { class: 'muted' }, 'Lecture seule · Aucun contenu envoyé à Copilot.'));
+    body.appendChild(h('p', { class: 'muted' }, 'Lecture seule · Copilot reçoit du contenu uniquement si tu lances une estimation.'));
+    body.appendChild(renderCopilotEstimate(id));
     for (const warning of context.warnings) body.appendChild(h('p', { class: 'error', role: 'alert' }, warning));
     const layout = h('div', { class: 'analysis-layout' });
     const sources = h('aside', { class: 'analysis-sources', 'aria-label': 'Sources de l’analyse' }, h('h2', {}, 'Sources'));
@@ -425,6 +435,167 @@ async function openAnalysis(id, returnNav = state.activeNav, refresh = false) {
     progress.textContent = cached?.context ? `Analyse en mémoire affichée · ${error.message}` : error.message;
     content.appendChild(h('button', { type: 'button', onclick: () => openAnalysis(id, back, true) }, 'Réessayer'));
   }
+}
+
+// ---------- estimation Copilot ----------
+
+function showCopilotTerminal() {
+  try {
+    return localStorage.getItem(COPILOT_TERMINAL_KEY) === 'true';
+  } catch (error) {
+    console.warn('Préférence du terminal Copilot indisponible :', error);
+    return false;
+  }
+}
+
+function renderCopilotEstimate(id) {
+  let disposed = false;
+  let job = null;
+  let busy = false;
+  let loading = true;
+  let polling = null;
+  let pending = false;
+  let revision = 0;
+  let lastOutput = null;
+  let term = null;
+  let fit = null;
+  let transcript = '';
+  const status = h('p', { class: 'muted', role: 'status', 'aria-live': 'polite' }, 'Vérification des estimations précédentes…');
+  const output = h('div', { class: 'copilot-result' });
+  const start = h('button', { type: 'button', class: 'icon-button refresh-button' }, [icon('refresh', { size: 15 }), 'Estimer avec Copilot']);
+  const cancel = h('button', { type: 'button' }, 'Annuler l’estimation');
+  cancel.hidden = true;
+  start.disabled = true;
+  const retry = h('button', { type: 'button', onclick: () => refresh() }, 'Réessayer le suivi');
+  retry.hidden = true;
+  const panel = h('section', { class: 'copilot-panel', 'aria-labelledby': 'copilot-heading' }, [
+    h('div', { class: 'copilot-heading' }, [
+      h('h2', { id: 'copilot-heading' }, 'Estimation Copilot'),
+      h('div', { class: 'row' }, [start, cancel]),
+    ]),
+    h('p', { class: 'muted' }, 'Fourchette en heures, étapes et hypothèses. Le texte des descriptions, des wikis liés et les surlignages seront transmis à Copilot sur ton clic. Images exclues ; aucun accès au code ni aux commandes.'),
+    status, output, retry,
+    h('button', { type: 'button', class: 'copilot-settings-link', onclick: () => navigate('connexions') }, 'Configurer Copilot et le terminal'),
+  ]);
+  if (showCopilotTerminal()) {
+    const terminalEl = h('div', { class: 'copilot-terminal', 'aria-label': 'Terminal de l’estimation Copilot, lecture seule' });
+    const consoleDetails = h('details', { class: 'copilot-console', open: '' }, [
+      h('summary', {}, 'Terminal d’exécution · lecture seule'),
+      h('p', { class: 'muted' }, 'Suit la même estimation en arrière-plan, sans lancer une deuxième session.'),
+      terminalEl,
+    ]);
+    consoleDetails.addEventListener('toggle', fitTerminal);
+    panel.appendChild(consoleDetails);
+    term = new Terminal({ convertEol: true, disableStdin: true, cursorBlink: false, scrollback: 3000 });
+    fit = new FitAddon();
+    term.loadAddon(fit);
+    term.open(terminalEl);
+    window.requestAnimationFrame(() => { if (!disposed) fit.fit(); });
+    window.addEventListener('resize', fitTerminal);
+  }
+  function fitTerminal() { if (!disposed) fit?.fit(); }
+  function stopPolling() {
+    if (polling !== null) window.clearInterval(polling);
+    polling = null;
+  }
+  function update() {
+    if (disposed) return;
+    status.className = 'muted';
+    status.setAttribute('role', 'status');
+    const running = job?.status === 'running';
+    start.disabled = loading || busy || running;
+    start.setAttribute('aria-busy', String(busy || running));
+    start.innerHTML = '';
+    start.appendChild(icon('refresh', { size: 15 }));
+    start.appendChild(document.createTextNode(running ? 'Estimation en cours…' : busy ? 'Lancement…' : job?.status === 'completed' ? 'Relancer l’estimation' : 'Estimer avec Copilot'));
+    cancel.hidden = !running;
+    cancel.disabled = busy;
+    cancel.setAttribute('aria-busy', String(busy));
+    cancel.textContent = busy ? 'Annulation…' : 'Annuler l’estimation';
+    if (job) {
+      status.className = job.status === 'failed' ? 'error' : 'muted';
+      status.setAttribute('role', job.status === 'failed' ? 'alert' : 'status');
+      status.textContent = running ? 'Estimation en arrière-plan… Tu peux changer de page et revenir ici.'
+        : job.status === 'completed' ? 'Estimation indicative terminée · À valider par le développeur.'
+          : job.error;
+      const currentOutput = `${job.status}:${job.output}`;
+      if (currentOutput !== lastOutput) {
+        output.innerHTML = '';
+        if (job.status === 'completed' && job.html) output.appendChild(renderAnalysisHtml(job.html, 'https://fstq.visualstudio.com', []));
+        else if (job.output) output.appendChild(h('pre', { class: 'copilot-partial' }, job.output));
+        lastOutput = currentOutput;
+      }
+      if (term) {
+        const next = [...[...job.log, '', job.output].join('\n')].filter((character) =>
+          character === '\n' || character === '\t' || (character.charCodeAt(0) >= 32 && character.charCodeAt(0) !== 127)).join('');
+        if (!next.startsWith(transcript)) { term.reset(); transcript = ''; }
+        term.write(next.slice(transcript.length));
+        transcript = next;
+      }
+    } else if (!loading) {
+      status.textContent = 'Aucune estimation lancée. Le résultat restera disponible ici pendant cette session du hub.';
+    }
+    if (running && polling === null) polling = window.setInterval(() => { if (!pending) refresh(); }, 1000);
+    if (!running) stopPolling();
+  }
+  function showError(error) {
+    if (disposed) return;
+    status.className = 'error';
+    status.setAttribute('role', 'alert');
+    status.textContent = error.message;
+    retry.hidden = false;
+    stopPolling();
+  }
+  async function refresh() {
+    if (disposed || pending) return;
+    const request = revision;
+    pending = true;
+    try {
+      const data = await api(`/api/copilot/workitems/${id}`);
+      if (disposed || request !== revision) return;
+      job = data.job;
+      loading = false;
+      retry.hidden = true;
+      update();
+    } catch (error) {
+      if (request === revision) showError(error);
+    } finally {
+      pending = false;
+    }
+  }
+  async function change(action) {
+    if (busy || disposed) return;
+    busy = true;
+    revision++;
+    stopPolling();
+    update();
+    status.textContent = action === 'cancel' ? 'Annulation de l’estimation…' : 'Lancement de Copilot…';
+    try {
+      const data = await api(`/api/copilot/workitems/${id}${action === 'cancel' ? '/cancel' : ''}`, { method: 'POST', body: {} });
+      if (disposed) return;
+      job = data.job;
+      loading = false;
+      retry.hidden = true;
+      busy = false;
+      update();
+    } catch (error) {
+      busy = false;
+      update();
+      showError(error);
+    }
+  }
+  start.addEventListener('click', () => change('start'));
+  cancel.addEventListener('click', () => change('cancel'));
+  disposeCopilotView = () => {
+    disposed = true;
+    stopPolling();
+    if (term) {
+      window.removeEventListener('resize', fitTerminal);
+      term.dispose();
+    }
+  };
+  void refresh();
+  return panel;
 }
 
 // ---------- calendrier ----------
@@ -1144,6 +1315,7 @@ function refreshAzure() {
       state.azureError = null;
       state.azureLoadedAt = Date.now();
       prefetchMyCourt();
+      if (typeof data.accountKey === 'string') refreshPullRequestHistory();
     })
     .catch((err) => {
       if (generation === azureGeneration) state.azureError = err.message;
@@ -1159,6 +1331,57 @@ function refreshAzure() {
   return request;
 }
 
+function refreshPullRequestHistory(force = false) {
+  const history = pullRequestHistory ?? (pullRequestHistory = { data: null, error: null, loadedAt: 0, request: null });
+  if (history.request || (!force && (history.error || (history.loadedAt
+    && Date.now() - history.loadedAt < AZURE_REFRESH_INTERVAL
+    && new Date(history.loadedAt).toDateString() === new Date().toDateString())))) return history.request;
+  const revision = state.azureConnectionRevision;
+  const generation = azureGeneration;
+  history.error = null;
+  history.request = api('/api/azure-devops/pullrequests/history')
+    .then((data) => {
+      if (history !== pullRequestHistory || generation !== azureGeneration) return;
+      if (data.azureConnectionRevision !== revision || revision !== state.azureConnectionRevision) {
+        throw new Error('La connexion Azure DevOps a changé. Actualise la page.');
+      }
+      if (!Array.isArray(data.pullRequests) || !Array.isArray(data.errors)
+        || !Number.isFinite(Date.parse(data.startDate)) || !Number.isFinite(Date.parse(data.endDate))
+        || !data.pullRequests.every((pr) => Number.isSafeInteger(pr.id) && typeof pr.title === 'string'
+          && typeof pr.project === 'string' && typeof pr.repository === 'string' && typeof pr.url === 'string'
+          && ['active', 'completed', 'abandoned'].includes(pr.status) && Number.isFinite(Date.parse(pr.creationDate)))) {
+        throw new Error('Historique des PR invalide. Réessaie avec Actualiser.');
+      }
+      history.data = data;
+      history.loadedAt = Date.now();
+    })
+    .catch((error) => { if (history === pullRequestHistory && generation === azureGeneration) history.error = error.message; })
+    .finally(() => {
+      history.request = null;
+      if (history === pullRequestHistory && state.dashboardVisible && state.activeNav === 'pullrequests') {
+        renderOverview({ focus: 'pullrequests', refresh: false });
+      }
+    });
+  return history.request;
+}
+
+function refreshManually(focus) {
+  if (manualAzureRequest) return manualAzureRequest;
+  const pending = Promise.all([
+    refreshAzure(),
+    focus === 'pullrequests' ? refreshPullRequestHistory(true) : null,
+  ]).finally(() => {
+    if (manualAzureRequest !== pending) return;
+    manualAzureRequest = null;
+    if (state.dashboardVisible) {
+      renderOverview({ focus: state.activeNav === 'overview' ? undefined : state.activeNav, refresh: false });
+    }
+  });
+  manualAzureRequest = pending;
+  renderOverview({ focus, refresh: false });
+  return pending;
+}
+
 function renderOverview({ focus, refresh = true } = {}) {
   notificationIndicators = [];
   if (refresh && !azureRequest && (!state.azureLoadedAt || Date.now() - state.azureLoadedAt >= AZURE_REFRESH_INTERVAL)) {
@@ -1166,13 +1389,17 @@ function renderOverview({ focus, refresh = true } = {}) {
   }
   const d = state.azure;
 
+  const refreshIcon = icon('refresh', { size: 14 });
+  refreshIcon.setAttribute('aria-hidden', 'true');
+  const refreshButton = h('button', {
+    type: 'button', class: 'refresh-button',
+    'aria-busy': manualAzureRequest ? 'true' : 'false',
+    onclick: () => refreshManually(focus),
+  }, [refreshIcon, manualAzureRequest ? 'Actualisation…' : 'Actualiser']);
+  refreshButton.disabled = Boolean(manualAzureRequest);
   const header = h('div', { class: 'page-header' }, [
     h('div', {}, [h('h1', {}, focus === 'pullrequests' ? 'Pull requests' : focus === 'workitems' ? 'Éléments de travail' : 'Overview'), h('div', { class: 'sub' }, 'fstq.visualstudio.com')]),
-    h('button', { type: 'button', onclick: () => {
-      refreshAzure();
-      if (focus === 'pullrequests') refreshPullRequestHistory(true);
-      renderOverview({ focus, refresh: false });
-    } }, 'Actualiser'),
+    refreshButton,
   ]);
 
   const content = h('div', {}, [header]);
@@ -1223,8 +1450,8 @@ function renderOverview({ focus, refresh = true } = {}) {
         cells: [
           h('span', { class: 'c-id' }, `!${pr.id}`),
           h('span', { class: 'c-title' }, pr.title),
-          h('span', { class: 'c-project' }, pr.project),
-          h('span', { class: 'c-state' }, pr.repository),
+          h('span', { class: 'c-project', title: pr.repository }, pr.repository),
+          h('span', { class: 'c-state' }, 'Active'),
           commentLabel,
         ],
       });
@@ -1237,41 +1464,10 @@ function renderOverview({ focus, refresh = true } = {}) {
       });
       return row;
     });
-    sections.appendChild(wrapRack('Pull requests actives', prRows));
+    const activePrs = wrapRack('Pull requests actives', prRows, 'Dépôt');
+    activePrs.className = 'pr-active';
+    sections.appendChild(activePrs);
     if (focus === 'pullrequests') sections.appendChild(renderPullRequestHistory());
-  }
-
-  function refreshPullRequestHistory(force = false) {
-    const history = pullRequestHistory ?? (pullRequestHistory = { data: null, error: null, loadedAt: 0, request: null });
-    if (history.request || (!force && (history.error || (history.loadedAt
-      && Date.now() - history.loadedAt < AZURE_REFRESH_INTERVAL
-      && new Date(history.loadedAt).toDateString() === new Date().toDateString())))) return;
-    const revision = state.azureConnectionRevision;
-    const generation = azureGeneration;
-    history.error = null;
-    history.request = api('/api/azure-devops/pullrequests/history')
-      .then((data) => {
-        if (history !== pullRequestHistory || generation !== azureGeneration) return;
-        if (data.azureConnectionRevision !== revision || revision !== state.azureConnectionRevision) {
-          throw new Error('La connexion Azure DevOps a changé. Actualise la page.');
-        }
-        if (!Array.isArray(data.pullRequests) || !Array.isArray(data.errors)
-          || !Number.isFinite(Date.parse(data.startDate)) || !Number.isFinite(Date.parse(data.endDate))
-          || !data.pullRequests.every((pr) => Number.isSafeInteger(pr.id) && typeof pr.title === 'string'
-            && typeof pr.project === 'string' && typeof pr.repository === 'string' && typeof pr.url === 'string'
-            && ['active', 'completed', 'abandoned'].includes(pr.status) && Number.isFinite(Date.parse(pr.creationDate)))) {
-          throw new Error('Historique des PR invalide. Réessaie avec Actualiser.');
-        }
-        history.data = data;
-        history.loadedAt = Date.now();
-      })
-      .catch((error) => { if (history === pullRequestHistory && generation === azureGeneration) history.error = error.message; })
-      .finally(() => {
-        history.request = null;
-        if (history === pullRequestHistory && state.dashboardVisible && state.activeNav === 'pullrequests') {
-          renderOverview({ focus: 'pullrequests', refresh: false });
-        }
-      });
   }
 
   function renderPullRequestHistory() {
@@ -1292,8 +1488,8 @@ function renderOverview({ focus, refresh = true } = {}) {
         href: pr.url,
         cells: [
           h('span', { class: 'c-id' }, `!${pr.id}`),
-          h('span', { class: 'c-title', title: pr.repository }, pr.title),
-          h('span', { class: 'c-project' }, pr.project),
+          h('span', { class: 'c-title', title: pr.title }, pr.title),
+          h('span', { class: 'c-project', title: pr.repository }, pr.repository),
           h('span', { class: 'c-state' }, labels[pr.status]),
           h('time', { class: 'c-when', datetime: pr.creationDate, title: new Date(pr.creationDate).toLocaleString('fr-CA') }, new Date(pr.creationDate).toLocaleDateString('fr-CA', { day: 'numeric', month: 'short' })),
         ],
@@ -1304,7 +1500,7 @@ function renderOverview({ focus, refresh = true } = {}) {
         row.addEventListener('auxclick', (event) => { if (event.button === 1) markPullRequestRead(active); });
       }
       return row;
-    }), 'Créée le'));
+    }), 'Créée le', 'Dépôt'));
     return section;
   }
 
@@ -1312,12 +1508,12 @@ function renderOverview({ focus, refresh = true } = {}) {
   renderShell(focus ?? 'overview', content, true);
 }
 
-function buildRackBody(rows, dateLabel = '') {
+function buildRackBody(rows, dateLabel = '', projectLabel = 'Projet') {
   const rack = h('div', { class: 'rack' }, [
     h('div', { class: 'rack-head' }, [
       h('span', { class: 'c-id' }, 'ID'),
       h('span', { class: 'c-title' }, 'Titre'),
-      h('span', { class: 'c-project' }, 'Projet'),
+      h('span', { class: 'c-project' }, projectLabel),
       h('span', { class: 'c-state' }, 'État'),
       h('span', { class: 'c-when' }, dateLabel),
     ]),
@@ -1330,10 +1526,10 @@ function buildRackBody(rows, dateLabel = '') {
   return rack;
 }
 
-function wrapRack(title, rows) {
+function wrapRack(title, rows, projectLabel = 'Projet') {
   const wrap = h('div', {});
   wrap.appendChild(h('h2', {}, title));
-  wrap.appendChild(buildRackBody(rows));
+  wrap.appendChild(buildRackBody(rows, '', projectLabel));
   return wrap;
 }
 
@@ -1423,8 +1619,11 @@ async function renderConnections() {
   card.appendChild(disconnectButton);
   card.appendChild(h('p', { class: 'muted' }, 'La déconnexion retire le jeton du hub, sans déconnecter Azure CLI des autres outils.'));
 
-  content.appendChild(card);
+  const copilotConnection = renderCopilotConnection();
+  content.appendChild(h('div', { class: 'connections-grid' }, [card, copilotConnection.card]));
   renderShell('connexions', content);
+  disposeCopilotView = copilotConnection.dispose;
+  void copilotConnection.verify();
 
   for (const button of [cliButton, patButton, disconnectButton]) button.disabled = true;
 
@@ -1445,6 +1644,7 @@ async function renderConnections() {
       notifications = null;
       notificationAccount = null;
       azureRequest = null;
+      manualAzureRequest = null;
       state.azure = null;
       updateGreeting();
       state.azureError = null;
@@ -1487,6 +1687,155 @@ async function renderConnections() {
   } finally {
     for (const button of [cliButton, patButton, disconnectButton]) button.disabled = false;
   }
+}
+
+function renderCopilotConnection() {
+  let disposed = false;
+  let busy = null;
+  let polling = null;
+  let current = null;
+  const status = h('p', { class: 'muted', role: 'status', 'aria-live': 'polite' }, 'Vérification de Copilot…');
+  const login = h('button', { type: 'button' }, 'Se connecter à GitHub');
+  const check = h('button', { type: 'button' }, 'Vérifier la connexion');
+  const cancel = h('button', { type: 'button' }, 'Annuler la connexion');
+  cancel.hidden = true;
+  const preference = h('p', { class: 'muted', 'aria-live': 'polite' });
+  const flowError = h('p', { class: 'error', role: 'alert' });
+  flowError.hidden = true;
+  const code = h('code', { class: 'copilot-device-code', tabindex: '0', 'aria-label': 'Code de connexion GitHub' });
+  const authorize = h('a', { target: '_blank', rel: 'noopener noreferrer' }, 'Ouvrir GitHub pour saisir ce code');
+  const copy = h('button', { type: 'button' }, 'Copier le code');
+  const expiry = h('p', { class: 'muted' });
+  const device = h('div', { class: 'copilot-device' }, [
+    h('p', {}, '1. Copie ce code :'),
+    code, h('div', { class: 'row' }, copy),
+    h('p', {}, ['2. ', authorize]),
+    h('p', { class: 'muted' }, '3. Valide sur GitHub. Le hub détectera automatiquement la connexion. Ne saisis que le code affiché ici.'),
+    expiry,
+  ]);
+  device.hidden = true;
+  const terminal = h('input', { type: 'checkbox' });
+  terminal.checked = showCopilotTerminal();
+  terminal.addEventListener('change', () => {
+    try {
+      localStorage.setItem(COPILOT_TERMINAL_KEY, String(terminal.checked));
+      preference.className = 'muted';
+      preference.textContent = 'Préférence enregistrée sur ce navigateur.';
+    } catch (error) {
+      preference.className = 'error';
+      preference.textContent = `Impossible d’enregistrer la préférence : ${error.message}`;
+    }
+  });
+  const card = h('div', { class: 'card copilot-connection' }, [
+    h('h3', {}, 'GitHub Copilot'),
+    h('p', { class: 'muted' }, 'Le hub utilise le compte de Copilot CLI. Un abonnement Copilot autorisant cette utilisation est nécessaire.'),
+    status,
+    h('div', { class: 'row' }, [login, check, cancel]),
+    device, flowError,
+    h('p', { class: 'muted' }, 'Le code de connexion apparaît ici avant l’ouverture de GitHub. Aucun jeton à coller dans le hub.'),
+    h('h3', {}, 'Pendant une estimation'),
+    h('label', { class: 'copilot-setting' }, [terminal, 'Afficher le terminal intégré']),
+    h('p', { class: 'muted' }, 'Le terminal montre la sortie de l’estimation en lecture seule. Le traitement continue si tu changes de page.'),
+    preference,
+    h('p', { class: 'muted' }, 'Les identifiants restent gérés par Copilot CLI. Pour déconnecter ce compte des outils CLI : copilot logout.'),
+  ]);
+  function stopPolling() {
+    if (polling !== null) window.clearInterval(polling);
+    polling = null;
+  }
+  function buttons() {
+    const waiting = current?.loginFlow?.status === 'waiting';
+    login.disabled = !!busy;
+    check.disabled = !!busy;
+    cancel.disabled = !!busy;
+    cancel.hidden = !waiting;
+    login.setAttribute('aria-busy', String(busy === 'login'));
+    check.setAttribute('aria-busy', String(busy === 'verify'));
+    cancel.setAttribute('aria-busy', String(busy === 'cancel'));
+    login.textContent = busy === 'login' ? 'Génération du code…' : waiting ? 'Ouvrir GitHub'
+      : current?.connected ? 'Se reconnecter à GitHub' : 'Se connecter à GitHub';
+    check.textContent = busy === 'verify' ? 'Vérification…' : current?.connected ? 'Actualiser l’état' : 'Vérifier la connexion';
+    cancel.textContent = busy === 'cancel' ? 'Annulation…' : 'Annuler la connexion';
+  }
+  function show(result) {
+    current = result;
+    const flow = result.loginFlow;
+    const waiting = flow?.status === 'waiting';
+    status.innerHTML = '';
+    if (result.connected && !waiting) {
+      status.className = 'copilot-connection-status';
+      const account = h('strong');
+      account.textContent = `Connecté à Copilot${result.login ? ` · ${result.login}` : ''}`;
+      status.appendChild(account);
+      status.appendChild(h('span', { class: 'copilot-connection-check', 'aria-hidden': 'true' }, icon('check', { size: 20 })));
+    } else {
+      status.className = 'muted';
+      status.textContent = waiting ? 'Un code est prêt. Copie-le ci-dessous, puis saisis-le sur GitHub.'
+        : 'Copilot n’est pas connecté. Connecte ton compte GitHub pour lancer une estimation.';
+    }
+    device.hidden = !waiting;
+    code.textContent = waiting ? flow.userCode : '';
+    flowError.hidden = flow?.status !== 'failed';
+    flowError.textContent = flow?.status === 'failed' ? flow.error : '';
+    if (waiting) {
+      authorize.setAttribute('href', flow.verificationUri);
+      expiry.textContent = `Code valable jusqu’à ${new Intl.DateTimeFormat('fr-CA', { hour: '2-digit', minute: '2-digit' }).format(new Date(flow.expiresAt))}.`;
+      if (polling === null) polling = window.setInterval(() => request('verify'), 2000);
+    } else stopPolling();
+    buttons();
+  }
+  async function request(action) {
+    if (busy || disposed) return;
+    busy = action;
+    buttons();
+    if (action === 'login') {
+      status.className = 'muted';
+      status.innerHTML = '';
+      status.textContent = 'Génération du code de connexion GitHub…';
+    }
+    try {
+      const result = await api(`/api/connections/copilot${action === 'cancel' ? '/cancel' : ''}`,
+        action === 'verify' ? {} : { method: 'POST', body: {} });
+      if (!disposed) show(result);
+    } catch (error) {
+      if (disposed) return;
+      status.className = 'error';
+      status.textContent = error.message;
+      stopPolling();
+    } finally {
+      busy = null;
+      if (!disposed) buttons();
+    }
+  }
+  copy.addEventListener('click', async () => {
+    copy.disabled = true;
+    copy.setAttribute('aria-busy', 'true');
+    try {
+      await navigator.clipboard.writeText(code.textContent);
+      preference.className = 'muted';
+      preference.textContent = 'Code copié. Colle-le sur la page GitHub.';
+    } catch (error) {
+      preference.className = 'error';
+      preference.textContent = `Copie impossible : ${error.message}. Sélectionne le code manuellement.`;
+    } finally {
+      copy.disabled = false;
+      copy.setAttribute('aria-busy', 'false');
+    }
+  });
+  login.addEventListener('click', () => {
+    if (current?.loginFlow?.status === 'waiting') {
+      window.open(current.loginFlow.verificationUri, '_blank', 'noopener,noreferrer');
+      status.textContent = 'Sur GitHub, saisis le code affiché ci-dessous.';
+      return;
+    }
+    return request('login');
+  });
+  check.addEventListener('click', () => request('verify'));
+  cancel.addEventListener('click', () => request('cancel'));
+  return {
+    card, verify: () => request('verify'),
+    dispose: () => { disposed = true; stopPolling(); },
+  };
 }
 
 // ---------- copilot actions ----------
@@ -1633,7 +1982,6 @@ function renderTerminal(sessionId, displayCommand) {
   ws.addEventListener('close', () => {
     backBtn.removeAttribute('disabled');
   });
-
   term.onData((data) => {
     if (ws.readyState === WebSocket.OPEN) {
       ws.send(JSON.stringify({ type: 'input', data }));

@@ -1,6 +1,9 @@
 import { describe, expect, it, vi } from 'vitest';
 import { AzureConnection, validateAzureAuthorization } from './azure-connection.js';
 
+const { runCli } = vi.hoisted(() => ({ runCli: vi.fn() }));
+vi.mock('execa', () => ({ execa: runCli }));
+
 function setup() {
   let value: string | null = null;
   const store = {
@@ -13,6 +16,72 @@ function setup() {
 }
 
 describe('Azure DevOps connections', () => {
+  it('lit le jeton et son expiration UTC fournis par Azure CLI sans relancer la commande pour chaque requête', async () => {
+    runCli.mockResolvedValueOnce({ stdout: JSON.stringify({ accessToken: 'test-cli-token', expires_on: Math.floor(Date.now() / 1000) + 3600 }) });
+    const connection = new AzureConnection(() => ({
+      getPassword: async () => null, setPassword: async () => {},
+    }));
+    expect(await connection.authorization()).toBe('Bearer test-cli-token');
+    expect(await connection.authorization()).toBe('Bearer test-cli-token');
+    expect(runCli).toHaveBeenCalledTimes(1);
+    expect(runCli).toHaveBeenCalledWith('az', expect.arrayContaining(['--output', 'json']), { timeout: 30000 });
+    runCli.mockClear();
+  });
+
+  it('partage la commande CLI simultanée et renouvelle le cache après cinq minutes ou avant expiration', async () => {
+    let now = Date.now();
+    const clock = vi.spyOn(Date, 'now').mockImplementation(() => now);
+    try {
+      let release!: (value: { authorization: string; expiresAt: number }) => void;
+      const pending = new Promise<{ authorization: string; expiresAt: number }>((resolve) => { release = resolve; });
+      const cli = vi.fn(async () => ({ authorization: 'Bearer refreshed', expiresAt: now + 90_000 }))
+        .mockImplementationOnce(() => pending);
+      const connection = new AzureConnection(() => ({
+        getPassword: async () => null, setPassword: async () => {},
+      }), cli);
+      const first = connection.authorization();
+      const concurrent = connection.authorization();
+      await vi.waitFor(() => expect(cli).toHaveBeenCalledTimes(1));
+      release({ authorization: 'Bearer initial', expiresAt: now + 3600_000 });
+      expect(await Promise.all([first, concurrent])).toEqual(['Bearer initial', 'Bearer initial']);
+      expect(await connection.authorization()).toBe('Bearer initial');
+      expect(cli).toHaveBeenCalledTimes(1);
+      now += 5 * 60_000;
+      expect(await connection.authorization()).toBe('Bearer refreshed');
+      expect(cli).toHaveBeenCalledTimes(2);
+      now += 30_000;
+      expect(await connection.authorization()).toBe('Bearer refreshed');
+      expect(cli).toHaveBeenCalledTimes(3);
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  it('ne cache ni une erreur ni un jeton sans expiration et ne restaure pas un cache invalidé pendant son chargement', async () => {
+    let saved: string | null = null;
+    let release!: (value: { authorization: string; expiresAt: number }) => void;
+    const pending = new Promise<{ authorization: string; expiresAt: number }>((resolve) => { release = resolve; });
+    const cli = vi.fn<() => Promise<string | { authorization: string; expiresAt: number }>>()
+      .mockRejectedValueOnce(new Error('CLI indisponible'))
+      .mockImplementationOnce(() => pending)
+      .mockResolvedValue('Bearer current');
+    const connection = new AzureConnection(() => ({
+      getPassword: async () => saved, setPassword: async (value) => { saved = value; },
+    }), cli, async () => {});
+    await expect(connection.authorization()).rejects.toThrow('CLI indisponible');
+    const old = connection.authorization();
+    await vi.waitFor(() => expect(cli).toHaveBeenCalledTimes(2));
+    await connection.disconnect();
+    release({ authorization: 'Bearer old', expiresAt: Date.now() + 3600_000 });
+    await old;
+    await expect(connection.authorization()).rejects.toThrow('Connecte Azure DevOps');
+    await connection.connectCli();
+    expect(await connection.authorization()).toBe('Bearer current');
+    expect(cli).toHaveBeenCalledTimes(4);
+    await connection.authorization();
+    expect(cli).toHaveBeenCalledTimes(5);
+  });
+
   it('conserve la compatibilité CLI et persiste un PAT validé sans le renvoyer comme méthode', async () => {
     const { connection, validate } = setup();
     expect(await connection.method()).toBe('cli');

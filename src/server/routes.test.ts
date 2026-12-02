@@ -4,6 +4,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import type { ActionsFile } from '../actions/types.js';
 import type { RepoContext } from '../context/types.js';
 import type { AnalysisContext } from '../azure-analysis.js';
+import type { CopilotJob } from '../copilot.js';
 import { PtySessionManager } from './pty-session-manager.js';
 import { createApiRouter } from './routes.js';
 
@@ -82,6 +83,24 @@ const history = {
     url: 'https://fstq.visualstudio.com/p/_git/r/pullrequest/1', status: 'completed' as const, creationDate: '2026-12-01T12:00:00Z' }],
 };
 const getPullRequestHistory = vi.fn(async () => history);
+const copilotJob: CopilotJob = {
+  id: 'demo-job', workItemId: 93, status: 'running', createdAt: '2026-12-02T12:00:00Z',
+  output: '', html: '', log: ['Préparation…'],
+};
+const copilot = {
+  connectionStatus: vi.fn(async () => ({ connected: true, login: 'demo' })),
+  login: vi.fn(async () => ({
+    connected: false, loginFlow: {
+      status: 'waiting' as const, userCode: 'DEMO-CODE',
+      verificationUri: 'https://github.com/login/device', expiresAt: '2026-12-02T12:15:00Z',
+    },
+  })),
+  cancelLogin: vi.fn(async () => {}),
+  get: vi.fn<(_id: number) => CopilotJob | null>(() => null),
+  start: vi.fn((_id: number, _load: () => Promise<AnalysisContext>) => copilotJob),
+  cancel: vi.fn(async (_id: number) => ({ ...copilotJob, status: 'cancelled' as const })),
+  clear: vi.fn(async () => {}),
+};
 
 beforeAll(async () => {
   sessions = new PtySessionManager((file, args, options) => {
@@ -97,7 +116,7 @@ beforeAll(async () => {
 
   const app = express();
   app.use(express.json());
-  app.use('/api', createApiRouter({ actionsFile, getRepoContext: () => repoContext, sessions, azureAnalysis: analysis, azureConnection: connection, getPullRequestHistory }));
+  app.use('/api', createApiRouter({ actionsFile, getRepoContext: () => repoContext, sessions, azureAnalysis: analysis, azureConnection: connection, getPullRequestHistory, copilot }));
 
   server = app.listen(0, '127.0.0.1');
   await new Promise<void>((resolve) => server.once('listening', resolve));
@@ -294,5 +313,75 @@ describe('POST /api/actions/:id/start-local', () => {
       body: JSON.stringify({}),
     });
     expect(res.status).toBe(200);
+  });
+});
+
+describe('Copilot local', () => {
+  it('protège la connexion, les lancements et les annulations par Origin et JSON', async () => {
+    const calls = spawned.length;
+    const invalidHeaders: Array<Record<string, string>> = [
+      { 'Content-Type': 'application/json' },
+      { Origin: 'https://example.invalid', 'Content-Type': 'application/json' },
+      { Origin: baseUrl },
+    ];
+    for (const path of ['/connections/copilot', '/connections/copilot/cancel', '/copilot/workitems/93', '/copilot/workitems/93/cancel']) {
+      for (const headers of invalidHeaders) {
+        expect((await fetch(`${baseUrl}/api${path}`, { method: 'POST', headers, body: '{}' })).status).toBe(403);
+      }
+    }
+    expect(spawned).toHaveLength(calls);
+    expect(copilot.start).not.toHaveBeenCalled();
+    expect(copilot.cancel).not.toHaveBeenCalled();
+  });
+
+  it('vérifie la connexion sans cache et fournit un code OAuth sans accepter de commande du navigateur', async () => {
+    const status = await fetch(`${baseUrl}/api/connections/copilot`);
+    expect(status.headers.get('cache-control')).toBe('no-store');
+    expect(await status.json()).toEqual({ connected: true, login: 'demo' });
+    copilot.connectionStatus.mockRejectedValueOnce(new Error('SDK indisponible'));
+    const failed = await fetch(`${baseUrl}/api/connections/copilot`);
+    expect(failed.status).toBe(502);
+    expect(await failed.json()).toEqual({ error: 'Impossible de vérifier Copilot : SDK indisponible' });
+    const login = await fetch(`${baseUrl}/api/connections/copilot`, {
+      method: 'POST', headers: { Origin: baseUrl, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ command: 'IGNORED' }),
+    });
+    expect(login.status).toBe(200);
+    expect(await login.json()).toMatchObject({ loginFlow: { status: 'waiting', userCode: 'DEMO-CODE' } });
+    expect(copilot.login).toHaveBeenCalledWith();
+    const cancelled = await fetch(`${baseUrl}/api/connections/copilot/cancel`, {
+      method: 'POST', headers: { Origin: baseUrl, 'Content-Type': 'application/json' }, body: '{}',
+    });
+    expect(cancelled.status).toBe(200);
+    expect(copilot.cancelLogin).toHaveBeenCalledOnce();
+  });
+
+  it('valide les identifiants, répond avant l’estimation et utilise le contexte serveur partagé plutôt que le corps client', async () => {
+    expect((await fetch(`${baseUrl}/api/copilot/workitems/invalid`)).status).toBe(400);
+    await fetch(`${baseUrl}/api/azure-devops/workitems/93/analysis`);
+    const calls = analysis.getContext.mock.calls.filter(([id]) => id === 93).length;
+    const launched = await fetch(`${baseUrl}/api/copilot/workitems/93`, {
+      method: 'POST', headers: { Origin: baseUrl, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ prompt: 'IGNORED' }),
+    });
+    expect(launched.status).toBe(202);
+    expect(await launched.json()).toEqual({ job: copilotJob });
+    const [id, load] = copilot.start.mock.calls[0]!;
+    expect(id).toBe(93);
+    expect(await load()).toEqual(analysisContext);
+    expect(analysis.getContext.mock.calls.filter(([id]) => id === 93)).toHaveLength(calls);
+    copilot.get.mockReturnValueOnce(copilotJob);
+    const progress = await fetch(`${baseUrl}/api/copilot/workitems/93`);
+    expect(progress.headers.get('cache-control')).toBe('no-store');
+    expect(await progress.json()).toEqual({ job: copilotJob });
+    const cancelled = await fetch(`${baseUrl}/api/copilot/workitems/93/cancel`, {
+      method: 'POST', headers: { Origin: baseUrl, 'Content-Type': 'application/json' }, body: '{}',
+    });
+    expect(await cancelled.json()).toMatchObject({ job: { status: 'cancelled' } });
+    expect(copilot.cancel).toHaveBeenCalledWith(93);
+    copilot.start.mockImplementationOnce(() => { throw new Error('Une estimation est déjà en cours.'); });
+    expect((await fetch(`${baseUrl}/api/copilot/workitems/94`, {
+      method: 'POST', headers: { Origin: baseUrl, 'Content-Type': 'application/json' }, body: '{}',
+    })).status).toBe(409);
   });
 });

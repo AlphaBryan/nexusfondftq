@@ -6,6 +6,7 @@ import { getAzureDashboard, getAzurePullRequestHistory } from '../azure-devops.j
 import { azureConnection, type AzureConnection } from '../azure-connection.js';
 import { CalendarError, CalendarStore } from '../calendar.js';
 import { AzureAnalysis, type AnalysisContext } from '../azure-analysis.js';
+import { CopilotService } from '../copilot.js';
 import type { ActionsFile, FormValues, ResolvedAction } from '../actions/types.js';
 import type { RepoContext } from '../context/types.js';
 import type { PtySessionManager } from './pty-session-manager.js';
@@ -18,6 +19,7 @@ export interface RouteDeps {
   calendar?: CalendarStore;
   azureAnalysis?: Pick<AzureAnalysis, 'getContext' | 'getImage'>;
   getPullRequestHistory?: typeof getAzurePullRequestHistory;
+  copilot?: Pick<CopilotService, 'connectionStatus' | 'login' | 'cancelLogin' | 'get' | 'start' | 'cancel' | 'clear'>;
 }
 
 function toMessage(error: unknown): string {
@@ -40,9 +42,35 @@ export function createApiRouter(deps: RouteDeps): Router {
   const connection = deps.azureConnection ?? azureConnection;
   const calendar = deps.calendar ?? new CalendarStore();
   const analysis = deps.azureAnalysis ?? new AzureAnalysis();
+  const copilot = deps.copilot ?? new CopilotService();
   let azureConnectionRevision = randomUUID();
   const analysisCache = new Map<number, { context: AnalysisContext; loadedAt: number }>();
   const analysisRequests = new Map<number, Promise<{ context: AnalysisContext; loadedAt: number }>>();
+
+  async function loadAnalysis(id: number, refresh = false) {
+    const revision = azureConnectionRevision;
+    let cached = analysisCache.get(id);
+    if (refresh || !cached || Date.now() - cached.loadedAt >= 5 * 60_000) {
+      let pending = analysisRequests.get(id);
+      if (!pending) {
+        pending = analysis.getContext(id).then((context) => {
+          const result = { context, loadedAt: Date.now() };
+          if (revision === azureConnectionRevision) {
+            analysisCache.delete(id);
+            analysisCache.set(id, result);
+            if (analysisCache.size > 20) analysisCache.delete(analysisCache.keys().next().value!);
+          }
+          return result;
+        }).finally(() => {
+          if (analysisRequests.get(id) === pending) analysisRequests.delete(id);
+        });
+        analysisRequests.set(id, pending);
+      }
+      cached = await pending;
+    }
+    if (revision !== azureConnectionRevision) throw new Error('La connexion Azure DevOps a changé. Réessaie.');
+    return cached;
+  }
 
   router.get('/state', (_req, res) => {
     res.set('Cache-Control', 'no-store');
@@ -100,27 +128,7 @@ export function createApiRouter(deps: RouteDeps): Router {
       return;
     }
     try {
-      const revision = azureConnectionRevision;
-      let cached = analysisCache.get(id);
-      if (req.query.refresh === 'true' || !cached || Date.now() - cached.loadedAt >= 5 * 60_000) {
-        let pending = analysisRequests.get(id);
-        if (!pending) {
-          pending = analysis.getContext(id).then((context) => {
-            const result = { context, loadedAt: Date.now() };
-            if (revision === azureConnectionRevision) {
-              analysisCache.delete(id);
-              analysisCache.set(id, result);
-              if (analysisCache.size > 20) analysisCache.delete(analysisCache.keys().next().value!);
-            }
-            return result;
-          }).finally(() => {
-            if (analysisRequests.get(id) === pending) analysisRequests.delete(id);
-          });
-          analysisRequests.set(id, pending);
-        }
-        cached = await pending;
-      }
-      if (revision !== azureConnectionRevision) throw new Error('La connexion Azure DevOps a changé. Réessaie.');
+      const cached = await loadAnalysis(id, req.query.refresh === 'true');
       const wikiVersion = cached.context.warnings.length ? null : createHash('sha256').update(JSON.stringify(
         cached.context.wikis.map(({ url, path, content }) => ({ url, path, content })).sort((a, b) => a.url.localeCompare(b.url)),
       )).digest('hex');
@@ -215,9 +223,75 @@ export function createApiRouter(deps: RouteDeps): Router {
       azureConnectionRevision = randomUUID();
       analysisCache.clear();
       analysisRequests.clear();
+      await copilot.clear();
       res.json({ method: body.method, azureConnectionRevision });
     } catch (error) {
       res.status(502).json({ error: toMessage(error) });
+    }
+  });
+
+  router.use(['/connections/copilot', '/copilot'], (req, res, next) => {
+    res.set('Cache-Control', 'no-store');
+    if (req.method !== 'GET' && (
+      req.hostname !== '127.0.0.1' || req.get('origin') !== `http://${req.get('host')}` || !req.is('application/json')
+    )) {
+      res.status(403).json({ error: 'Requête locale invalide.' });
+      return;
+    }
+    next();
+  });
+
+  router.get('/connections/copilot', async (_req, res) => {
+    try {
+      res.json(await copilot.connectionStatus());
+    } catch (error) {
+      res.status(502).json({ error: `Impossible de vérifier Copilot : ${toMessage(error)}` });
+    }
+  });
+
+  router.post('/connections/copilot', async (_req, res) => {
+    try {
+      res.json(await copilot.login());
+    } catch (error) {
+      res.status(502).json({ error: `Impossible d’ouvrir la connexion Copilot : ${toMessage(error)}` });
+    }
+  });
+
+  router.post('/connections/copilot/cancel', async (_req, res) => {
+    try {
+      await copilot.cancelLogin();
+      res.json(await copilot.connectionStatus());
+    } catch (error) {
+      res.status(502).json({ error: `Impossible d’annuler la connexion Copilot : ${toMessage(error)}` });
+    }
+  });
+
+  router.use('/copilot/workitems/:id', (req, res, next) => {
+    if (!/^[1-9]\d*$/.test(req.params.id) || !Number.isSafeInteger(Number(req.params.id))) {
+      res.status(400).json({ error: 'Numéro d’élément de travail invalide.' });
+      return;
+    }
+    next();
+  });
+
+  router.get('/copilot/workitems/:id', (req, res) => {
+    res.json({ job: copilot.get(Number(req.params.id)) });
+  });
+
+  router.post('/copilot/workitems/:id', (req, res) => {
+    const id = Number(req.params.id);
+    try {
+      res.status(202).json({ job: copilot.start(id, async () => (await loadAnalysis(id)).context) });
+    } catch (error) {
+      res.status(409).json({ error: toMessage(error) });
+    }
+  });
+
+  router.post('/copilot/workitems/:id/cancel', async (req, res) => {
+    try {
+      res.json({ job: await copilot.cancel(Number(req.params.id)) });
+    } catch (error) {
+      res.status(502).json({ error: `Impossible d’annuler l’estimation : ${toMessage(error)}` });
     }
   });
 

@@ -335,6 +335,24 @@ p {
 
 /* ---------- Rack list ---------- */
 
+.refresh-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+}
+.refresh-button[aria-busy='true'] svg {
+  animation: refresh-spin 0.9s linear infinite;
+}
+@keyframes refresh-spin {
+  to { transform: rotate(360deg); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .refresh-button[aria-busy='true'] svg {
+    animation: none;
+  }
+}
+
 .pr-history > p {
   max-width: 75ch;
   margin: 0 0 14px;
@@ -610,6 +628,38 @@ p {
 .c-when.comment-count.is-new {
   color: var(--blue);
   font-weight: 600;
+}
+
+.pr-active .rack-head,
+.pr-active .strip-body,
+.pr-history .rack-head,
+.pr-history .strip-body {
+  display: grid;
+  grid-template-columns: 64px minmax(0, 1.8fr) minmax(0, 1.2fr) 100px 90px;
+  column-gap: 16px;
+  align-items: start;
+}
+.pr-active .rack-head,
+.pr-history .rack-head {
+  padding-left: 22px;
+}
+.pr-active .rack-head > *,
+.pr-active .strip-body > *,
+.pr-history .rack-head > *,
+.pr-history .strip-body > * {
+  width: auto;
+  min-width: 0;
+}
+.pr-active .c-title,
+.pr-active .c-project,
+.pr-active .c-state,
+.pr-history .c-title,
+.pr-history .c-project,
+.pr-history .c-state {
+  white-space: normal;
+  overflow: visible;
+  overflow-wrap: anywhere;
+  padding-right: 0;
 }
 
 .empty {
@@ -940,6 +990,147 @@ pre.command {
   max-width: 560px;
 }
 
+.connections-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  align-items: start;
+  gap: 24px;
+  max-width: 1160px;
+}
+
+.connections-grid .card {
+  min-width: 0;
+  max-width: none;
+}
+
+.copilot-setting,
+.copilot-heading {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.copilot-setting {
+  flex-direction: row;
+  cursor: pointer;
+}
+
+.copilot-setting input {
+  width: auto;
+  accent-color: var(--text);
+}
+
+.copilot-panel {
+  margin: 24px 0 32px;
+  padding: 20px 0;
+  border-top: 1px solid var(--border);
+  border-bottom: 1px solid var(--border);
+}
+
+.copilot-heading {
+  justify-content: space-between;
+  flex-wrap: wrap;
+}
+
+.copilot-heading h2 {
+  margin: 0;
+}
+
+.copilot-heading .row,
+.copilot-connection .row {
+  flex-wrap: wrap;
+}
+
+.copilot-panel [hidden] {
+  display: none;
+}
+
+.copilot-connection [hidden] {
+  display: none;
+}
+
+.copilot-connection-status {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--text);
+}
+
+.copilot-connection-status strong {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.copilot-connection-check {
+  display: inline-flex;
+  flex: 0 0 auto;
+  color: var(--green);
+}
+
+.copilot-device {
+  margin: 24px 0;
+}
+
+.copilot-device-code {
+  display: block;
+  width: fit-content;
+  max-width: 100%;
+  padding: 12px 16px;
+  background: var(--rail);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  color: var(--text);
+  font-family: var(--font-mono);
+  font-size: 1.5rem;
+  letter-spacing: 0.1em;
+  overflow-wrap: anywhere;
+  user-select: all;
+}
+
+.copilot-device a {
+  color: var(--text);
+  text-underline-offset: 3px;
+}
+
+.copilot-panel > p,
+.copilot-result {
+  max-width: 75ch;
+}
+
+.copilot-result {
+  overflow-wrap: anywhere;
+}
+
+.copilot-partial {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font: inherit;
+}
+
+.copilot-settings-link {
+  margin-top: 12px;
+}
+
+.copilot-console {
+  margin-top: 20px;
+}
+
+.copilot-terminal {
+  height: 280px;
+  min-width: 0;
+  margin-top: 12px;
+  padding: 8px;
+  background: var(--rail);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+}
+
+@media (max-width: 1000px) {
+  .connections-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
 .screen-terminal .terminal {
   margin-top: 10px;
   border: 1px solid var(--border);
@@ -970,35 +1161,45 @@ pre.command {
   }
 }
 
+@media (max-width: 1000px) {
+  .pr-active .rack-head,
+  .pr-history .rack-head {
+    display: none;
+  }
+  .pr-active .strip-body,
+  .pr-history .strip-body {
+    grid-template-columns: 52px minmax(0, 1fr) auto;
+    gap: 6px 12px;
+  }
+  .pr-active .c-id,
+  .pr-history .c-id {
+    grid-column: 1;
+  }
+  .pr-active .c-title,
+  .pr-history .c-title {
+    grid-column: 2 / -1;
+  }
+  .pr-active .c-project,
+  .pr-history .c-project {
+    display: block;
+    grid-column: 2 / -1;
+    font-size: var(--text-xs);
+  }
+  .pr-active .c-state,
+  .pr-history .c-state {
+    grid-column: 2;
+  }
+  .pr-active .c-when,
+  .pr-history .c-when {
+    display: block;
+    grid-column: 3;
+  }
+}
+
 /* copilot-hub est un outil local ouvert sur le poste du dev (pas d'usage
    mobile attendu) : sous 700px on se contente d'eviter la casse en
    repliant le rail en icones seules, sans refonte mobile dediee. */
 @media (max-width: 700px) {
-  .pr-history .rack-head {
-    display: none;
-  }
-  .pr-history .strip-body {
-    flex-wrap: wrap;
-    row-gap: 6px;
-  }
-  .pr-history .c-id {
-    width: 64px;
-  }
-  .pr-history .c-title {
-    flex-basis: calc(100% - 64px);
-    padding-right: 0;
-    white-space: normal;
-    overflow-wrap: anywhere;
-  }
-  .pr-history .c-state {
-    width: auto;
-    margin-left: 64px;
-  }
-  .pr-history .c-when {
-    display: block;
-    width: auto;
-    margin-left: auto;
-  }
   .rail {
     width: 56px;
     padding: 18px 8px;

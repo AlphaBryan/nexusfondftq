@@ -25,13 +25,24 @@ function credentialStore(): CredentialStore {
   }
 }
 
-async function cliAuthorization(): Promise<string> {
+interface CliAuthorization {
+  authorization: string;
+  expiresAt?: number;
+}
+
+async function cliAuthorization(): Promise<CliAuthorization> {
   try {
     const result = await execa('az', [
-      'account', 'get-access-token', '--resource', RESOURCE, '--query', 'accessToken', '--output', 'tsv',
+      'account', 'get-access-token', '--resource', RESOURCE, '--output', 'json',
     ], { timeout: 30000 });
-    if (!result.stdout.trim()) throw new Error('Jeton vide');
-    return `Bearer ${result.stdout.trim()}`;
+    const token = z.object({
+      accessToken: z.string().trim().min(1),
+      expires_on: z.number().int().positive().optional(),
+    }).parse(JSON.parse(result.stdout) as unknown);
+    return {
+      authorization: `Bearer ${token.accessToken}`,
+      ...(token.expires_on ? { expiresAt: token.expires_on * 1000 } : {}),
+    };
   } catch {
     throw new Error("Connexion Azure CLI indisponible. Installe Azure CLI et lance `az login --allow-no-subscriptions`, puis réessaie.");
   }
@@ -53,11 +64,39 @@ export async function validateAzureAuthorization(authorization: string, request:
 }
 
 export class AzureConnection {
+  private cliCache: { authorization: string; expiresAt: number } | null = null;
+  private cliRequest: Promise<string> | null = null;
+
   constructor(
     private readonly store: () => CredentialStore = credentialStore,
-    private readonly getCliAuthorization: () => Promise<string> = cliAuthorization,
+    private readonly getCliAuthorization: () => Promise<string | CliAuthorization> = cliAuthorization,
     private readonly validate: (authorization: string) => Promise<void> = validateAzureAuthorization,
   ) {}
+
+  private clearCliAuthorization(): void {
+    this.cliCache = null;
+    this.cliRequest = null;
+  }
+
+  private loadCliAuthorization(): Promise<string> {
+    if (this.cliCache && Date.now() < this.cliCache.expiresAt) return Promise.resolve(this.cliCache.authorization);
+    if (this.cliRequest) return this.cliRequest;
+    this.cliCache = null;
+    const pending = this.getCliAuthorization().then((result) => {
+      const credential: CliAuthorization = typeof result === 'string' ? { authorization: result } : result;
+      if (this.cliRequest === pending && credential.expiresAt && credential.expiresAt > Date.now() + 60_000) {
+        this.cliCache = {
+          authorization: credential.authorization,
+          expiresAt: Math.min(credential.expiresAt - 60_000, Date.now() + 5 * 60_000),
+        };
+      }
+      return credential.authorization;
+    }).finally(() => {
+      if (this.cliRequest === pending) this.cliRequest = null;
+    });
+    this.cliRequest = pending;
+    return pending;
+  }
 
   private async read(): Promise<SavedConnection> {
     let value: string | null;
@@ -91,11 +130,12 @@ export class AzureConnection {
     if (connection.method === 'none') throw new Error('Connecte Azure DevOps dans Compte et connexions.');
     return connection.method === 'pat'
       ? `Basic ${Buffer.from(`:${connection.token}`).toString('base64')}`
-      : this.getCliAuthorization();
+      : this.loadCliAuthorization();
   }
 
   async connectCli(): Promise<void> {
-    const authorization = await this.getCliAuthorization();
+    this.clearCliAuthorization();
+    const authorization = await this.loadCliAuthorization();
     await this.validate(authorization);
     await this.save({ method: 'cli' });
   }
@@ -105,10 +145,12 @@ export class AzureConnection {
     if (!normalized || normalized.length > 1024 || /[\r\n]/.test(normalized)) throw new Error('Le jeton personnel est invalide.');
     await this.validate(`Basic ${Buffer.from(`:${normalized}`).toString('base64')}`);
     await this.save({ method: 'pat', token: normalized });
+    this.clearCliAuthorization();
   }
 
   async disconnect(): Promise<void> {
     await this.save({ method: 'none' });
+    this.clearCliAuthorization();
   }
 }
 

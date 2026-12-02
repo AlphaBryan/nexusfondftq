@@ -7,6 +7,7 @@ import { buildRepoContext } from './context/index.js';
 import { ACTIONS_FILE_PATH } from './paths.js';
 import { PtySessionManager } from './server/pty-session-manager.js';
 import { createServer } from './server/create-server.js';
+import { CopilotService } from './copilot.js';
 
 interface ParsedArgs {
   printCommandFor?: string;
@@ -66,11 +67,13 @@ async function runServer(cwd: string, shouldOpenBrowser: boolean): Promise<void>
   const actionsFile = loadActionsFile(ACTIONS_FILE_PATH);
   const repoContext = await buildRepoContext(cwd, actionsFile.stacks);
   const sessions = new PtySessionManager();
+  const copilot = new CopilotService();
 
   const server = createServer({
     actionsFile,
     getRepoContext: () => repoContext,
     sessions,
+    copilot,
   });
 
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
@@ -83,9 +86,18 @@ async function runServer(cwd: string, shouldOpenBrowser: boolean): Promise<void>
     await open(url);
   }
 
-  const shutdown = (): void => {
+  let stopping = false;
+  const shutdown = async (): Promise<void> => {
+    if (stopping) return;
+    stopping = true;
     sessions.killAll();
-    server.close(() => process.exit(0));
+    try {
+      await copilot.stop();
+    } catch (error) {
+      console.error('Arrêt Copilot :', error);
+      process.exitCode = 1;
+    }
+    server.close(() => process.exit(process.exitCode ?? 0));
   };
   process.on('SIGINT', shutdown);
   process.on('SIGTERM', shutdown);

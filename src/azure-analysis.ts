@@ -121,19 +121,25 @@ function previewUrl(url: string): string | undefined {
   return imagePath(url) ? `/api/azure-devops/analysis/image?url=${encodeURIComponent(url)}` : undefined;
 }
 
+const blocks = new Set(['p', 'div', 'li', 'blockquote', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6']);
+
+function text(node: DefaultTreeAdapterMap['node']): string {
+  if ('value' in node) return node.value;
+  if ('tagName' in node && ['script', 'style', 'template'].includes(node.tagName)) return '';
+  if ('tagName' in node && node.tagName === 'br') return ' ';
+  const content = 'childNodes' in node ? node.childNodes.map(text).join('') : '';
+  return 'tagName' in node && (blocks.has(node.tagName) || ['td', 'th'].includes(node.tagName)) ? `${content} ` : content;
+}
+
+export function analysisText(html: string): string {
+  return text(parseFragment(html)).replace(/\s+/g, ' ').trim();
+}
+
 function htmlInfo(html: string, base: string): Pick<AnalysisSection, 'links' | 'images' | 'highlights'> {
   const fragment = parseFragment(html);
   const links = new Map<string, AnalysisLink>();
   const images: AnalysisImage[] = [];
   const highlights: AnalysisHighlight[] = [];
-  const blocks = new Set(['p', 'div', 'li', 'blockquote', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6']);
-  function text(node: DefaultTreeAdapterMap['node']): string {
-    if ('value' in node) return node.value;
-    if ('tagName' in node && ['script', 'style', 'template'].includes(node.tagName)) return '';
-    if ('tagName' in node && node.tagName === 'br') return ' ';
-    const content = 'childNodes' in node ? node.childNodes.map(text).join('') : '';
-    return 'tagName' in node && (blocks.has(node.tagName) || ['td', 'th'].includes(node.tagName)) ? `${content} ` : content;
-  }
   const normalizedText = (node: DefaultTreeAdapterMap['node']) => text(node).replace(/\s+/g, ' ').trim();
   function visit(node: DefaultTreeAdapterMap['node'], ancestors: DefaultTreeAdapterMap['element'][] = []) {
     if ('tagName' in node) {
