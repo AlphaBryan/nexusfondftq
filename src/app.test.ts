@@ -4,6 +4,7 @@ import { describe, expect, it, vi } from 'vitest';
 
 class Element {
   children: Element[] = [];
+  content = { childNodes: [] };
   listeners: Record<string, () => unknown> = {};
   className = '';
   textContent = '';
@@ -28,6 +29,7 @@ class Element {
     this.children.push(child);
   }
   focus(): void {}
+  select(): void {}
 }
 
 function find(element: Element, predicate: (element: Element) => boolean): Element | undefined {
@@ -47,12 +49,14 @@ function deferred<T>() {
 const response = (body: object, status = 200) =>
   new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
 
-function app(fetchMock: typeof fetch, session = new Map<string, string>()) {
+function app(fetchMock: typeof fetch, session = new Map<string, string>(), storage = new Map<string, string>(), options: {
+  writeClipboard?: (text: string) => Promise<void>;
+  confirm?: (message: string) => boolean;
+} = {}) {
   const root = new Element('root');
-  const storage = new Map<string, string>();
   const source = readFileSync(new URL('../public/app.js', import.meta.url), 'utf8')
     .replace(/^import .*;\r?\n/gm, '')
-    .replace(/\r?\ninit\(\);\s*$/, '\nglobalThis.testApp = { state, navigate, renderOverview, refreshAzure, renderConnections, openCalendar, syncCalendar, init };');
+    .replace(/\r?\ninit\(\);\s*$/, '\nglobalThis.testApp = { state, navigate, renderOverview, refreshAzure, renderConnections, openCalendar, syncCalendar, openAnalysis, init };');
   const context = {
     document: {
       getElementById: () => root,
@@ -69,8 +73,10 @@ function app(fetchMock: typeof fetch, session = new Map<string, string>()) {
       removeItem: (key: string) => session.delete(key),
     },
     console,
+    Date,
+    navigator: { clipboard: { writeText: options.writeClipboard ?? (async () => {}) } },
     fetch: fetchMock,
-    window: { setInterval: () => 1 },
+    window: { setInterval: () => 1, confirm: options.confirm ?? (() => true) },
   };
   runInNewContext(source, context);
   return { root, ...((context as typeof context & {
@@ -82,6 +88,7 @@ function app(fetchMock: typeof fetch, session = new Map<string, string>()) {
       renderConnections: () => Promise<void>;
       openCalendar: () => Promise<void>;
       syncCalendar: () => Promise<void>;
+      openAnalysis: (id: number, returnNav?: string, refresh?: boolean) => Promise<void>;
       init: () => Promise<void>;
     };
   }).testApp) };
@@ -93,7 +100,422 @@ const dashboard = {
   errors: [],
 };
 
+function badge(root: Element, label = 'Éléments de travail') {
+  const nav = find(root, (element) => element.attributes['aria-label'] === label)!;
+  return find(nav, (element) => element.className === 'nav-badge')!;
+}
+
+function namedButton(root: Element, text: string) {
+  return find(root, (element) => element.tag === 'button' && element.children.some((child) => child.textContent === text))!;
+}
+
 describe('navigation du tableau de bord', () => {
+  it('limite l’Overview à deux filtres et conserve les filtres détaillés séparément dans Éléments de travail', async () => {
+    const ui = app(async () => response({
+      ...dashboard,
+      workItems: [...dashboard.workItems,
+        { ...dashboard.workItems[0], id: 2, state: 'Closed' },
+        { ...dashboard.workItems[0], id: 3, state: 'QA TI' }],
+    }));
+    ui.navigate('overview');
+    await ui.refreshAzure();
+    const chips = (node: Element): Element[] => [
+      ...(node.className.startsWith('filter-chip') ? [node] : []), ...node.children.flatMap(chips),
+    ];
+    expect(chips(ui.root).map((chip) => chip.children[0]?.textContent)).toEqual(['Dans ma cour (1)', 'Testable par l’analyste (1)']);
+    namedButton(ui.root, 'Testable par l’analyste (1)').listeners.click!();
+    ui.navigate('workitems');
+    expect(namedButton(ui.root, 'Tous (3)')).toBeDefined();
+    expect(namedButton(ui.root, 'Closed (1)')).toBeDefined();
+    namedButton(ui.root, 'Tous (3)').listeners.click!();
+    ui.navigate('overview');
+    expect(chips(ui.root)).toHaveLength(2);
+    expect(namedButton(ui.root, 'Testable par l’analyste (1)').className).toBe('filter-chip active');
+    expect(find(ui.root, (element) => element.textContent === '#2')).toBeUndefined();
+    ui.navigate('workitems');
+    expect(namedButton(ui.root, 'Tous (3)').className).toBe('filter-chip active');
+  });
+
+  it('charge l’historique à l’ouverture des PR seulement, conserve tous les statuts et ne le montre jamais dans l’Overview', async () => {
+    const pending = deferred<Response>();
+    const fetchMock = vi.fn<typeof fetch>((input) => String(input).endsWith('/history')
+      ? pending.promise : Promise.resolve(response({ ...dashboard, workItems: [], azureConnectionRevision: 'a' })));
+    const ui = app(fetchMock);
+    ui.navigate('overview');
+    await ui.refreshAzure();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(find(ui.root, (element) => element.className === 'pr-history')).toBeUndefined();
+    ui.navigate('pullrequests');
+    expect(find(ui.root, (element) => element.textContent === 'Chargement des PR récentes…')).toBeDefined();
+    ui.navigate('overview');
+    pending.resolve(response({
+      azureConnectionRevision: 'a', startDate: '2026-11-19', endDate: '2026-12-02', errors: [],
+      pullRequests: ['active', 'completed', 'abandoned'].map((status, i) => ({
+        id: i + 10, title: `Historique ${status}`, status, creationDate: '2026-12-01T12:00:00Z',
+        project: 'Projet', repository: 'Repo', url: `https://fstq.visualstudio.com/p/_git/r/pullrequest/${i + 10}`,
+      })),
+    }));
+    ui.navigate('pullrequests');
+    await vi.waitFor(() => expect(find(ui.root, (element) => element.textContent === 'Historique completed')).toBeDefined());
+    for (const label of ['Active', 'Terminée', 'Abandonnée', 'Créée le']) {
+      expect(find(ui.root, (element) => element.children.some((child) => child.textContent === label))).toBeDefined();
+    }
+    ui.navigate('overview');
+    expect(find(ui.root, (element) => element.className === 'pr-history')).toBeUndefined();
+    ui.navigate('pullrequests');
+    expect(fetchMock.mock.calls.filter(([input]) => String(input).endsWith('/history'))).toHaveLength(1);
+  });
+
+  it('signale un échec d’historique sans boucle de requêtes et permet de réessayer avec Actualiser', async () => {
+    let fail = true;
+    const fetchMock = vi.fn<typeof fetch>(async (input) => String(input).endsWith('/history')
+      ? fail ? response({ error: 'Historique indisponible' }, 502) : response({
+        azureConnectionRevision: 'a', startDate: '2026-11-19', endDate: '2026-12-02',
+        pullRequests: [], errors: [{ project: 'Projet', section: 'Historique PR', message: 'Accès refusé' }],
+      }) : response({ ...dashboard, azureConnectionRevision: 'a' }));
+    const ui = app(fetchMock);
+    ui.navigate('pullrequests');
+    await ui.refreshAzure();
+    await vi.waitFor(() => expect(find(ui.root, (element) => element.textContent === 'Historique indisponible')).toBeDefined());
+    ui.navigate('overview');
+    ui.navigate('pullrequests');
+    expect(fetchMock.mock.calls.filter(([input]) => String(input).endsWith('/history'))).toHaveLength(1);
+    fail = false;
+    namedButton(ui.root, 'Actualiser').listeners.click!();
+    await vi.waitFor(() => expect(find(ui.root, (element) => element.textContent === 'Projet — Historique PR : Accès refusé')).toBeDefined());
+    expect(fetchMock.mock.calls.filter(([input]) => String(input).endsWith('/history'))).toHaveLength(2);
+  });
+
+  it('génère et copie la demande de la semaine affichée, dédupliquée, avec les liens et sans heures', async () => {
+    const url = 'https://fstq.visualstudio.com/p/_workitems/edit/';
+    const calendar = {
+      range: { start: '2026-11-23', currentWeek: '2026-11-30', end: '2026-12-06', today: '2026-12-02' },
+      entries: [
+        { id: 'old', date: '2026-11-25', title: 'Tâche précédente', workItemId: 99, url: `${url}99`, hours: 2 },
+        { id: 'a', date: '2026-11-30', title: 'Ancien titre', workItemId: 1, url: `${url}1`, hours: 3 },
+        { id: 'b', date: '2026-11-30', title: 'Point équipe', hours: 1 },
+        { id: 'c', date: '2026-12-01', title: 'Compte bancaire Employeur', workItemId: 1, url: `${url}1`, hours: 4 },
+        { id: 'd', date: '2026-12-02', title: '  Point   équipe  ', hours: 2 },
+        { id: 'e', date: '2026-12-02', title: 'Compte bancaire Employeur', workItemId: 2, url: `${url}2` },
+      ],
+    };
+    const writeClipboard = vi.fn(async (_text: string) => {});
+    const fetchMock = vi.fn<typeof fetch>(async (input) => response(String(input).endsWith('/api/calendar') ? calendar
+      : String(input).endsWith('/api/calendar/sync') ? { added: 0 } : dashboard));
+    const ui = app(fetchMock, undefined, undefined, { writeClipboard });
+    await ui.openCalendar();
+    await ui.syncCalendar();
+    namedButton(ui.root, 'Demander des lignes de temps').listeners.click!();
+    const expected = `Hello\n\nJoanne, j'aurais besoin d'heures pour :\n\nCompte bancaire Employeur - ${url}1\n\nPoint équipe\n\nCompte bancaire Employeur - ${url}2\n\nMerci !`;
+    expect(find(ui.root, (element) => element.tag === 'textarea')?.value).toBe(expected);
+    await namedButton(ui.root, 'Copier le message').listeners.click!();
+    expect(writeClipboard).toHaveBeenCalledWith(expected);
+    expect(find(ui.root, (element) => element.textContent === 'Message copié. Tu peux le coller dans Teams.')).toBeDefined();
+    expect(fetchMock.mock.calls.every(([input]) => String(input).startsWith('/api/'))).toBe(true);
+  });
+
+  it('conserve les brouillons modifiés par semaine et pendant la synchronisation, sans les écraser sans accord', async () => {
+    const range = { start: '2026-11-23', currentWeek: '2026-11-30', end: '2026-12-06', today: '2026-12-02' };
+    let entries = [
+      { id: 'a', date: '2026-11-25', title: 'Tâche précédente' },
+      { id: 'b', date: '2026-11-30', title: 'Tâche courante' },
+    ];
+    let added = 0;
+    const confirm = vi.fn().mockReturnValueOnce(false).mockReturnValue(true);
+    const ui = app(async (input) => response(String(input).endsWith('/api/calendar') ? { range, entries }
+      : String(input).endsWith('/api/calendar/sync') ? { added } : dashboard), undefined, undefined, { confirm });
+    await ui.openCalendar();
+    await ui.syncCalendar();
+    namedButton(ui.root, 'Demander des lignes de temps').listeners.click!();
+    const editor = find(ui.root, (element) => element.tag === 'textarea')!;
+    editor.value = 'Hello\n\nAutre destinataire, voici mon message personnalisé.\n\nMerci !';
+    editor.listeners.input!();
+    entries = [...entries, { id: 'c', date: '2026-12-02', title: 'Nouvelle tâche' }];
+    added = 1;
+    await ui.syncCalendar();
+    expect(find(ui.root, (element) => element.tag === 'textarea')).toBe(editor);
+    namedButton(ui.root, 'Semaine précédente').listeners.click!();
+    namedButton(ui.root, 'Demander des lignes de temps').listeners.click!();
+    expect(find(ui.root, (element) => element.tag === 'textarea')?.value).toContain('Tâche précédente');
+    expect(find(ui.root, (element) => element.tag === 'textarea')?.value).not.toContain('Tâche courante');
+    namedButton(ui.root, 'Semaine courante').listeners.click!();
+    namedButton(ui.root, 'Demander des lignes de temps').listeners.click!();
+    expect(find(ui.root, (element) => element.tag === 'textarea')?.value).toBe(editor.value);
+    namedButton(ui.root, 'Régénérer depuis le calendrier').listeners.click!();
+    expect(find(ui.root, (element) => element.tag === 'textarea')?.value).toBe(editor.value);
+    namedButton(ui.root, 'Régénérer depuis le calendrier').listeners.click!();
+    expect(find(ui.root, (element) => element.tag === 'textarea')?.value).toContain('Nouvelle tâche');
+    expect(find(ui.root, (element) => element.tag === 'textarea')?.value).not.toContain('message personnalisé');
+    expect(confirm).toHaveBeenCalledTimes(2);
+  });
+
+  it('désactive les demandes vides et conserve le brouillon en cas de refus du presse-papiers', async () => {
+    const calendar = {
+      range: { start: '2026-11-23', currentWeek: '2026-11-30', end: '2026-12-06', today: '2026-12-02' },
+      entries: [] as Array<{ id: string; date: string; title: string }>,
+    };
+    const writeClipboard = vi.fn(async (_text: string) => { throw new Error('Accès refusé'); });
+    const ui = app(async (input) => response(String(input).endsWith('/api/calendar') ? calendar
+      : String(input).endsWith('/api/calendar/sync') ? { added: 0 } : dashboard), undefined, undefined, { writeClipboard });
+    await ui.openCalendar();
+    await ui.syncCalendar();
+    expect(namedButton(ui.root, 'Demander des lignes de temps').disabled).toBe(true);
+    calendar.entries.push({ id: 'a', date: '2026-12-01', title: 'Point équipe' });
+    await ui.openCalendar();
+    await ui.syncCalendar();
+    namedButton(ui.root, 'Demander des lignes de temps').listeners.click!();
+    const editor = find(ui.root, (element) => element.tag === 'textarea')!;
+    const original = editor.value;
+    editor.value = '';
+    editor.listeners.input!();
+    expect(namedButton(ui.root, 'Copier le message').disabled).toBe(true);
+    editor.value = original;
+    editor.listeners.input!();
+    await namedButton(ui.root, 'Copier le message').listeners.click!();
+    expect(find(ui.root, (element) => element.attributes.role === 'alert' && element.textContent.includes('Copie impossible : Accès refusé'))).toBeDefined();
+    expect(editor.value).toBe(original);
+    expect(namedButton(ui.root, 'Copier le message').disabled).toBe(false);
+  });
+
+  it('remplace les totaux par les nouveautés persistantes et ne les acquitte qu’à l’ouverture de la tâche', async () => {
+    const storage = new Map<string, string>();
+    let data = {
+      ...dashboard, accountKey: 'compte-a',
+      workItems: [{ ...dashboard.workItems[0]!, url: 'https://fstq.visualstudio.com/p/_workitems/edit/1' }],
+    };
+    const fetchMock = vi.fn<typeof fetch>(async () => response(data));
+    const ui = app(fetchMock, undefined, storage);
+    ui.navigate('workitems');
+    await ui.refreshAzure();
+    expect(badge(ui.root).hidden).toBe(true);
+    expect(badge(ui.root).textContent).toBe('');
+    data = { ...data, workItems: [
+      { ...data.workItems[0]!, changedDate: '2026-12-01T10:00:00Z' },
+      { ...data.workItems[0]!, id: 2, url: 'https://fstq.visualstudio.com/p/_workitems/edit/2' },
+    ] };
+    await ui.refreshAzure();
+    expect(badge(ui.root).textContent).toBe('2');
+    ui.navigate('overview');
+    ui.navigate('workitems');
+    await ui.refreshAzure();
+    expect(badge(ui.root).textContent).toBe('2');
+    const reloaded = app(fetchMock, undefined, storage);
+    reloaded.navigate('workitems');
+    await reloaded.refreshAzure();
+    expect(badge(reloaded.root).textContent).toBe('2');
+    await find(reloaded.root, (element) => element.tag === 'a'
+      && element.attributes.href === data.workItems[0]!.url)!.listeners.click!();
+    expect(badge(reloaded.root).textContent).toBe('1');
+    await reloaded.refreshAzure();
+    expect(badge(reloaded.root).textContent).toBe('1');
+    data = { ...data, accountKey: 'compte-b' };
+    await reloaded.refreshAzure();
+    expect(badge(reloaded.root).hidden).toBe(true);
+    data = { ...data, accountKey: 'compte-a' };
+    await reloaded.refreshAzure();
+    expect(badge(reloaded.root).textContent).toBe('1');
+  });
+
+  it('compte une seule nouveauté par tâche principale et acquitte ses sous-tâches ensemble', async () => {
+    const parent = { ...dashboard.workItems[0]!, type: 'User Story' };
+    let workItems = [parent];
+    const ui = app(async () => response({ ...dashboard, accountKey: 'a', workItems }));
+    ui.navigate('workitems');
+    await ui.refreshAzure();
+    workItems = [parent, ...[2, 3].map((id) => ({ ...parent, id, type: 'Task', parentId: 1 }))];
+    await ui.refreshAzure();
+    expect(badge(ui.root).textContent).toBe('1');
+    expect(find(ui.root, (element) => element.attributes.title === 'Nouvelle tâche assignée' && !element.hidden)).toBeDefined();
+    await find(ui.root, (element) => element.className === 'work-item-title-link')!.listeners.click!();
+    expect(badge(ui.root).hidden).toBe(true);
+    expect(find(ui.root, (element) => element.className === 'work-item-unread' && !element.hidden)).toBeUndefined();
+  });
+
+  it('ne marque pas lu un changement de tâche arrivé pendant le chargement de son analyse', async () => {
+    const pending = deferred<Response>();
+    let item = { ...dashboard.workItems[0]! };
+    const ui = app(async (input) => String(input).includes('/analysis') ? pending.promise
+      : response({ ...dashboard, accountKey: 'a', workItems: [item] }));
+    ui.navigate('workitems');
+    await ui.refreshAzure();
+    const loading = ui.openAnalysis(1);
+    item = { ...item, changedDate: '2026-12-01T10:00:00Z' };
+    await ui.refreshAzure();
+    expect(badge(ui.root).textContent).toBe('1');
+    pending.resolve(response({ sources: [], wikis: [], warnings: [], loadedAt: Date.now() }));
+    await loading;
+    expect(badge(ui.root).textContent).toBe('1');
+  });
+
+  it('signale un wiki modifié après contrôle en arrière-plan sans le marquer lu ni masquer un accès partiel', async () => {
+    let version: string | null = 'wiki-v1';
+    const now = Date.now();
+    const storage = new Map<string, string>();
+    const fetchMock = vi.fn<typeof fetch>(async (input) => String(input).includes('/analysis') ? response({
+      workItemId: 1, sources: [], warnings: version ? [] : ['Wiki inaccessible'], loadedAt: Date.now(), wikiVersion: version,
+      wikis: version ? [{ url: 'https://fstq.visualstudio.com/p/_wiki/wikis/wiki/1', path: '/Page', html: '', sourceIds: [1], images: [] }] : [],
+    }) : response({
+      ...dashboard, accountKey: 'a', azureConnectionRevision: 'r',
+      workItems: [{ ...dashboard.workItems[0]!, state: 'QA TI' }],
+    }));
+    const ui = app(fetchMock, undefined, storage);
+    ui.navigate('workitems');
+    await ui.refreshAzure();
+    await ui.openAnalysis(1);
+    expect(badge(ui.root).hidden).toBe(true);
+    ui.navigate('workitems');
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(now + 6 * 60_000);
+    try {
+      version = 'wiki-v2';
+      await ui.refreshAzure();
+      await vi.waitFor(() => expect(badge(ui.root).textContent).toBe('1'));
+      expect(find(ui.root, (element) => element.textContent === 'Analyse wiki')).toBeUndefined();
+      ui.navigate('workitems');
+      expect(badge(ui.root).textContent).toBe('1');
+      version = null;
+      const reopened = app(fetchMock, undefined, storage);
+      reopened.navigate('workitems');
+      await reopened.refreshAzure();
+      await reopened.openAnalysis(1, undefined, true);
+      expect(badge(reopened.root).textContent).toBe('1');
+      version = 'wiki-v2';
+      await reopened.openAnalysis(1, undefined, true);
+      expect(badge(reopened.root).hidden).toBe(true);
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  it('signale les nouveaux commentaires même à total égal et attend l’ouverture de la PR', async () => {
+    const pr = { id: 7, title: 'Une PR', project: 'Test', repository: 'Repo', url: 'https://fstq.visualstudio.com/p/_git/repo/pullrequest/7', commentCount: 1, commentIds: ['1:1'], commentsAvailable: true };
+    let data = { ...dashboard, accountKey: 'a', pullRequests: [pr] };
+    const ui = app(async () => response(data));
+    ui.navigate('pullrequests');
+    await ui.refreshAzure();
+    expect(badge(ui.root, 'Pull requests').hidden).toBe(true);
+    data = { ...data, pullRequests: [{ ...pr, commentIds: ['1:2'] }] };
+    await ui.refreshAzure();
+    expect(badge(ui.root, 'Pull requests').textContent).toBe('1');
+    ui.navigate('pullrequests');
+    expect(badge(ui.root, 'Pull requests').textContent).toBe('1');
+    data = { ...data, pullRequests: [{ ...pr, commentCount: 0, commentsAvailable: false }] };
+    await ui.refreshAzure();
+    expect(badge(ui.root, 'Pull requests').textContent).toBe('1');
+    data = { ...data, pullRequests: [{ ...pr, commentIds: ['1:2'] }] };
+    await ui.refreshAzure();
+    await find(ui.root, (element) => element.tag === 'a' && element.attributes.href === pr.url)!.listeners.click!();
+    expect(badge(ui.root, 'Pull requests').hidden).toBe(true);
+    await ui.refreshAzure();
+    expect(badge(ui.root, 'Pull requests').hidden).toBe(true);
+  });
+
+  it('charge l’analyse au clic et ignore une réponse après un changement de vue', async () => {
+    const pending = deferred<Response>();
+    const fetchMock = vi.fn<typeof fetch>((input) => String(input).includes('/workitems/1/analysis')
+      ? pending.promise : Promise.resolve(response(dashboard)));
+    const ui = app(fetchMock);
+    ui.navigate('workitems');
+    await ui.refreshAzure();
+    expect(fetchMock.mock.calls.some(([input]) => String(input).includes('/analysis'))).toBe(false);
+    const button = find(ui.root, (element) => element.attributes['aria-label'] === 'Analyse de #1')!;
+    const request = button.listeners.click!();
+    expect(ui.state.activeNav).toBe('analysis:1');
+    ui.navigate('overview');
+    pending.resolve(response({ sources: [], wikis: [], warnings: [] }));
+    await request;
+    expect(ui.state.activeNav).toBe('overview');
+    expect(find(ui.root, (element) => element.textContent === 'Analyse wiki')).toBeUndefined();
+  });
+
+  it('signale un échec de récupération de l’analyse et propose de réessayer', async () => {
+    const ui = app(vi.fn<typeof fetch>().mockResolvedValue(response({ error: 'Accès refusé' }, 502)));
+    await ui.openAnalysis(1);
+    expect(find(ui.root, (element) => element.textContent === 'Accès refusé')).toBeDefined();
+    expect(find(ui.root, (element) => element.textContent === 'Réessayer')).toBeDefined();
+  });
+
+  it('précharge dans ma cour, partage la requête avec le clic et réouvre immédiatement le document', async () => {
+    const pending = deferred<Response>();
+    const context = { sources: [], wikis: [], warnings: [], loadedAt: Date.now() };
+    const fetchMock = vi.fn<typeof fetch>((input) => {
+      const path = String(input);
+      if (path.includes('/analysis')) return pending.promise;
+      if (path.endsWith('/api/state')) return Promise.resolve(response({ resolvedActions: [], azureConnectionRevision: 'a' }));
+      return Promise.resolve(response({
+        ...dashboard, azureConnectionRevision: 'a',
+        workItems: [...dashboard.workItems, { ...dashboard.workItems[0], id: 2, state: 'QA TI' }],
+      }));
+    });
+    const ui = app(fetchMock);
+    await ui.init();
+    await ui.refreshAzure();
+    expect(fetchMock.mock.calls.filter(([input]) => String(input).includes('/analysis')).map(([input]) => input))
+      .toEqual(['/api/azure-devops/workitems/1/analysis']);
+    const request = ui.openAnalysis(1);
+    expect(fetchMock.mock.calls.filter(([input]) => String(input).includes('/analysis'))).toHaveLength(1);
+    pending.resolve(response(context));
+    await request;
+    ui.navigate('workitems');
+    const reopened = ui.openAnalysis(1);
+    expect(find(ui.root, (element) => element.textContent === 'Analyse wiki')).toBeDefined();
+    expect(find(ui.root, (element) => element.attributes.role === 'status')?.hidden).toBe(true);
+    await reopened;
+    expect(fetchMock.mock.calls.filter(([input]) => String(input).includes('/analysis'))).toHaveLength(1);
+  });
+
+  it('prépare les autres tâches au survol ou au focus et conserve le document si le rechargement échoue', async () => {
+    const pending = deferred<Response>();
+    const failed = deferred<Response>();
+    const fetchMock = vi.fn<typeof fetch>((input) => {
+      const path = String(input);
+      if (path.endsWith('?refresh=true')) return failed.promise;
+      if (path.includes('/analysis')) return pending.promise;
+      return Promise.resolve(response(dashboard));
+    });
+    const ui = app(fetchMock);
+    ui.navigate('workitems');
+    await ui.refreshAzure();
+    const button = find(ui.root, (element) => element.attributes['aria-label'] === 'Analyse de #1')!;
+    button.listeners.pointerenter!();
+    button.listeners.focus!();
+    const request = button.listeners.click!();
+    expect(fetchMock.mock.calls.filter(([input]) => String(input).includes('/analysis'))).toHaveLength(1);
+    pending.resolve(response({ sources: [], wikis: [], warnings: [] }));
+    await request;
+    const reload = find(ui.root, (element) => element.tag === 'button'
+      && element.children.some((child) => child.textContent === 'Recharger l’analyse'))!.listeners.click!();
+    expect(find(ui.root, (element) => element.textContent === 'Analyse wiki')).toBeDefined();
+    failed.resolve(response({ error: 'Azure indisponible' }, 502));
+    await reload;
+    expect(find(ui.root, (element) => element.textContent === 'Analyse wiki')).toBeDefined();
+    expect(find(ui.root, (element) => element.textContent.includes('Analyse en mémoire affichée · Azure indisponible'))).toBeDefined();
+    expect(find(ui.root, (element) => element.textContent === 'Réessayer')).toBeDefined();
+    expect(fetchMock.mock.calls.filter(([input]) => String(input).includes('/analysis'))).toHaveLength(2);
+  });
+
+  it('ne réutilise pas une analyse ni son chargement après une déconnexion', async () => {
+    const pending = deferred<Response>();
+    let analysisCalls = 0;
+    const fetchMock = vi.fn<typeof fetch>((input, init) => {
+      if (String(input).includes('/analysis')) {
+        analysisCalls++;
+        return analysisCalls === 1 ? pending.promise : Promise.resolve(response({ sources: [], wikis: [], warnings: ['Nouvelle réponse'] }));
+      }
+      return Promise.resolve(response({ method: init?.method === 'POST' ? 'none' : 'cli', azureConnectionRevision: 'b' }));
+    });
+    const ui = app(fetchMock);
+    const old = ui.openAnalysis(1);
+    await ui.renderConnections();
+    await find(ui.root, (element) => element.tag === 'button'
+      && element.children.some((child) => child.textContent === 'Déconnecter du hub'))!.listeners.click!();
+    pending.resolve(response({ sources: [], wikis: [], warnings: ['Ancienne réponse'] }));
+    await old;
+    await ui.openAnalysis(1);
+    expect(analysisCalls).toBe(2);
+    expect(find(ui.root, (element) => element.textContent === 'Ancienne réponse')).toBeUndefined();
+    expect(find(ui.root, (element) => element.textContent === 'Nouvelle réponse')).toBeDefined();
+  });
+
   it('ajoute au jour courant uniquement les groupes dans ma cour', async () => {
     const workItems = [
       { id: 11, title: 'Sous-tâche', state: 'New', type: 'Task', parentId: 10, project: 'Test', url: 'https://fstq.visualstudio.com/p/_workitems/edit/11', changedDate: '2026-12-30' },
@@ -107,7 +529,11 @@ describe('navigation du tableau de bord', () => {
     const fetchMock = vi.fn<typeof fetch>((input) => {
       const path = String(input);
       if (path.endsWith('/api/state')) return Promise.resolve(response({ repoContext: null, resolvedActions: [], azureConnectionRevision: 'a' }));
-      if (path.endsWith('/api/azure-devops')) return Promise.resolve(response({ workItems, contextParents, pullRequests: [], errors: [], azureConnectionRevision: 'a' }));
+      if (path.endsWith('/api/azure-devops')) return Promise.resolve(response({
+        workItems, contextParents, pullRequests: [],
+        errors: [{ project: 'Test', section: 'Commentaires PR', message: 'Commentaires indisponibles' }],
+        azureConnectionRevision: 'a',
+      }));
       if (path.endsWith('/api/calendar/sync')) return Promise.resolve(response({ added: 0 }));
       return Promise.resolve(response(calendar));
     });
@@ -201,22 +627,58 @@ describe('navigation du tableau de bord', () => {
   });
 
   it('efface le cache de l’onglet lors de la déconnexion', async () => {
-    const session = new Map([['copilot-hub:azure-dashboard', JSON.stringify({ revision: 'a', dashboard })]]);
+    const namedDashboard = { ...dashboard, displayName: 'Camille Exemple' };
+    const session = new Map([['copilot-hub:azure-dashboard', JSON.stringify({ revision: 'a', dashboard: namedDashboard })]]);
     const fetchMock = vi.fn<typeof fetch>((input, init) => {
       if (String(input).endsWith('/api/state')) return Promise.resolve(response({ repoContext: null, resolvedActions: [], azureConnectionRevision: 'a' }));
-      if (String(input).endsWith('/api/azure-devops')) return Promise.resolve(response({ ...dashboard, azureConnectionRevision: 'a' }));
+      if (String(input).endsWith('/api/azure-devops')) return Promise.resolve(response({ ...namedDashboard, azureConnectionRevision: 'a' }));
       return Promise.resolve(response({ method: init?.method === 'POST' ? 'none' : 'cli', azureConnectionRevision: 'b' }));
     });
     const ui = app(fetchMock, session);
     await ui.init();
     await ui.refreshAzure();
     await ui.renderConnections();
+    expect(find(ui.root, (element) => element.textContent === 'Bonjour Camille Exemple' && !element.hidden)).toBeDefined();
     const disconnect = find(ui.root, (element) => element.tag === 'button'
       && element.children.some((child) => child.textContent === 'Déconnecter du hub'));
     expect(disconnect).toBeDefined();
     await disconnect!.listeners.click!();
     expect(session.has('copilot-hub:azure-dashboard')).toBe(false);
     expect(ui.state.azure).toBeNull();
+    expect(find(ui.root, (element) => element.className === 'user-greeting')?.hidden).toBe(true);
+  });
+
+  it('met à jour le nom après un chargement en arrière-plan sur une autre vue', async () => {
+    const pending = deferred<Response>();
+    const fetchMock = vi.fn<typeof fetch>((input) => {
+      if (String(input).endsWith('/api/state')) return Promise.resolve(response({ repoContext: null, resolvedActions: [], azureConnectionRevision: 'a' }));
+      if (String(input).endsWith('/api/azure-devops')) return pending.promise;
+      return Promise.resolve(response({ method: 'cli' }));
+    });
+    const ui = app(fetchMock);
+    await ui.init();
+    await ui.renderConnections();
+    expect(find(ui.root, (element) => element.className === 'user-greeting')?.hidden).toBe(true);
+    pending.resolve(response({ ...dashboard, displayName: 'Camille Exemple', azureConnectionRevision: 'a' }));
+    await ui.refreshAzure();
+    expect(find(ui.root, (element) => element.textContent === 'Bonjour Camille Exemple' && !element.hidden)).toBeDefined();
+  });
+
+  it('charge le nom du nouveau compte après un changement de connexion', async () => {
+    const fetchMock = vi.fn<typeof fetch>((input, init) => {
+      if (String(input).endsWith('/api/state')) return Promise.resolve(response({ repoContext: null, resolvedActions: [], azureConnectionRevision: 'a' }));
+      if (String(input).endsWith('/api/azure-devops')) return Promise.resolve(response({ ...dashboard, displayName: 'Nouveau compte', azureConnectionRevision: 'b' }));
+      return Promise.resolve(response({ method: 'cli', azureConnectionRevision: init?.method === 'POST' ? 'b' : 'a' }));
+    });
+    const ui = app(fetchMock);
+    await ui.init();
+    await ui.refreshAzure();
+    await ui.renderConnections();
+    const button = find(ui.root, (element) => element.tag === 'button'
+      && element.children.some((child) => child.textContent === 'Utiliser Azure CLI'));
+    await button!.listeners.click!();
+    await ui.refreshAzure();
+    expect(find(ui.root, (element) => element.textContent === 'Bonjour Nouveau compte' && !element.hidden)).toBeDefined();
   });
 
   it('trie les parents et leurs sous-tâches par dernière mise à jour, les dates inconnues en dernier', async () => {
@@ -420,7 +882,9 @@ describe('navigation du tableau de bord', () => {
 
   it('navigue pendant le chargement, partage la requête et filtre sans recharger', async () => {
     const pending = deferred<Response>();
-    const fetchMock = vi.fn<typeof fetch>(() => pending.promise);
+    const fetchMock = vi.fn<typeof fetch>((input) => String(input).endsWith('/history')
+      ? Promise.resolve(response({ pullRequests: [], errors: [], startDate: '2026-11-19', endDate: '2026-12-02' }))
+      : pending.promise);
     const ui = app(fetchMock);
     ui.navigate('workitems');
     expect(ui.state.activeNav).toBe('workitems');
@@ -435,7 +899,8 @@ describe('navigation du tableau de bord', () => {
     const filter = find(ui.root, (element) => element.className === 'filter-chip');
     expect(filter).toBeDefined();
     filter!.listeners.click!();
-    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(fetchMock.mock.calls.filter(([input]) => String(input) === '/api/azure-devops')).toHaveLength(1);
   });
 
   it('conserve les données et la page courante en cas d’échec en arrière-plan', async () => {

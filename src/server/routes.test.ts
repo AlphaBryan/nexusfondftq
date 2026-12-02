@@ -1,8 +1,9 @@
 import express from 'express';
 import type { Server } from 'node:http';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import type { ActionsFile } from '../actions/types.js';
 import type { RepoContext } from '../context/types.js';
+import type { AnalysisContext } from '../azure-analysis.js';
 import { PtySessionManager } from './pty-session-manager.js';
 import { createApiRouter } from './routes.js';
 
@@ -64,6 +65,23 @@ let server: Server;
 let baseUrl: string;
 let sessions: PtySessionManager;
 const spawned: unknown[] = [];
+const analysisContext: AnalysisContext = { workItemId: 1, sources: [], wikis: [], warnings: [] };
+const analysis = {
+  getContext: vi.fn(async (_id: number) => analysisContext),
+  getImage: vi.fn(async (_url: string) => ({ bytes: Buffer.from([1, 2]), contentType: 'image/png' })),
+};
+const connection = {
+  method: vi.fn(async () => 'cli' as const),
+  connectCli: vi.fn(async () => {}),
+  connectPat: vi.fn(async (_token: string) => {}),
+  disconnect: vi.fn(async () => {}),
+};
+const history = {
+  startDate: '2026-11-19T00:00:00Z', endDate: '2026-12-02T12:00:00Z', errors: [],
+  pullRequests: [{ id: 1, title: 'PR terminée', project: 'Projet', repository: 'Repo',
+    url: 'https://fstq.visualstudio.com/p/_git/r/pullrequest/1', status: 'completed' as const, creationDate: '2026-12-01T12:00:00Z' }],
+};
+const getPullRequestHistory = vi.fn(async () => history);
 
 beforeAll(async () => {
   sessions = new PtySessionManager((file, args, options) => {
@@ -79,7 +97,7 @@ beforeAll(async () => {
 
   const app = express();
   app.use(express.json());
-  app.use('/api', createApiRouter({ actionsFile, getRepoContext: () => repoContext, sessions }));
+  app.use('/api', createApiRouter({ actionsFile, getRepoContext: () => repoContext, sessions, azureAnalysis: analysis, azureConnection: connection, getPullRequestHistory }));
 
   server = app.listen(0, '127.0.0.1');
   await new Promise<void>((resolve) => server.once('listening', resolve));
@@ -93,6 +111,38 @@ afterAll(() => {
 });
 
 describe('GET /api/state', () => {
+  it('expose l’historique des PR sans cache HTTP, avec sa révision de connexion et une erreur explicite en cas d’échec', async () => {
+    const result = await fetch(`${baseUrl}/api/azure-devops/pullrequests/history`);
+    expect(result.status).toBe(200);
+    expect(result.headers.get('cache-control')).toBe('no-store');
+    expect(await result.json()).toMatchObject({ ...history, azureConnectionRevision: expect.any(String) });
+    getPullRequestHistory.mockRejectedValueOnce(new Error('Azure indisponible'));
+    const failed = await fetch(`${baseUrl}/api/azure-devops/pullrequests/history`);
+    expect(failed.status).toBe(502);
+    expect(await failed.json()).toEqual({ error: 'Impossible de charger l’historique des PR : Azure indisponible' });
+  });
+
+  it('ne renvoie pas un historique chargé avec une connexion remplacée entre-temps', async () => {
+    let release!: (value: typeof history) => void;
+    let signalStarted!: () => void;
+    const pending = new Promise<typeof history>((resolve) => { release = resolve; });
+    const started = new Promise<void>((resolve) => { signalStarted = resolve; });
+    getPullRequestHistory.mockImplementationOnce(() => { signalStarted(); return pending; });
+    const request = fetch(`${baseUrl}/api/azure-devops/pullrequests/history`);
+    await started;
+    const changed = await fetch(`${baseUrl}/api/connections/azure-devops`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json', Origin: baseUrl },
+      body: JSON.stringify({ method: 'none' }),
+    });
+    expect(changed.status).toBe(200);
+    release(history);
+    const result = await request;
+    expect(result.status).toBe(502);
+    expect(await result.json()).toEqual({
+      error: 'Impossible de charger l’historique des PR : La connexion Azure DevOps a changé pendant le chargement. Réessaie.',
+    });
+  });
+
   it('retourne le repoContext et les actions resolues', async () => {
     const res = await fetch(`${baseUrl}/api/state`);
     expect(res.status).toBe(200);
@@ -100,6 +150,101 @@ describe('GET /api/state', () => {
     expect(body.repoContext.inGitRepo).toBe(true);
     expect(body.resolvedActions).toHaveLength(2);
     expect(body.resolvedActions[0]?.effectiveAllowTools).toEqual(['write']);
+  });
+
+  describe('contexte d’analyse à la demande', () => {
+    it('valide le numéro, interdit le cache HTTP et ne conserve pas les erreurs', async () => {
+      const invalid = await fetch(`${baseUrl}/api/azure-devops/workitems/invalid/analysis`);
+      expect(invalid.status).toBe(400);
+      expect(analysis.getContext).not.toHaveBeenCalled();
+      const response = await fetch(`${baseUrl}/api/azure-devops/workitems/1/analysis`);
+      expect(response.status).toBe(200);
+      expect(response.headers.get('cache-control')).toBe('no-store');
+      expect(await response.json()).toEqual({
+        ...analysisContext, loadedAt: expect.any(Number), wikiVersion: expect.stringMatching(/^[0-9a-f]{64}$/),
+      });
+      analysis.getContext.mockRejectedValueOnce(new Error('Accès refusé'));
+      const failed = await fetch(`${baseUrl}/api/azure-devops/workitems/2/analysis`);
+      expect(failed.status).toBe(502);
+      expect(await failed.json()).toEqual({ error: 'Impossible de charger l’analyse : Accès refusé' });
+      expect((await fetch(`${baseUrl}/api/azure-devops/workitems/2/analysis`)).status).toBe(200);
+      expect(analysis.getContext.mock.calls.filter(([id]) => id === 2)).toHaveLength(2);
+    });
+
+    it('partage le chargement, réutilise le résultat et permet de forcer son renouvellement', async () => {
+      let resolve!: (context: typeof analysisContext) => void;
+      analysis.getContext.mockReturnValueOnce(new Promise((done) => { resolve = done; }));
+      const url = `${baseUrl}/api/azure-devops/workitems/3/analysis`;
+      const first = fetch(url);
+      const second = fetch(url);
+      await vi.waitFor(() => expect(analysis.getContext.mock.calls.filter(([id]) => id === 3)).toHaveLength(1));
+      resolve(analysisContext);
+      const results = await Promise.all([first, second]);
+      expect(await results[0]!.json()).toEqual(await results[1]!.json());
+      await fetch(url);
+      expect(analysis.getContext.mock.calls.filter(([id]) => id === 3)).toHaveLength(1);
+      await fetch(`${url}?refresh=true`);
+      expect(analysis.getContext.mock.calls.filter(([id]) => id === 3)).toHaveLength(2);
+      const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 5 * 60_000);
+      try {
+        await fetch(url);
+        expect(analysis.getContext.mock.calls.filter(([id]) => id === 3)).toHaveLength(3);
+      } finally {
+        clock.mockRestore();
+      }
+    });
+
+    it('efface les analyses à la déconnexion et empêche un ancien chargement de repeupler le cache', async () => {
+      await fetch(`${baseUrl}/api/azure-devops/workitems/1/analysis`);
+      const previousCalls = analysis.getContext.mock.calls.filter(([id]) => id === 1).length;
+      let resolve!: (context: typeof analysisContext) => void;
+      analysis.getContext.mockReturnValueOnce(new Promise((done) => { resolve = done; }));
+      const url = `${baseUrl}/api/azure-devops/workitems/4/analysis`;
+      const old = fetch(url);
+      await vi.waitFor(() => expect(analysis.getContext.mock.calls.filter(([id]) => id === 4)).toHaveLength(1));
+      const changed = await fetch(`${baseUrl}/api/connections/azure-devops`, {
+        method: 'POST', headers: { Origin: baseUrl, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ method: 'none' }),
+      });
+      expect(changed.status).toBe(200);
+      const newContext = { ...analysisContext, warnings: ['Nouveau compte'] };
+      analysis.getContext.mockResolvedValueOnce(newContext);
+      expect(await (await fetch(url)).json()).toMatchObject(newContext);
+      resolve(analysisContext);
+      expect((await old).status).toBe(502);
+      expect(await (await fetch(url)).json()).toMatchObject(newContext);
+      expect(analysis.getContext.mock.calls.filter(([id]) => id === 4)).toHaveLength(2);
+      await fetch(`${baseUrl}/api/azure-devops/workitems/1/analysis`);
+      expect(analysis.getContext.mock.calls.filter(([id]) => id === 1)).toHaveLength(previousCalls + 1);
+    });
+
+    it('sert les images sans cache ni interprétation de contenu', async () => {
+      expect((await fetch(`${baseUrl}/api/azure-devops/analysis/image`)).status).toBe(400);
+      const response = await fetch(`${baseUrl}/api/azure-devops/analysis/image?url=test`);
+      expect(response.headers.get('content-type')).toContain('image/png');
+      expect(response.headers.get('cache-control')).toBe('no-store');
+      expect(response.headers.get('x-content-type-options')).toBe('nosniff');
+      expect(new Uint8Array(await response.arrayBuffer())).toEqual(new Uint8Array([1, 2]));
+    });
+
+    it('détecte le contenu wiki modifié et ne produit pas de version pour une analyse incomplète', async () => {
+      const context = {
+        ...analysisContext, workItemId: 5, wikis: [{
+          url: 'https://fstq.visualstudio.com/p/_wiki/wikis/wiki/1', path: '/Page',
+          content: 'Version initiale', html: '<p>Version initiale</p>', sourceIds: [5], images: [], highlights: [],
+        }],
+      };
+      const url = `${baseUrl}/api/azure-devops/workitems/5/analysis?refresh=true`;
+      analysis.getContext.mockResolvedValueOnce(context);
+      const first = await (await fetch(url)).json() as { wikiVersion: string };
+      analysis.getContext.mockResolvedValueOnce({ ...context, sources: [], wikis: [{ ...context.wikis[0]!, sourceIds: [1, 5] }] });
+      expect(await (await fetch(url)).json()).toMatchObject({ wikiVersion: first.wikiVersion });
+      analysis.getContext.mockResolvedValueOnce({ ...context, wikis: [{ ...context.wikis[0]!, content: 'Version modifiée' }] });
+      const changed = await (await fetch(url)).json() as { wikiVersion: string };
+      expect(changed.wikiVersion).not.toBe(first.wikiVersion);
+      analysis.getContext.mockResolvedValueOnce({ ...context, warnings: ['Une page est inaccessible'] });
+      expect(await (await fetch(url)).json()).toMatchObject({ wikiVersion: null });
+    });
   });
 });
 

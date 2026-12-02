@@ -17,6 +17,7 @@ const state = {
   activeNav: 'overview',
   dashboardVisible: false,
   workItemFilter: MY_COURT_FILTER,
+  overviewFilter: MY_COURT_FILTER,
   expandedWorkItems: new Set(),
   calendar: null,
   calendarWeek: 'current',
@@ -24,9 +25,21 @@ const state = {
   calendarDate: null,
   calendarFormOpen: false,
   calendarStatus: '',
+  calendarRequests: new Map(),
+  calendarRequestOpen: false,
 };
 
 let azureRequest = null;
+let pullRequestHistory = null;
+let greetingEl = null;
+let analysisRequest = 0;
+const analysisCache = new Map();
+const ANALYSIS_CACHE_TTL = 5 * 60_000;
+let analysisPrefetch = null;
+let notifications = null;
+let notificationAccount = null;
+let notificationBadges = {};
+let notificationIndicators = [];
 let calendarSync = null;
 let calendarTimer = null;
 let calendarLastSyncAt = 0;
@@ -139,17 +152,11 @@ const NAV_SECTIONS = [
   },
 ];
 
-function navCountBadge(unseen, total) {
-  if (unseen > 0) {
-    return h('span', { class: 'nav-badge' }, String(unseen));
-  }
-  return h('span', { class: 'count' }, String(total));
-}
-
 function renderShell(activeNavId, contentEl, dashboardVisible = false) {
   state.activeNav = activeNavId;
   state.dashboardVisible = dashboardVisible;
   const rail = h('div', { class: 'rail' });
+  notificationBadges = {};
   rail.appendChild(
     h('div', { class: 'brand' }, [icon('overview', { filled: false, size: 16 }), h('span', {}, 'Nexus-Fondftq')]),
   );
@@ -157,7 +164,7 @@ function renderShell(activeNavId, contentEl, dashboardVisible = false) {
   for (const section of NAV_SECTIONS) {
     rail.appendChild(h('div', { class: 'nav-group' }, section.group));
     for (const item of section.items) {
-      const isActive = item.id === activeNavId;
+      const isActive = item.id === activeNavId || (item.id === 'workitems' && activeNavId.startsWith('analysis:'));
       const button = h(
         'button',
         {
@@ -167,18 +174,27 @@ function renderShell(activeNavId, contentEl, dashboardVisible = false) {
         },
         [icon(item.icon, { size: 16 }), h('span', { class: 'label' }, item.label)],
       );
-      if (item.id === 'workitems' && state.azure) {
-        button.appendChild(navCountBadge(state.unseenWorkItems, state.azure.workItems.length));
-      }
-      if (item.id === 'pullrequests' && state.azure) {
-        button.appendChild(navCountBadge(state.unseenPullRequests, state.azure.pullRequests.length));
+      if (['workitems', 'pullrequests'].includes(item.id)) {
+        const badge = h('span', { class: 'nav-badge', role: 'status', 'aria-live': 'polite' });
+        notificationBadges[item.id] = badge;
+        button.appendChild(badge);
       }
       rail.appendChild(button);
     }
   }
 
-  const main = h('div', { class: 'main' }, contentEl);
+  greetingEl = h('div', { class: 'user-greeting' });
+  updateGreeting();
+  const main = h('div', { class: 'main' }, [greetingEl, contentEl]);
   renderScreen(h('div', { class: 'shell' }, [rail, main]));
+  updateNotificationBadges();
+}
+
+function updateGreeting() {
+  if (!greetingEl) return;
+  const name = state.azure?.displayName?.trim();
+  greetingEl.textContent = name ? `Bonjour ${name}` : '';
+  greetingEl.hidden = !name;
 }
 
 function renderScreen(screenEl) {
@@ -196,6 +212,219 @@ function navigate(navId) {
   if (navId === 'workitems') return renderOverview({ focus: 'workitems' });
   if (navId === 'pullrequests') return renderOverview({ focus: 'pullrequests' });
   return renderOverview({});
+}
+
+// ---------- contexte d’analyse ----------
+
+function analysisNeedsRefresh(id, entry) {
+  return !entry?.context || Date.now() - entry.loadedAt >= ANALYSIS_CACHE_TTL
+    || workItemVersions(findWorkItemGroup(id)).some((item) => Date.parse(item.date) > entry.loadedAt);
+}
+
+function loadAnalysis(id, refresh = false) {
+  let entry = analysisCache.get(id);
+  if (entry?.pending) return entry.pending;
+  if (!refresh && !analysisNeedsRefresh(id, entry)) return Promise.resolve(entry.context);
+  if (entry?.context && workItemVersions(findWorkItemGroup(id)).some((item) => Date.parse(item.date) > entry.loadedAt)) refresh = true;
+  if (!entry) entry = {};
+  const generation = azureGeneration;
+  const revision = state.azureConnectionRevision;
+  const account = notificationAccount;
+  const pending = api(`/api/azure-devops/workitems/${id}/analysis${refresh ? '?refresh=true' : ''}`)
+    .then((context) => {
+      if (generation !== azureGeneration || revision !== state.azureConnectionRevision || account !== notificationAccount) throw new Error('La connexion Azure DevOps a changé. Réessaie.');
+      entry.context = context;
+      entry.loadedAt = context.loadedAt ?? Date.now();
+      observeAnalysis(id, context);
+      return context;
+    })
+    .finally(() => {
+      if (entry.pending === pending) entry.pending = null;
+    });
+  entry.pending = pending;
+  analysisCache.delete(id);
+  analysisCache.set(id, entry);
+  if (analysisCache.size > 20) analysisCache.delete(analysisCache.keys().next().value);
+  return pending;
+}
+
+function prefetchAnalysis(id) {
+  return loadAnalysis(id).then((context) => {
+    if (context.warnings?.length) console.warn(`Suivi de l’analyse de #${id} incomplet.`, context.warnings);
+    return context;
+  }).catch((error) => {
+    console.warn(`Impossible de précharger l’analyse de #${id}.`, error.message);
+  });
+}
+
+function prefetchMyCourt() {
+  if (analysisPrefetch || !state.azure || typeof state.azureConnectionRevision !== 'string') return;
+  const priority = groupWorkItems(state.azure.workItems, state.azure.contextParents ?? [])
+    .filter((group) => isInMyCourt(group.item)).slice(0, 3).map((group) => group.item.id);
+  const watched = Object.entries(notifications?.items ?? {})
+    .filter(([, item]) => item.watchedAt > 0).sort((a, b) => b[1].watchedAt - a[1].watchedAt).slice(0, 20)
+    .filter(([, item]) => Date.now() - item.checkedAt >= ANALYSIS_CACHE_TTL).map(([id]) => Number(id));
+  const queue = [...new Set([...priority, ...watched])];
+  const generation = azureGeneration;
+  const account = notificationAccount;
+  const pending = Promise.all(Array.from({ length: Math.min(2, queue.length) }, async () => {
+    while (queue.length && generation === azureGeneration && account === notificationAccount) await prefetchAnalysis(queue.shift());
+  })).finally(() => {
+    if (analysisPrefetch === pending) analysisPrefetch = null;
+  });
+  analysisPrefetch = pending;
+}
+
+function analysisUrl(value, base) {
+  if (typeof value !== 'string' || !value.trim()) return null;
+  try {
+    const url = new URL(value, base);
+    return ['https:', 'http:'].includes(url.protocol) && !url.username && !url.password ? url.href : null;
+  } catch {
+    return null;
+  }
+}
+
+function renderAnalysisHtml(html, base, images) {
+  const template = document.createElement('template');
+  template.innerHTML = html;
+  const allowed = new Set(['div', 'span', 'p', 'br', 'strong', 'b', 'em', 'i', 'u', 's', 'mark', 'ul', 'ol', 'li',
+    'table', 'thead', 'tbody', 'tr', 'th', 'td', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'pre', 'code', 'blockquote', 'hr', 'a', 'img']);
+  const blocked = new Set(['script', 'style', 'iframe', 'object', 'embed', 'svg', 'math', 'form', 'input', 'button', 'link', 'meta', 'template']);
+  function append(parent, node) {
+    if (node.nodeType === 3) { parent.appendChild(document.createTextNode(node.textContent)); return; }
+    if (node.nodeType !== 1) return;
+    const tag = node.tagName.toLowerCase();
+    if (blocked.has(tag)) return;
+    if (tag === 'img') {
+      const url = analysisUrl(node.getAttribute('src'), base);
+      const image = images.find((entry) => entry.url === url);
+      if (!image) return;
+      const preview = image.previewUrl;
+      if (!preview || !preview.startsWith('/api/azure-devops/analysis/image?')) {
+        parent.appendChild(h('a', { href: image.url, target: '_blank', rel: 'noopener noreferrer' }, image.alt || 'Ouvrir l’image externe'));
+        return;
+      }
+      const error = h('span', { class: 'error', role: 'alert' });
+      error.hidden = true;
+      const img = h('img', { src: preview, alt: image.alt || 'Illustration de l’analyse', loading: 'lazy', referrerpolicy: 'no-referrer' });
+      img.addEventListener('error', () => {
+        img.hidden = true;
+        error.hidden = false;
+        error.textContent = 'Image indisponible. Consulte la source Azure DevOps.';
+      });
+      parent.appendChild(h('figure', {}, [
+        h('a', { href: preview, target: '_blank', rel: 'noopener noreferrer', 'aria-label': image.alt || 'Agrandir l’image' }, img),
+        error,
+      ]));
+      return;
+    }
+    if (!allowed.has(tag)) { for (const child of node.childNodes) append(parent, child); return; }
+    const attrs = {};
+    if (tag === 'a') {
+      const url = analysisUrl(node.getAttribute('href'), base);
+      if (url) { attrs.href = url; attrs.target = '_blank'; attrs.rel = 'noopener noreferrer'; }
+    }
+    if (tag === 'td' || tag === 'th') {
+      for (const name of ['colspan', 'rowspan']) {
+        const value = Number(node.getAttribute(name));
+        if (Number.isInteger(value) && value > 0 && value <= 100) attrs[name] = String(value);
+      }
+    }
+    const element = h(tag, attrs);
+    for (const child of node.childNodes) append(element, child);
+    parent.appendChild(element);
+  }
+  const body = h('div', { class: 'analysis-rich' });
+  for (const node of template.content.childNodes) append(body, node);
+  return body;
+}
+
+async function openAnalysis(id, returnNav = state.activeNav, refresh = false) {
+  const request = ++analysisRequest;
+  const generation = azureGeneration;
+  const nav = `analysis:${id}`;
+  const back = ['overview', 'workitems', 'pullrequests'].includes(returnNav) ? returnNav : 'workitems';
+  const cached = analysisCache.get(id);
+  const readVersions = workItemVersions(findWorkItemGroup(id));
+  const readAccount = notificationAccount;
+  const content = h('div', { class: 'analysis-page' }, [
+    h('div', { class: 'page-header' }, [
+      h('div', {}, [h('h1', {}, `Analyse · #${id}`), h('div', { class: 'sub' }, 'Description, documents et sources Azure DevOps')]),
+      h('button', { type: 'button', onclick: () => navigate(back) }, 'Retour aux tâches'),
+    ]),
+  ]);
+  const progress = h('p', { class: 'muted', role: 'status' }, 'Chargement des descriptions et de l’analyse…');
+  content.appendChild(progress);
+  const body = h('div');
+  content.appendChild(body);
+  renderShell(nav, content);
+  function display(context) {
+    body.innerHTML = '';
+    body.appendChild(h('p', { class: 'muted' }, 'Lecture seule · Aucun contenu envoyé à Copilot.'));
+    for (const warning of context.warnings) body.appendChild(h('p', { class: 'error', role: 'alert' }, warning));
+    const layout = h('div', { class: 'analysis-layout' });
+    const sources = h('aside', { class: 'analysis-sources', 'aria-label': 'Sources de l’analyse' }, h('h2', {}, 'Sources'));
+    for (const source of context.sources) {
+      sources.appendChild(h('div', { class: 'analysis-source' }, [
+        h('a', {
+          href: source.url, target: '_blank', rel: 'noopener noreferrer',
+          ...workItemReadHandlers(workItemVersions(findWorkItemGroup(source.id))),
+        }, `#${source.id} — ${source.title}`),
+        h('p', { class: 'muted' }, source.via ? `${source.via.relation} depuis #${source.via.from} · contexte associé à vérifier` : 'Tâche consultée'),
+      ]));
+    }
+    sources.appendChild(h('h2', {}, 'Pages wiki'));
+    if (!context.wikis.length) sources.appendChild(h('p', { class: 'muted' }, 'Aucune page wiki chargée.'));
+    for (const wiki of context.wikis) sources.appendChild(h('p', {}, h('a', {
+      href: wiki.url, target: '_blank', rel: 'noopener noreferrer',
+    }, wiki.path.split('/').filter(Boolean).at(-1) || wiki.path)));
+    const documents = h('div', { class: 'analysis-documents' });
+    documents.appendChild(h('h2', {}, 'Descriptions des tâches'));
+    for (const source of context.sources) {
+      if (!source.sections.length) {
+        documents.appendChild(h('p', { class: 'muted' }, `#${source.id} : aucune description disponible.`));
+      }
+      for (const section of source.sections) documents.appendChild(h('details', {
+        class: 'analysis-document', ...(source.id === id ? { open: '' } : {}),
+      }, [
+        h('summary', {}, `${section.name} · #${source.id}`),
+        renderAnalysisHtml(section.html, source.url, section.images),
+      ]));
+    }
+    documents.appendChild(h('h2', {}, 'Analyse wiki'));
+    if (!context.wikis.length) documents.appendChild(h('p', { class: 'muted' }, 'Aucun wiki accessible trouvé dans la tâche ou les liens explorés. Consulte les sources Azure DevOps.'));
+    for (const wiki of context.wikis) documents.appendChild(h('details', { class: 'analysis-document', open: '' }, [
+      h('summary', {}, wiki.path.split('/').filter(Boolean).at(-1) || wiki.path),
+      h('p', { class: 'analysis-provenance muted' }, `Lien trouvé dans ${wiki.sourceIds.map((value) => `#${value}`).join(', ')}`),
+      renderAnalysisHtml(wiki.html, wiki.url, wiki.images),
+    ]));
+    layout.appendChild(sources);
+    layout.appendChild(documents);
+    body.appendChild(layout);
+    body.appendChild(h('button', { type: 'button', onclick: () => openAnalysis(id, back, true) }, 'Recharger l’analyse'));
+    if (readAccount === notificationAccount) markWorkItemsRead(readVersions, id, context.wikiVersion, context.loadedAt ?? Date.now());
+  }
+  if (cached?.context) {
+    display(cached.context);
+    if (!refresh && !analysisNeedsRefresh(id, cached)) {
+      progress.hidden = true;
+      return;
+    }
+    progress.textContent = 'Analyse en mémoire affichée · Actualisation en cours…';
+  }
+  try {
+    const context = await loadAnalysis(id, refresh);
+    if (request !== analysisRequest || generation !== azureGeneration || state.activeNav !== nav) return;
+    progress.hidden = true;
+    display(context);
+  } catch (error) {
+    if (request !== analysisRequest || generation !== azureGeneration || state.activeNav !== nav) return;
+    progress.className = 'error';
+    progress.setAttribute('role', 'alert');
+    progress.textContent = cached?.context ? `Analyse en mémoire affichée · ${error.message}` : error.message;
+    content.appendChild(h('button', { type: 'button', onclick: () => openAnalysis(id, back, true) }, 'Réessayer'));
+  }
 }
 
 // ---------- calendrier ----------
@@ -218,6 +447,9 @@ async function openCalendar() {
   ]));
   try {
     state.calendar = await api('/api/calendar');
+    for (const week of state.calendarRequests.keys()) {
+      if (![state.calendar.range.start, state.calendar.range.currentWeek].includes(week)) state.calendarRequests.delete(week);
+    }
     if (state.activeNav === 'calendar') {
       renderCalendar();
       syncCalendar();
@@ -227,7 +459,7 @@ async function openCalendar() {
           const localToday = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, '0')}-${String(today.getDate()).padStart(2, '0')}`;
           if (state.activeNav !== 'calendar') return;
           if (state.calendar?.range.today !== localToday) {
-            if (!state.calendarFormOpen) openCalendar();
+            if (!state.calendarFormOpen && !state.calendarRequestOpen) openCalendar();
           } else if (Date.now() - calendarLastSyncAt >= 300_000) {
             syncCalendar();
           }
@@ -255,7 +487,7 @@ function syncCalendar() {
     try {
       if (!state.azureLoadedAt || Date.now() - state.azureLoadedAt >= AZURE_REFRESH_INTERVAL || state.azureError) await refreshAzure();
       if (!state.azure || state.azureError) throw new Error(state.azureError ?? 'Azure DevOps est indisponible.');
-      const failures = state.azure.errors.filter((error) => error.section !== 'Pull requests');
+      const failures = state.azure.errors.filter((error) => !['Pull requests', 'Commentaires PR'].includes(error.section));
       if (failures.length) throw new Error('Certaines tâches Azure sont indisponibles. Réessaie après l’actualisation.');
       const items = groupWorkItems(state.azure.workItems, state.azure.contextParents ?? [])
         .filter((group) => isInMyCourt(group.item))
@@ -263,7 +495,7 @@ function syncCalendar() {
       const result = await api('/api/calendar/sync', { method: 'POST', body: { date, items } });
       state.calendarStatus = result.added ? `${result.added} tâche(s) de ta cour ajoutée(s) aujourd’hui.` : '';
       if (result.added) state.calendar = await api('/api/calendar');
-      if (state.activeNav === 'calendar' && !state.calendarFormOpen) renderCalendar();
+      if (state.activeNav === 'calendar' && !state.calendarFormOpen && !state.calendarRequestOpen) renderCalendar();
       else if (state.activeNav === 'calendar') {
         const status = document.getElementById('calendar-status');
         if (status) status.textContent = state.calendarStatus;
@@ -278,6 +510,77 @@ function syncCalendar() {
   })().finally(() => { if (calendarSync === request) calendarSync = null; });
   calendarSync = request;
   return request;
+}
+
+function prepareTimeRequest(start) {
+  const end = calendarDate(start, 6);
+  const tasks = new Map();
+  const entries = state.calendar.entries.filter((entry) => entry.date >= start && entry.date <= end)
+    .sort((a, b) => a.date.localeCompare(b.date));
+  for (const entry of entries) {
+    const title = entry.title.trim().replace(/\s+/g, ' ');
+    const key = entry.workItemId ? `azure:${entry.workItemId}` : `manual:${title.toLocaleLowerCase('fr-CA')}`;
+    if (entry.workItemId || !tasks.has(key)) tasks.set(key, entry.url ? `${title} - ${entry.url}` : title);
+  }
+  const message = `Hello\n\nJoanne, j'aurais besoin d'heures pour :\n\n${[...tasks.values()].join('\n\n')}\n\nMerci !`;
+  return { message, generatedMessage: message, count: tasks.size };
+}
+
+function renderTimeRequest(start) {
+  const draft = state.calendarRequests.get(start);
+  const message = h('textarea', { id: 'calendar-request-message', rows: '12', spellcheck: 'true' });
+  message.value = draft.message;
+  const feedback = h('p', { class: 'calendar-feedback muted', role: 'status' });
+  let copying = false;
+  const copy = h('button', { type: 'button', class: 'primary', onclick: async () => {
+    const text = message.value;
+    copying = true;
+    copy.disabled = true;
+    feedback.className = 'calendar-feedback muted';
+    feedback.setAttribute('role', 'status');
+    feedback.textContent = 'Copie en cours…';
+    try {
+      if (!navigator.clipboard?.writeText) throw new Error('Le presse-papiers n’est pas disponible dans ce navigateur.');
+      await navigator.clipboard.writeText(text);
+      feedback.textContent = message.value === text
+        ? 'Message copié. Tu peux le coller dans Teams.'
+        : 'La version précédente a été copiée. Copie à nouveau pour inclure tes modifications.';
+    } catch (error) {
+      feedback.className = 'calendar-feedback error';
+      feedback.setAttribute('role', 'alert');
+      feedback.textContent = `Copie impossible : ${error.message} Sélectionne le brouillon pour le copier manuellement.`;
+      message.focus();
+      message.select();
+    } finally {
+      copying = false;
+      copy.disabled = !message.value.trim();
+    }
+  } }, 'Copier le message');
+  copy.disabled = !draft.message.trim();
+  message.addEventListener('input', () => {
+    draft.message = message.value;
+    feedback.textContent = '';
+    copy.disabled = copying || !message.value.trim();
+  });
+  const regenerate = h('button', { type: 'button', onclick: () => {
+    if (draft.message !== draft.generatedMessage && !window.confirm('Remplacer tes modifications par un nouveau message généré depuis le calendrier ?')) return;
+    state.calendarRequests.set(start, prepareTimeRequest(start));
+    renderCalendar();
+    document.getElementById('calendar-request-message').focus();
+  } }, 'Régénérer depuis le calendrier');
+  regenerate.disabled = !state.calendar.entries.some((entry) => entry.date >= start && entry.date <= calendarDate(start, 6));
+  return h('section', { class: 'calendar-form calendar-request', 'aria-labelledby': 'calendar-request-heading' }, [
+    h('h2', { id: 'calendar-request-heading' }, 'Demande de lignes de temps'),
+    h('p', { class: 'muted calendar-request-summary' },
+      `${draft.count} ${draft.count === 1 ? 'tâche unique' : 'tâches uniques'} · Semaine du ${calendarLabel(start, { day: 'numeric', month: 'long', year: 'numeric' })}`),
+    h('label', { class: 'calendar-field' }, [h('span', {}, 'Brouillon du message'), message]),
+    h('p', { class: 'muted' }, 'Vérifie les tâches et modifie le message au besoin. Aucun envoi automatique.'),
+    feedback,
+    h('div', { class: 'calendar-actions' }, [
+      copy, regenerate,
+      h('button', { type: 'button', onclick: () => { state.calendarRequestOpen = false; renderCalendar(); } }, 'Fermer le brouillon'),
+    ]),
+  ]);
 }
 
 function renderCalendar() {
@@ -357,7 +660,10 @@ function renderCalendar() {
       h('button', {
         type: 'button', class: `filter-chip${state.calendarWeek === value ? ' active' : ''}`,
         'aria-pressed': String(state.calendarWeek === value),
-        onclick: () => { state.calendarWeek = value; state.calendarEditing = null; state.calendarDate = null; state.calendarFormOpen = false; renderCalendar(); },
+        onclick: () => {
+          state.calendarWeek = value; state.calendarEditing = null; state.calendarDate = null;
+          state.calendarFormOpen = false; state.calendarRequestOpen = false; renderCalendar();
+        },
       }, label)),
   ]);
   const days = h('div', { class: 'calendar-days' });
@@ -368,7 +674,10 @@ function renderCalendar() {
     if (offset >= 5 && !dayEntries.length) continue;
     const rows = dayEntries.map((entry) => {
       const name = entry.url
-        ? h('a', { href: entry.url, target: '_blank', rel: 'noopener noreferrer' }, `#${entry.workItemId} — ${entry.title}`)
+        ? h('a', {
+          href: entry.url, target: '_blank', rel: 'noopener noreferrer',
+          ...workItemReadHandlers(workItemVersions(findWorkItemGroup(entry.workItemId))),
+        }, `#${entry.workItemId} — ${entry.title}`)
         : h('span', {}, entry.title);
       const deleteButton = h('button', { type: 'button', onclick: async () => {
         if (!window.confirm('Supprimer cette entrée du calendrier ?')) return;
@@ -405,19 +714,31 @@ function renderCalendar() {
       } }, 'Ajouter une tâche')] : []),
     ]));
   }
+  const requestButton = h('button', { type: 'button', onclick: () => {
+    if (!state.calendarRequests.has(start)) state.calendarRequests.set(start, prepareTimeRequest(start));
+    state.calendarRequestOpen = true;
+    renderCalendar();
+    document.getElementById('calendar-request-message').focus();
+  } }, 'Demander des lignes de temps');
+  requestButton.disabled = !entries.some((entry) => entry.date >= start && entry.date <= calendarDate(start, 6));
+  if (requestButton.disabled) requestButton.setAttribute('title', 'Ajoute une tâche cette semaine pour préparer une demande.');
   renderShell('calendar', h('div', {}, [
-    h('div', { class: 'page-header' }, [
+    h('div', { class: 'page-header calendar-page-header' }, [
       h('div', {}, [h('h1', {}, 'Calendrier'), h('div', { class: 'sub' }, 'Tes tâches de la semaine, conservées sur ce poste pendant deux semaines.')]),
-      h('button', { type: 'button', class: 'primary', onclick: () => {
-        state.calendarEditing = null; state.calendarDate = state.calendarWeek === 'current' ? range.today : start;
-        state.calendarFormOpen = true; renderCalendar(); document.getElementById('calendar-task').focus();
-      } }, 'Ajouter une tâche'),
+      h('div', { class: 'calendar-header-actions' }, [
+        requestButton,
+        h('button', { type: 'button', class: 'primary', onclick: () => {
+          state.calendarEditing = null; state.calendarDate = state.calendarWeek === 'current' ? range.today : start;
+          state.calendarFormOpen = true; renderCalendar(); document.getElementById('calendar-task').focus();
+        } }, 'Ajouter une tâche'),
+      ]),
     ]),
     h('div', { class: 'calendar-toolbar' }, [
       h('p', { class: 'calendar-period' }, `${calendarLabel(start, { day: 'numeric', month: 'long' })} au ${calendarLabel(end, { day: 'numeric', month: 'long', year: 'numeric' })}`),
       weekButtons,
     ]),
     h('p', { class: 'calendar-status muted', id: 'calendar-status', role: 'status' }, state.calendarStatus || 'Les tâches dans ta cour sont ajoutées automatiquement pour aujourd’hui, à l’ouverture du calendrier.'),
+    ...(state.calendarRequestOpen && state.calendarRequests.has(start) ? [renderTimeRequest(start)] : []),
     ...(state.calendarFormOpen ? [form] : []),
     days,
   ]));
@@ -520,22 +841,35 @@ function strip({ clipFlag, href, cells }) {
   return h(tag, attrs, [clip, body]);
 }
 
-function renderRackRow(item, contextOnly = false, toggle = null) {
+function renderRackRow(item, contextOnly = false, toggle = null, group = { item, children: [] }) {
   const flag = itemFlag(item.changedDate);
   const title = `${item.title}${contextOnly ? ' (parent)' : ''}`;
-  let titleContent = title;
-  if (toggle) {
-    const titleLabel = h('span', { class: 'work-item-title-label' }, title);
-    const titleLink = item.url
-      ? h('a', { class: 'work-item-title-link', href: item.url, target: '_blank', rel: 'noopener noreferrer' }, titleLabel)
-      : titleLabel;
-    titleContent = [titleLink, toggle];
-  }
+  const versions = workItemVersions(group);
+  const titleLabel = h('span', { class: 'work-item-title-label' }, title);
+  const titleLink = item.url
+    ? h('a', {
+      class: 'work-item-title-link', href: item.url, target: '_blank', rel: 'noopener noreferrer',
+      ...workItemReadHandlers(versions),
+    }, titleLabel)
+    : titleLabel;
+  const indicator = h('span', { class: 'work-item-unread', role: 'img' });
+  notificationIndicators.push(() => {
+    const reason = workItemNotice(versions);
+    indicator.hidden = !reason;
+    indicator.setAttribute('aria-label', reason);
+    indicator.setAttribute('title', reason);
+  });
+  const titleContent = [titleLink, ...(toggle ? [toggle] : []), h('button', {
+    type: 'button', class: 'work-item-toggle', 'aria-label': `Analyse de #${item.id}`,
+    onclick: () => openAnalysis(item.id),
+    onpointerenter: () => { prefetchAnalysis(item.id); },
+    onfocus: () => { prefetchAnalysis(item.id); },
+  }, 'Analyse')];
   return strip({
     clipFlag: flag === 'quiet' ? null : flag,
-    href: toggle ? null : item.url,
+    href: null,
     cells: [
-      h('span', { class: 'c-id' }, `#${item.id}`),
+      h('span', { class: 'c-id' }, [document.createTextNode(`#${item.id}`), indicator]),
       h('span', { class: 'c-title' }, titleContent),
       h('span', { class: 'c-project' }, item.project),
       h('span', { class: 'c-state' }, item.state),
@@ -545,7 +879,7 @@ function renderRackRow(item, contextOnly = false, toggle = null) {
 }
 
 function renderWorkItemGroup(node) {
-  if (!node.children.length) return renderRackRow(node.item, node.contextOnly);
+  if (!node.children.length) return h('div', { class: node.item.url ? 'work-item-row is-link' : 'work-item-row' }, renderRackRow(node.item, node.contextOnly, null, node));
 
   const expanded = state.expandedWorkItems.has(node.item.id);
   const children = h('div', { class: 'work-item-children' }, node.children.map(renderWorkItemGroup));
@@ -563,13 +897,11 @@ function renderWorkItemGroup(node) {
     },
   }, `Sous-tâches (${node.children.length})`);
   return h('div', { class: 'work-item-group' }, [
-    h('div', { class: node.item.url ? 'work-item-row is-link' : 'work-item-row' }, [renderRackRow(node.item, node.contextOnly, toggle)]),
+    h('div', { class: node.item.url ? 'work-item-row is-link' : 'work-item-row' }, [renderRackRow(node.item, node.contextOnly, toggle, node)]),
     children,
   ]);
 }
 
-const SEEN_WORKITEMS_KEY = 'copilot-hub:seen-workitems';
-const SEEN_PR_COMMENTS_KEY = 'copilot-hub:seen-pr-comments';
 const AZURE_CACHE_KEY = 'copilot-hub:azure-dashboard';
 
 function isCachedDashboard(data) {
@@ -580,6 +912,8 @@ function isCachedDashboard(data) {
     && ['title', 'project', 'repository', 'url'].every((field) => typeof pr[field] === 'string');
   const isError = (err) => err && ['project', 'section', 'message'].every((field) => typeof err[field] === 'string');
   return data && Array.isArray(data.workItems) && data.workItems.every(isWorkItem)
+    && (data.accountKey === undefined || typeof data.accountKey === 'string')
+    && (data.displayName === undefined || typeof data.displayName === 'string')
     && (data.contextParents === undefined || (Array.isArray(data.contextParents) && data.contextParents.every(isWorkItem)))
     && Array.isArray(data.pullRequests) && data.pullRequests.every(isPullRequest)
     && Array.isArray(data.errors) && data.errors.every(isError);
@@ -623,23 +957,6 @@ function saveAzureCache(data) {
   }
 }
 
-function readJSON(key, fallback) {
-  try {
-    const raw = localStorage.getItem(key);
-    return raw ? JSON.parse(raw) : fallback;
-  } catch {
-    return fallback;
-  }
-}
-
-function writeJSON(key, value) {
-  try {
-    localStorage.setItem(key, JSON.stringify(value));
-  } catch {
-    // stockage indisponible (navigation privee, quota depasse) : pas bloquant
-  }
-}
-
 async function loadAzure() {
   try {
     const data = await api('/api/azure-devops');
@@ -651,21 +968,164 @@ async function loadAzure() {
 
 function updateAzure(data) {
   state.azure = data;
-  // Un element est "non vu" s'il est nouveau depuis la derniere fois que
-  // cette liste a ete affichee, ou si sa PR a recu de nouveaux commentaires.
-  const seenWorkItemIds = new Set(readJSON(SEEN_WORKITEMS_KEY, []));
-  state.unseenWorkItems = state.azure.workItems.filter((i) => !seenWorkItemIds.has(i.id)).length;
-  writeJSON(SEEN_WORKITEMS_KEY, state.azure.workItems.map((i) => i.id));
-
-  const seenPrComments = readJSON(SEEN_PR_COMMENTS_KEY, {});
-  for (const pr of state.azure.pullRequests) {
-    pr.isNewPr = !(pr.id in seenPrComments);
-    pr.hasNewComments = !pr.isNewPr && pr.commentCount > seenPrComments[pr.id];
+  updateGreeting();
+  if (notificationAccount !== (data.accountKey ?? null)) {
+    notificationAccount = data.accountKey ?? null;
+    notifications = null;
+    if (notificationAccount) {
+      try {
+        const raw = localStorage.getItem(`nexus-fondftq:notifications:${notificationAccount}`);
+        if (raw) {
+          const parsed = JSON.parse(raw);
+          const versions = (value) => value === null || (Array.isArray(value) && value.every((id) => typeof id === 'string'));
+          if (parsed.version !== 1 || typeof parsed.initialized !== 'boolean'
+            || !parsed.items || Array.isArray(parsed.items) || !parsed.prs || Array.isArray(parsed.prs)
+            || !Object.values(parsed.items).every((item) => item && typeof item.date === 'string'
+              && (item.seen === null || typeof item.seen === 'string') && typeof item.checkedAt === 'number' && typeof item.watchedAt === 'number'
+              && (item.wikiCurrent === null || typeof item.wikiCurrent === 'string') && (item.wikiSeen === null || typeof item.wikiSeen === 'string'))
+            || !Object.values(parsed.prs).every((pr) => pr && typeof pr.count === 'number' && typeof pr.seenCount === 'number'
+              && versions(pr.ids) && versions(pr.seenIds))) throw new Error('Données de suivi invalides.');
+          notifications = parsed;
+        }
+      } catch (error) {
+        console.warn('Impossible de restaurer le suivi des nouveautés Azure DevOps.', error);
+      }
+      notifications ??= { version: 1, initialized: false, items: {}, prs: {} };
+    }
   }
-  state.unseenPullRequests = state.azure.pullRequests.filter((pr) => pr.isNewPr || pr.hasNewComments).length;
-  const nextSeenPrComments = {};
-  for (const pr of state.azure.pullRequests) nextSeenPrComments[pr.id] = pr.commentCount;
-  writeJSON(SEEN_PR_COMMENTS_KEY, nextSeenPrComments);
+  if (!notifications) { updateNotificationBadges(); return; }
+  const items = [...(data.contextParents ?? []), ...data.workItems];
+  const assignedIds = new Set(data.workItems.map((item) => item.id));
+  for (const item of items) {
+    notifications.items[item.id] ??= {
+      seen: notifications.initialized && assignedIds.has(item.id) ? null : item.changedDate,
+      wikiCurrent: null, wikiSeen: null, checkedAt: 0, watchedAt: 0,
+    };
+    notifications.items[item.id].date = item.changedDate;
+  }
+  for (const pr of data.pullRequests) {
+    if (pr.commentsAvailable === false) continue;
+    notifications.prs[pr.id] ??= {
+      seenCount: notifications.initialized ? 0 : pr.commentCount,
+      seenIds: notifications.initialized ? [] : pr.commentIds ?? null,
+    };
+    Object.assign(notifications.prs[pr.id], { count: pr.commentCount, ids: pr.commentIds ?? null });
+  }
+  if (!data.errors.length) {
+    const itemIds = new Set(items.map((item) => String(item.id)));
+    const prIds = new Set(data.pullRequests.map((pr) => String(pr.id)));
+    for (const id of Object.keys(notifications.items)) if (!itemIds.has(id)) delete notifications.items[id];
+    for (const id of Object.keys(notifications.prs)) if (!prIds.has(id)) delete notifications.prs[id];
+    notifications.initialized = true;
+  }
+  saveNotifications();
+  updateNotificationBadges();
+}
+
+function saveNotifications() {
+  if (!notificationAccount || !notifications) return;
+  try {
+    localStorage.setItem(`nexus-fondftq:notifications:${notificationAccount}`, JSON.stringify(notifications));
+  } catch (error) {
+    console.warn('Impossible de conserver le suivi des nouveautés Azure DevOps.', error);
+  }
+}
+
+function findWorkItemGroup(id, groups = state.azure ? groupWorkItems(state.azure.workItems, state.azure.contextParents ?? []) : []) {
+  for (const group of groups) {
+    if (group.item.id === id) return group;
+    const found = findWorkItemGroup(id, group.children);
+    if (found) return found;
+  }
+}
+
+function workItemVersions(group) {
+  if (!group) return [];
+  return [
+    { id: group.item.id, date: group.item.changedDate, wikiVersion: notifications?.items[group.item.id]?.wikiCurrent ?? null },
+    ...group.children.flatMap(workItemVersions),
+  ];
+}
+
+function workItemNotice(versions) {
+  const reasons = new Set();
+  for (const { id } of versions) {
+    const item = notifications?.items[id];
+    if (!item) continue;
+    if (item.seen === null) reasons.add('Nouvelle tâche assignée');
+    else if (item.seen !== item.date) reasons.add('Tâche modifiée');
+    if (item.wikiSeen && item.wikiCurrent !== item.wikiSeen) reasons.add('Analyse wiki modifiée');
+  }
+  return [...reasons].join(' · ');
+}
+
+function hasNewComments(pr) {
+  const record = notifications?.prs[pr.id];
+  return !!record && (record.ids && record.seenIds
+    ? record.ids.some((id) => !record.seenIds.includes(id)) : record.count > record.seenCount);
+}
+
+function updateNotificationBadges() {
+  const groups = state.azure ? groupWorkItems(state.azure.workItems, state.azure.contextParents ?? []) : [];
+  state.unseenWorkItems = groups.filter((group) => workItemNotice(workItemVersions(group))).length;
+  state.unseenPullRequests = state.azure?.pullRequests.filter(hasNewComments).length ?? 0;
+  for (const [section, count, label] of [
+    ['workitems', state.unseenWorkItems, state.unseenWorkItems === 1 ? 'tâche nouvelle ou modifiée non lue' : 'tâches nouvelles ou modifiées non lues'],
+    ['pullrequests', state.unseenPullRequests, `${state.unseenPullRequests === 1 ? 'pull request' : 'pull requests'} avec de nouveaux commentaires non lus`],
+  ]) {
+    const badge = notificationBadges[section];
+    if (!badge) continue;
+    badge.hidden = count === 0;
+    badge.textContent = count ? String(count) : '';
+    badge.setAttribute('aria-label', `${count} ${label}`);
+    badge.setAttribute('title', `${count} ${label}`);
+  }
+  for (const update of notificationIndicators) update();
+}
+
+function markWorkItemsRead(versions, analysisId, wikiVersion, loadedAt) {
+  if (!notifications) return;
+  for (const version of versions) {
+    const item = notifications.items[version.id];
+    if (!item || (loadedAt && Date.parse(version.date) > loadedAt)) continue;
+    item.seen = version.date;
+    if (version.id !== analysisId) item.wikiSeen = version.wikiVersion;
+    else if (typeof wikiVersion === 'string') item.wikiSeen = wikiVersion;
+  }
+  if (analysisId && notifications.items[analysisId]?.watchedAt) notifications.items[analysisId].watchedAt = Date.now();
+  saveNotifications();
+  updateNotificationBadges();
+}
+
+function workItemReadHandlers(versions) {
+  const account = notificationAccount;
+  const mark = () => { if (account === notificationAccount) markWorkItemsRead(versions); };
+  return {
+    onclick: mark,
+    onauxclick: (event) => { if (event.button === 1) mark(); },
+  };
+}
+
+function markPullRequestRead(pr) {
+  const record = notifications?.prs[pr.id];
+  if (!record || pr.commentsAvailable === false) return;
+  record.seenCount = pr.commentCount;
+  record.seenIds = pr.commentIds ?? null;
+  saveNotifications();
+  updateNotificationBadges();
+}
+
+function observeAnalysis(id, context) {
+  const item = notifications?.items[id];
+  if (!item) return;
+  item.checkedAt = typeof context.wikiVersion === 'string' ? context.loadedAt ?? Date.now() : Date.now();
+  if (typeof context.wikiVersion === 'string') {
+    if (!item.wikiCurrent) item.wikiSeen = context.wikiVersion;
+    item.wikiCurrent = context.wikiVersion;
+    if (context.wikis.length && !item.watchedAt) item.watchedAt = Date.now();
+  }
+  saveNotifications();
+  updateNotificationBadges();
 }
 
 function refreshAzure() {
@@ -674,11 +1134,16 @@ function refreshAzure() {
   const request = loadAzure()
     .then((data) => {
       if (generation !== azureGeneration) return;
+      if (state.azureConnectionRevision !== data.azureConnectionRevision || state.azure?.accountKey !== data.accountKey) {
+        analysisCache.clear();
+        pullRequestHistory = null;
+      }
       state.azureConnectionRevision = data.azureConnectionRevision;
       updateAzure(data);
       saveAzureCache(data);
       state.azureError = null;
       state.azureLoadedAt = Date.now();
+      prefetchMyCourt();
     })
     .catch((err) => {
       if (generation === azureGeneration) state.azureError = err.message;
@@ -695,14 +1160,19 @@ function refreshAzure() {
 }
 
 function renderOverview({ focus, refresh = true } = {}) {
+  notificationIndicators = [];
   if (refresh && !azureRequest && (!state.azureLoadedAt || Date.now() - state.azureLoadedAt >= AZURE_REFRESH_INTERVAL)) {
     refreshAzure();
   }
   const d = state.azure;
 
   const header = h('div', { class: 'page-header' }, [
-    h('div', {}, [h('h1', {}, 'Overview'), h('div', { class: 'sub' }, 'fstq.visualstudio.com')]),
-    h('button', { type: 'button', onclick: () => { refreshAzure(); renderOverview({ focus, refresh: false }); } }, 'Actualiser'),
+    h('div', {}, [h('h1', {}, focus === 'pullrequests' ? 'Pull requests' : focus === 'workitems' ? 'Éléments de travail' : 'Overview'), h('div', { class: 'sub' }, 'fstq.visualstudio.com')]),
+    h('button', { type: 'button', onclick: () => {
+      refreshAzure();
+      if (focus === 'pullrequests') refreshPullRequestHistory(true);
+      renderOverview({ focus, refresh: false });
+    } }, 'Actualiser'),
   ]);
 
   const content = h('div', {}, [header]);
@@ -713,6 +1183,7 @@ function renderOverview({ focus, refresh = true } = {}) {
     renderShell(focus ?? 'overview', content, true);
     return;
   }
+  if (focus === 'pullrequests') refreshPullRequestHistory();
 
   for (const err of d.errors) {
     content.appendChild(h('p', { class: 'error' }, `${err.project} — ${err.section} : ${err.message}`));
@@ -739,38 +1210,116 @@ function renderOverview({ focus, refresh = true } = {}) {
     sections.appendChild(renderWorkItemsSection(groups, focus));
   }
   if (!focus || focus === 'pullrequests') {
-    const prRows = d.pullRequests.map((pr) =>
-      strip({
-        clipFlag: pr.isNewPr || pr.hasNewComments ? 'new' : null,
+    const prRows = d.pullRequests.map((pr) => {
+      const newComments = hasNewComments(pr);
+      const commentLabel = h(
+        'span',
+        { class: newComments ? 'c-when comment-count is-new' : 'c-when comment-count' },
+        pr.commentCount > 0 ? [icon('comment', { size: 12 }), ` ${pr.commentCount}`] : '',
+      );
+      const row = strip({
+        clipFlag: newComments ? 'new' : null,
         href: pr.url,
         cells: [
           h('span', { class: 'c-id' }, `!${pr.id}`),
           h('span', { class: 'c-title' }, pr.title),
           h('span', { class: 'c-project' }, pr.project),
           h('span', { class: 'c-state' }, pr.repository),
-          h(
-            'span',
-            { class: pr.hasNewComments ? 'c-when comment-count is-new' : 'c-when comment-count' },
-            pr.commentCount > 0 ? [icon('comment', { size: 12 }), ` ${pr.commentCount}`] : '',
-          ),
+          commentLabel,
         ],
-      }),
-    );
+      });
+      row.addEventListener('click', () => markPullRequestRead(pr));
+      row.addEventListener('auxclick', (event) => { if (event.button === 1) markPullRequestRead(pr); });
+      notificationIndicators.push(() => {
+        const unread = hasNewComments(pr);
+        row.children[0].className = unread ? 'clip new' : 'clip';
+        commentLabel.className = unread ? 'c-when comment-count is-new' : 'c-when comment-count';
+      });
+      return row;
+    });
     sections.appendChild(wrapRack('Pull requests actives', prRows));
+    if (focus === 'pullrequests') sections.appendChild(renderPullRequestHistory());
+  }
+
+  function refreshPullRequestHistory(force = false) {
+    const history = pullRequestHistory ?? (pullRequestHistory = { data: null, error: null, loadedAt: 0, request: null });
+    if (history.request || (!force && (history.error || (history.loadedAt
+      && Date.now() - history.loadedAt < AZURE_REFRESH_INTERVAL
+      && new Date(history.loadedAt).toDateString() === new Date().toDateString())))) return;
+    const revision = state.azureConnectionRevision;
+    const generation = azureGeneration;
+    history.error = null;
+    history.request = api('/api/azure-devops/pullrequests/history')
+      .then((data) => {
+        if (history !== pullRequestHistory || generation !== azureGeneration) return;
+        if (data.azureConnectionRevision !== revision || revision !== state.azureConnectionRevision) {
+          throw new Error('La connexion Azure DevOps a changé. Actualise la page.');
+        }
+        if (!Array.isArray(data.pullRequests) || !Array.isArray(data.errors)
+          || !Number.isFinite(Date.parse(data.startDate)) || !Number.isFinite(Date.parse(data.endDate))
+          || !data.pullRequests.every((pr) => Number.isSafeInteger(pr.id) && typeof pr.title === 'string'
+            && typeof pr.project === 'string' && typeof pr.repository === 'string' && typeof pr.url === 'string'
+            && ['active', 'completed', 'abandoned'].includes(pr.status) && Number.isFinite(Date.parse(pr.creationDate)))) {
+          throw new Error('Historique des PR invalide. Réessaie avec Actualiser.');
+        }
+        history.data = data;
+        history.loadedAt = Date.now();
+      })
+      .catch((error) => { if (history === pullRequestHistory && generation === azureGeneration) history.error = error.message; })
+      .finally(() => {
+        history.request = null;
+        if (history === pullRequestHistory && state.dashboardVisible && state.activeNav === 'pullrequests') {
+          renderOverview({ focus: 'pullrequests', refresh: false });
+        }
+      });
+  }
+
+  function renderPullRequestHistory() {
+    const history = pullRequestHistory;
+    const section = h('section', { class: 'pr-history', 'aria-label': 'Mes PR récentes' }, [h('h2', {}, 'Mes PR récentes · 10 jours ouvrables')]);
+    if (history?.error) section.appendChild(h('p', { class: 'error', role: 'alert' }, history.error));
+    if (!history?.data) {
+      if (history?.request) section.appendChild(h('p', { class: 'muted', role: 'status' }, 'Chargement des PR récentes…'));
+      return section;
+    }
+    const { startDate, endDate, pullRequests, errors } = history.data;
+    const formatDate = (date) => new Date(date).toLocaleDateString('fr-CA', { day: 'numeric', month: 'short', year: 'numeric' });
+    section.appendChild(h('p', { class: 'muted' }, `Créées du ${formatDate(startDate)} au ${formatDate(endDate)}, tous statuts confondus. Aujourd’hui est inclus s’il est ouvrable ; les fins de semaine ne comptent pas dans les 10 jours.`));
+    for (const error of errors) section.appendChild(h('p', { class: 'error' }, `${error.project} — ${error.section} : ${error.message}`));
+    const labels = { active: 'Active', completed: 'Terminée', abandoned: 'Abandonnée' };
+    section.appendChild(buildRackBody(pullRequests.map((pr) => {
+      const row = strip({
+        href: pr.url,
+        cells: [
+          h('span', { class: 'c-id' }, `!${pr.id}`),
+          h('span', { class: 'c-title', title: pr.repository }, pr.title),
+          h('span', { class: 'c-project' }, pr.project),
+          h('span', { class: 'c-state' }, labels[pr.status]),
+          h('time', { class: 'c-when', datetime: pr.creationDate, title: new Date(pr.creationDate).toLocaleString('fr-CA') }, new Date(pr.creationDate).toLocaleDateString('fr-CA', { day: 'numeric', month: 'short' })),
+        ],
+      });
+      const active = state.azure.pullRequests.find((item) => item.id === pr.id);
+      if (active) {
+        row.addEventListener('click', () => markPullRequestRead(active));
+        row.addEventListener('auxclick', (event) => { if (event.button === 1) markPullRequestRead(active); });
+      }
+      return row;
+    }), 'Créée le'));
+    return section;
   }
 
   content.appendChild(sections);
   renderShell(focus ?? 'overview', content, true);
 }
 
-function buildRackBody(rows) {
+function buildRackBody(rows, dateLabel = '') {
   const rack = h('div', { class: 'rack' }, [
     h('div', { class: 'rack-head' }, [
       h('span', { class: 'c-id' }, 'ID'),
       h('span', { class: 'c-title' }, 'Titre'),
       h('span', { class: 'c-project' }, 'Projet'),
       h('span', { class: 'c-state' }, 'État'),
-      h('span', { class: 'c-when' }, ''),
+      h('span', { class: 'c-when' }, dateLabel),
     ]),
   ]);
   if (rows.length === 0) {
@@ -793,19 +1342,20 @@ function renderWorkItemsSection(groups, focus) {
   wrap.appendChild(h('h2', {}, 'Éléments de travail'));
 
   const states = Array.from(new Set(groups.map((group) => group.item.state))).sort();
-  if (state.workItemFilter !== 'all' && state.workItemFilter !== MY_COURT_FILTER && state.workItemFilter !== ANALYST_FILTER && !states.includes(state.workItemFilter)) {
-    state.workItemFilter = MY_COURT_FILTER;
+  const filterKey = focus === 'workitems' ? 'workItemFilter' : 'overviewFilter';
+  if (state[filterKey] !== 'all' && state[filterKey] !== MY_COURT_FILTER && state[filterKey] !== ANALYST_FILTER && !states.includes(state[filterKey])) {
+    state[filterKey] = MY_COURT_FILTER;
   }
 
   function chip(value, label, count) {
-    const active = state.workItemFilter === value;
+    const active = state[filterKey] === value;
     return h(
       'button',
       {
         type: 'button',
         class: active ? 'filter-chip active' : 'filter-chip',
         onclick: () => {
-          state.workItemFilter = value;
+          state[filterKey] = value;
           renderOverview({ focus, refresh: false });
         },
       },
@@ -817,16 +1367,18 @@ function renderWorkItemsSection(groups, focus) {
   const filterRow = h('div', { class: 'filter-row' }, [
     chip(MY_COURT_FILTER, 'Dans ma cour', grouped(isInMyCourt).length),
     chip(ANALYST_FILTER, 'Testable par l’analyste', grouped(isTestableByAnalyst).length),
-    chip('all', 'Tous', groups.length),
   ]);
-  for (const s of states) {
-    filterRow.appendChild(chip(s, s, grouped((i) => i.state === s).length));
+  if (focus === 'workitems') {
+    filterRow.appendChild(chip('all', 'Tous', groups.length));
+    for (const s of states) {
+      filterRow.appendChild(chip(s, s, grouped((i) => i.state === s).length));
+    }
   }
   wrap.appendChild(filterRow);
 
-  const predicate = state.workItemFilter === MY_COURT_FILTER ? isInMyCourt
-    : state.workItemFilter === ANALYST_FILTER ? isTestableByAnalyst
-    : state.workItemFilter === 'all' ? () => true : (i) => i.state === state.workItemFilter;
+  const predicate = state[filterKey] === MY_COURT_FILTER ? isInMyCourt
+    : state[filterKey] === ANALYST_FILTER ? isTestableByAnalyst
+    : state[filterKey] === 'all' ? () => true : (i) => i.state === state[filterKey];
   wrap.appendChild(buildRackBody(grouped(predicate).map(renderWorkItemGroup)));
   return wrap;
 }
@@ -887,15 +1439,31 @@ async function renderConnections() {
     try {
       const result = await api('/api/connections/azure-devops', { method: 'POST', body });
       azureGeneration++;
+      pullRequestHistory = null;
+      analysisCache.clear();
+      analysisPrefetch = null;
+      notifications = null;
+      notificationAccount = null;
       azureRequest = null;
       state.azure = null;
+      updateGreeting();
       state.azureError = null;
       state.azureLoadedAt = 0;
       state.azureConnectionRevision = result.azureConnectionRevision;
       clearAzureCache();
+      updateNotificationBadges();
       token.value = '';
       showMethod(result.method);
       message.textContent = result.method === 'none' ? 'Connexion supprimée du hub.' : 'Connexion vérifiée et enregistrée.';
+      if (result.method !== 'none') {
+        const revision = result.azureConnectionRevision;
+        refreshAzure().then(() => {
+          if (state.azureConnectionRevision === revision && state.azureError && state.activeNav === 'connexions') {
+            message.className = 'error';
+            message.textContent = `Connexion enregistrée, mais ${state.azureError}`;
+          }
+        });
+      }
     } catch (err) {
       message.className = 'error';
       message.textContent = err.message;
@@ -1086,6 +1654,9 @@ async function init() {
   try {
     await loadState();
     await renderOverview({});
+    window.setInterval(() => {
+      if (state.azure && document.visibilityState !== 'hidden') refreshAzure();
+    }, AZURE_REFRESH_INTERVAL);
   } catch (err) {
     appEl.textContent = `Erreur de chargement : ${err.message}`;
   }

@@ -1,10 +1,11 @@
 import { Router, type Response } from 'express';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { buildLocalCommand } from '../actions/build-command.js';
 import { resolveAction } from '../actions/resolve.js';
-import { getAzureDashboard } from '../azure-devops.js';
+import { getAzureDashboard, getAzurePullRequestHistory } from '../azure-devops.js';
 import { azureConnection, type AzureConnection } from '../azure-connection.js';
 import { CalendarError, CalendarStore } from '../calendar.js';
+import { AzureAnalysis, type AnalysisContext } from '../azure-analysis.js';
 import type { ActionsFile, FormValues, ResolvedAction } from '../actions/types.js';
 import type { RepoContext } from '../context/types.js';
 import type { PtySessionManager } from './pty-session-manager.js';
@@ -15,6 +16,8 @@ export interface RouteDeps {
   sessions: PtySessionManager;
   azureConnection?: Pick<AzureConnection, 'method' | 'connectCli' | 'connectPat' | 'disconnect'>;
   calendar?: CalendarStore;
+  azureAnalysis?: Pick<AzureAnalysis, 'getContext' | 'getImage'>;
+  getPullRequestHistory?: typeof getAzurePullRequestHistory;
 }
 
 function toMessage(error: unknown): string {
@@ -36,7 +39,10 @@ export function createApiRouter(deps: RouteDeps): Router {
   const router = Router();
   const connection = deps.azureConnection ?? azureConnection;
   const calendar = deps.calendar ?? new CalendarStore();
+  const analysis = deps.azureAnalysis ?? new AzureAnalysis();
   let azureConnectionRevision = randomUUID();
+  const analysisCache = new Map<number, { context: AnalysisContext; loadedAt: number }>();
+  const analysisRequests = new Map<number, Promise<{ context: AnalysisContext; loadedAt: number }>>();
 
   router.get('/state', (_req, res) => {
     res.set('Cache-Control', 'no-store');
@@ -55,6 +61,72 @@ export function createApiRouter(deps: RouteDeps): Router {
       res.json({ ...dashboard, azureConnectionRevision: revision });
     } catch (error) {
       res.status(502).json({ error: toMessage(error) });
+    }
+  });
+
+  router.get('/azure-devops/pullrequests/history', async (_req, res) => {
+    res.set('Cache-Control', 'no-store');
+    try {
+      const revision = azureConnectionRevision;
+      const history = await (deps.getPullRequestHistory ?? getAzurePullRequestHistory)();
+      if (revision !== azureConnectionRevision) throw new Error('La connexion Azure DevOps a changé pendant le chargement. Réessaie.');
+      res.json({ ...history, azureConnectionRevision: revision });
+    } catch (error) {
+      res.status(502).json({ error: `Impossible de charger l’historique des PR : ${toMessage(error)}` });
+    }
+  });
+
+  router.get('/azure-devops/analysis/image', async (req, res) => {
+    res.set({ 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff', 'Content-Security-Policy': "default-src 'none'; sandbox" });
+    if (typeof req.query.url !== 'string') {
+      res.status(400).json({ error: 'Adresse d’image invalide.' });
+      return;
+    }
+    try {
+      const revision = azureConnectionRevision;
+      const image = await analysis.getImage(req.query.url);
+      if (revision !== azureConnectionRevision) throw new Error('La connexion Azure DevOps a changé. Réessaie.');
+      res.type(image.contentType).send(image.bytes);
+    } catch (error) {
+      res.status(502).json({ error: toMessage(error) });
+    }
+  });
+
+  router.get('/azure-devops/workitems/:id/analysis', async (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    const id = Number(req.params.id);
+    if (!/^[1-9]\d*$/.test(req.params.id) || !Number.isSafeInteger(id)) {
+      res.status(400).json({ error: 'Numéro d’élément de travail invalide.' });
+      return;
+    }
+    try {
+      const revision = azureConnectionRevision;
+      let cached = analysisCache.get(id);
+      if (req.query.refresh === 'true' || !cached || Date.now() - cached.loadedAt >= 5 * 60_000) {
+        let pending = analysisRequests.get(id);
+        if (!pending) {
+          pending = analysis.getContext(id).then((context) => {
+            const result = { context, loadedAt: Date.now() };
+            if (revision === azureConnectionRevision) {
+              analysisCache.delete(id);
+              analysisCache.set(id, result);
+              if (analysisCache.size > 20) analysisCache.delete(analysisCache.keys().next().value!);
+            }
+            return result;
+          }).finally(() => {
+            if (analysisRequests.get(id) === pending) analysisRequests.delete(id);
+          });
+          analysisRequests.set(id, pending);
+        }
+        cached = await pending;
+      }
+      if (revision !== azureConnectionRevision) throw new Error('La connexion Azure DevOps a changé. Réessaie.');
+      const wikiVersion = cached.context.warnings.length ? null : createHash('sha256').update(JSON.stringify(
+        cached.context.wikis.map(({ url, path, content }) => ({ url, path, content })).sort((a, b) => a.url.localeCompare(b.url)),
+      )).digest('hex');
+      res.json({ ...cached.context, loadedAt: cached.loadedAt, wikiVersion });
+    } catch (error) {
+      res.status(502).json({ error: `Impossible de charger l’analyse : ${toMessage(error)}` });
     }
   });
 
@@ -141,6 +213,8 @@ export function createApiRouter(deps: RouteDeps): Router {
         return;
       }
       azureConnectionRevision = randomUUID();
+      analysisCache.clear();
+      analysisRequests.clear();
       res.json({ method: body.method, azureConnectionRevision });
     } catch (error) {
       res.status(502).json({ error: toMessage(error) });

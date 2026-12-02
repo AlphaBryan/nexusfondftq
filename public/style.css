@@ -244,17 +244,9 @@ p {
   color: var(--interactive);
   opacity: 1;
 }
-.nav-item .count {
-  margin-left: auto;
-  font-family: var(--font-mono);
-  font-variant-numeric: tabular-nums;
-  font-size: var(--text-xs);
-  color: var(--text-faint);
-}
 .nav-item .nav-badge {
   margin-left: auto;
-  background: var(--red);
-  color: var(--text);
+  color: var(--red);
   font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
   font-size: var(--text-xs);
@@ -262,17 +254,36 @@ p {
   min-width: 18px;
   height: 18px;
   padding: 0 5px;
-  border-radius: 999px;
   display: flex;
   align-items: center;
   justify-content: center;
   line-height: 1;
+}
+.nav-badge[hidden],
+.work-item-unread[hidden] {
+  display: none;
+}
+.work-item-unread {
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  margin-left: 6px;
+  border-radius: 50%;
+  background: var(--red);
+  vertical-align: middle;
 }
 
 .main {
   flex: 1;
   min-width: 0;
   padding: 26px 32px 40px;
+}
+
+.user-greeting {
+  color: var(--text-dim);
+  text-align: right;
+  margin-bottom: 12px;
+  overflow-wrap: anywhere;
 }
 
 .page-header {
@@ -323,6 +334,11 @@ p {
 }
 
 /* ---------- Rack list ---------- */
+
+.pr-history > p {
+  max-width: 75ch;
+  margin: 0 0 14px;
+}
 
 .rack {
   background: var(--raised);
@@ -438,6 +454,109 @@ p {
 .work-item-children {
   padding-left: 24px;
 }
+.analysis-layout {
+  display: grid;
+  grid-template-columns: minmax(180px, 240px) minmax(0, 1fr);
+  gap: 28px;
+  margin: 24px 0;
+  align-items: start;
+}
+.analysis-source {
+  margin-bottom: 18px;
+}
+.analysis-source a,
+.analysis-sources a {
+  overflow-wrap: anywhere;
+}
+.analysis-source p {
+  margin: 5px 0 0;
+}
+.analysis-sources h2:not(:first-child),
+.analysis-documents > h2:not(:first-child) {
+  margin-top: 24px;
+}
+.analysis-document {
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--raised);
+  margin-bottom: 12px;
+  overflow: hidden;
+}
+.analysis-document > summary {
+  padding: 12px 16px;
+  cursor: pointer;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+.analysis-document > summary:hover {
+  background: var(--raised-2);
+}
+.analysis-provenance {
+  margin: 0;
+  padding: 0 16px;
+}
+.analysis-rich {
+  padding: 16px;
+  line-height: 1.65;
+  overflow-wrap: anywhere;
+  overflow-x: auto;
+}
+.analysis-rich h1,
+.analysis-rich h2,
+.analysis-rich h3,
+.analysis-rich h4 {
+  color: var(--text);
+  font-size: var(--text-sm);
+  text-transform: none;
+  letter-spacing: normal;
+  margin: 22px 0 8px;
+}
+.analysis-rich h1:first-child,
+.analysis-rich h2:first-child,
+.analysis-rich h3:first-child {
+  margin-top: 0;
+}
+.analysis-rich a {
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+.analysis-rich mark {
+  background: var(--amber);
+  color: var(--amber-ink);
+}
+.analysis-rich mark code {
+  background: transparent;
+  color: inherit;
+}
+.analysis-rich img {
+  max-width: 100%;
+  height: auto;
+  background: white;
+}
+.analysis-rich figure {
+  margin: 16px 0;
+}
+.analysis-rich table {
+  border-collapse: collapse;
+  margin: 12px 0;
+}
+.analysis-rich th,
+.analysis-rich td {
+  border: 1px solid var(--border);
+  padding: 6px 10px;
+  vertical-align: top;
+}
+.analysis-rich pre {
+  overflow-x: auto;
+  padding: 12px;
+  background: var(--rail);
+}
+@media (max-width: 860px) {
+  .analysis-layout {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 12px;
+  }
+}
 .c-id {
   width: 76px;
   flex: none;
@@ -534,6 +653,15 @@ p {
 
 /* ---------- Calendrier ---------- */
 
+.calendar-page-header,
+.calendar-header-actions,
+.calendar-actions {
+  flex-wrap: wrap;
+}
+.calendar-header-actions {
+  display: flex;
+  gap: 8px;
+}
 .calendar-week-controls {
   margin: 0;
 }
@@ -583,7 +711,8 @@ p {
   flex: 0 1 140px;
 }
 .calendar-field input,
-.calendar-field select {
+.calendar-field select,
+.calendar-field textarea {
   width: 100%;
   min-width: 0;
   font: inherit;
@@ -596,8 +725,16 @@ p {
 .calendar-field input::placeholder {
   color: var(--text-dim);
 }
+.calendar-field textarea {
+  min-height: 260px;
+  resize: vertical;
+  line-height: 1.55;
+}
 .calendar-form .muted {
   margin: 10px 0 0;
+}
+.calendar-request .calendar-request-summary {
+  margin: 0 0 14px;
 }
 .calendar-feedback {
   margin: 10px 0 0;
@@ -837,6 +974,31 @@ pre.command {
    mobile attendu) : sous 700px on se contente d'eviter la casse en
    repliant le rail en icones seules, sans refonte mobile dediee. */
 @media (max-width: 700px) {
+  .pr-history .rack-head {
+    display: none;
+  }
+  .pr-history .strip-body {
+    flex-wrap: wrap;
+    row-gap: 6px;
+  }
+  .pr-history .c-id {
+    width: 64px;
+  }
+  .pr-history .c-title {
+    flex-basis: calc(100% - 64px);
+    padding-right: 0;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+  .pr-history .c-state {
+    width: auto;
+    margin-left: 64px;
+  }
+  .pr-history .c-when {
+    display: block;
+    width: auto;
+    margin-left: auto;
+  }
   .rail {
     width: 56px;
     padding: 18px 8px;
@@ -844,16 +1006,25 @@ pre.command {
   }
   .brand span,
   .nav-group,
-  .nav-item .label,
-  .nav-item .count {
+  .nav-item .label {
     display: none;
   }
   .brand {
     padding: 4px 0 18px;
   }
   .nav-item {
+    position: relative;
     justify-content: center;
     padding: 9px;
+  }
+  .nav-item .nav-badge {
+    position: absolute;
+    top: 0;
+    right: -4px;
+    min-width: 14px;
+    height: 14px;
+    padding: 0 2px;
+    background: var(--rail);
   }
   .main {
     padding: 18px 14px 32px;

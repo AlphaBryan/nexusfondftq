@@ -1,11 +1,83 @@
 import { describe, expect, it, vi } from 'vitest';
-import { getAzureDashboard } from './azure-devops.js';
+import { getAzureDashboard, getAzurePullRequestHistory } from './azure-devops.js';
 
 const userId = '12345678-1234-1234-1234-123456789abc';
 const json = (body: object, headers?: Record<string, string>) =>
   new Response(JSON.stringify(body), { headers: { 'Content-Type': 'application/json', ...headers } });
 
 describe('Azure DevOps dashboard', () => {
+  it.each([
+    [new Date(2026, 11, 2, 12), new Date(2026, 10, 19)],
+    [new Date(2026, 10, 30, 12), new Date(2026, 10, 17)],
+    [new Date(2026, 11, 6, 12), new Date(2026, 10, 23)],
+  ])('borne les dix jours ouvrables à la création, aujourd’hui inclus quand il est ouvrable (%s)', async (now, start) => {
+    const fetchMock: typeof fetch = async (input) => {
+      const url = new URL(String(input));
+      if (url.pathname.endsWith('/connectionData')) return json({ authenticatedUser: { id: userId } });
+      if (url.pathname.endsWith('/projects')) return json({ value: [{ id: 'p', name: 'Projet' }] });
+      expect(url.pathname).toBe('/p/_apis/git/pullrequests');
+      expect(url.searchParams.get('searchCriteria.creatorId')).toBe(userId);
+      expect(url.searchParams.get('searchCriteria.status')).toBe('all');
+      expect(url.searchParams.get('searchCriteria.queryTimeRangeType')).toBe('created');
+      expect(url.searchParams.get('searchCriteria.minTime')).toBe(start.toISOString());
+      expect(url.searchParams.get('searchCriteria.maxTime')).toBe(now.toISOString());
+      return json({ value: [
+        { pullRequestId: 1, title: 'À la borne', status: 'completed', creationDate: start.toISOString(), repository: { id: 'r', name: 'Repo' } },
+        { pullRequestId: 2, title: 'Trop ancienne', status: 'active', creationDate: new Date(start.getTime() - 1).toISOString(), repository: { id: 'r', name: 'Repo' } },
+        { pullRequestId: 3, title: 'Future', status: 'abandoned', creationDate: new Date(now.getTime() + 1).toISOString(), repository: { id: 'r', name: 'Repo' } },
+      ] });
+    };
+    const result = await getAzurePullRequestHistory(async () => 'Bearer test', fetchMock, now);
+    expect(result.errors).toEqual([]);
+    expect(result.startDate).toBe(start.toISOString());
+    expect(result.pullRequests.map((pr) => pr.id)).toEqual([1]);
+  });
+
+  it('pagine l’historique de tous statuts, déduplique et trie sans charger les commentaires, avec erreurs partielles explicites', async () => {
+    const now = new Date(2026, 11, 2, 12);
+    const skips: string[] = [];
+    const item = (id: number) => ({
+      pullRequestId: id, title: `PR ${id}`, status: ['active', 'completed', 'abandoned'][id % 3],
+      creationDate: new Date(now.getTime() - id * 1000).toISOString(),
+      repository: { id: 'repo', name: 'Repo' },
+    });
+    const fetchMock: typeof fetch = async (input) => {
+      const url = new URL(String(input));
+      if (url.pathname.endsWith('/connectionData')) return json({ authenticatedUser: { id: userId } });
+      if (url.pathname.endsWith('/projects')) return json({ value: [{ id: 'p1', name: 'Premier' }, { id: 'p2', name: 'Interdit' }] });
+      if (url.pathname === '/p2/_apis/git/pullrequests') return new Response(null, { status: 403 });
+      expect(url.pathname).toBe('/p1/_apis/git/pullrequests');
+      skips.push(url.searchParams.get('$skip')!);
+      return json({ value: url.searchParams.get('$skip') === '0'
+        ? Array.from({ length: 100 }, (_, i) => item(i + 1)) : [item(1), item(101)] });
+    };
+    const result = await getAzurePullRequestHistory(async () => 'Bearer test', fetchMock, now);
+    expect(skips).toEqual(['0', '100']);
+    expect(result.pullRequests).toHaveLength(101);
+    expect(result.pullRequests.map((pr) => pr.id)).toEqual(Array.from({ length: 101 }, (_, i) => i + 1));
+    expect(new Set(result.pullRequests.map((pr) => pr.status)).size).toBe(3);
+    expect(result.pullRequests[0]?.url).toBe('https://fstq.visualstudio.com/p1/_git/repo/pullrequest/1');
+    expect(result.errors).toEqual([{ project: 'Interdit', section: 'Historique PR', message: 'Azure DevOps : erreur HTTP 403' }]);
+  });
+
+  it('retourne le nom de l’identité Azure avec priorité au nom personnalisé', async () => {
+    const fetchFor = (names: object): typeof fetch => async (input) =>
+      new URL(String(input)).pathname.endsWith('/connectionData')
+        ? json({ authenticatedUser: { id: userId, ...names } })
+        : json({ value: [] });
+    expect((await getAzureDashboard(async () => 'Bearer test-token', fetchFor({ providerDisplayName: '  Camille Exemple  ' }))).displayName).toBe('Camille Exemple');
+    expect((await getAzureDashboard(async () => 'Bearer test-token', fetchFor({ customDisplayName: 'Camille', providerDisplayName: 'Camille Exemple' }))).displayName).toBe('Camille');
+    expect((await getAzureDashboard(async () => 'Bearer test-token', fetchFor({ customDisplayName: ' ', providerDisplayName: 'Camille Exemple' }))).displayName).toBe('Camille Exemple');
+    expect((await getAzureDashboard(async () => 'Bearer test-token', fetchFor({ displayName: 'Camille' }))).displayName).toBe('Camille');
+    expect((await getAzureDashboard(async () => 'Bearer test-token', fetchFor({ providerDisplayName: null }))).displayName).toBeUndefined();
+    expect((await getAzureDashboard(async () => 'Bearer test-token', fetchFor({}))).displayName).toBeUndefined();
+    const first = await getAzureDashboard(async () => 'Bearer test-token', fetchFor({ displayName: 'Camille' }));
+    const renamed = await getAzureDashboard(async () => 'Bearer test-token', fetchFor({ displayName: 'Autre nom' }));
+    const other = await getAzureDashboard(async () => 'Bearer test-token', fetchFor({ id: 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa' }));
+    expect(first.accountKey).toBe(renamed.accountKey);
+    expect(other.accountKey).not.toBe(first.accountKey);
+  });
+
   it('charge plusieurs projets en parallèle avec une limite et conserve leur ordre', async () => {
     const pending = new Map<string, () => void>();
     let active = 0;
@@ -83,8 +155,8 @@ describe('Azure DevOps dashboard', () => {
       if (url.pathname.includes('/threads')) {
         return json({
           value: [
-            { comments: [{ commentType: 'text' }, { commentType: 'system' }, { commentType: 'text', isDeleted: true }] },
-            { comments: [{ commentType: 'text' }] },
+            { id: 1, comments: [{ id: 1, commentType: 'text' }, { id: 2, commentType: 'system' }, { id: 3, commentType: 'text', isDeleted: true }] },
+            { id: 2, comments: [{ id: 1, commentType: 'text' }] },
           ],
         });
       }
@@ -100,6 +172,7 @@ describe('Azure DevOps dashboard', () => {
     expect(result.workItems[0]?.changedDate).toBe('2026-11-20T00:00:00Z');
     expect(result.pullRequests[0]?.url).toBe('https://fstq.visualstudio.com/p1/_git/repo/pullrequest/1');
     expect(result.pullRequests[0]?.commentCount).toBe(2);
+    expect(result.pullRequests[0]?.commentIds).toEqual(['1:1', '2:1']);
   });
 
   it('charge les parents des tâches assignées sans ajouter ceux-ci aux éléments assignés', async () => {
@@ -169,7 +242,7 @@ describe('Azure DevOps dashboard', () => {
     expect(result.errors).toEqual([{ project: 'Projet 1', section: 'Parents des tâches', message: 'Azure DevOps : erreur HTTP 403' }]);
   });
 
-  it('ignore les threads inaccessibles plutot que de faire echouer tout le tableau de bord', async () => {
+  it('signale les threads inaccessibles sans perdre la PR ni valider un faux état de lecture', async () => {
     const fetchMock: typeof fetch = async (input) => {
       const path = new URL(String(input)).pathname;
       if (path.endsWith('/connectionData')) return json({ authenticatedUser: { id: userId } });
@@ -185,7 +258,8 @@ describe('Azure DevOps dashboard', () => {
     const result = await getAzureDashboard(async () => 'Bearer test-token', fetchMock);
     expect(result.pullRequests).toHaveLength(1);
     expect(result.pullRequests[0]?.commentCount).toBe(0);
-    expect(result.errors).toEqual([]);
+    expect(result.pullRequests[0]?.commentsAvailable).toBe(false);
+    expect(result.errors).toEqual([{ project: 'Projet 1', section: 'Commentaires PR', message: '!1 : Azure DevOps : erreur HTTP 500' }]);
   });
 
   it('affiche les erreurs par section sans perdre les autres resultats', async () => {
@@ -194,6 +268,7 @@ describe('Azure DevOps dashboard', () => {
       if (path.endsWith('/connectionData')) return json({ authenticatedUser: { id: userId } });
       if (path.endsWith('/projects')) return json({ value: [{ id: 'p1', name: 'Projet 1' }] });
       if (path.endsWith('/wiql')) return new Response(null, { status: 403 });
+      if (path.endsWith('/threads')) return json({ value: [] });
       if (path.endsWith('/pullrequests')) return json({ value: [
         { pullRequestId: 7, title: 'PR', repository: { id: 'repo', name: 'Repo' } },
       ] });

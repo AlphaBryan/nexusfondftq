@@ -1,7 +1,8 @@
 import { z } from 'zod';
+import { createHash } from 'node:crypto';
 import { azureConnection } from './azure-connection.js';
+import { AZURE_ORGANIZATION as ORGANIZATION, createAzureClient } from './azure-client.js';
 
-const ORGANIZATION = 'https://fstq.visualstudio.com';
 const PAGE_SIZE = 100;
 const PROJECT_CONCURRENCY = 4;
 const collection = <T extends z.ZodTypeAny>(item: T) => z.object({ value: z.array(item) });
@@ -23,7 +24,8 @@ const pullRequestSchema = z.object({
   repository: z.object({ id: z.string(), name: z.string() }),
 });
 const prThreadSchema = z.object({
-  comments: z.array(z.object({ commentType: z.string().optional(), isDeleted: z.boolean().optional() })).default([]),
+  id: z.number().optional(),
+  comments: z.array(z.object({ id: z.number().optional(), commentType: z.string().optional(), isDeleted: z.boolean().optional() })).default([]),
 });
 type Project = z.infer<typeof projectSchema>;
 
@@ -39,6 +41,8 @@ interface WorkItem {
 }
 
 export interface AzureDashboard {
+  accountKey?: string;
+  displayName?: string;
   workItems: WorkItem[];
   contextParents: WorkItem[];
   pullRequests: Array<{
@@ -48,53 +52,21 @@ export interface AzureDashboard {
     repository: string;
     url: string;
     commentCount: number;
+    commentIds?: string[];
+    commentsAvailable?: boolean;
   }>;
   errors: Array<{ project: string; section: string; message: string }>;
 }
 
-export async function getAzureDashboard(
-  authorizationProvider: () => Promise<string> = () => azureConnection.authorization(),
-  request: typeof fetch = fetch,
-): Promise<AzureDashboard> {
-  const authorization = await authorizationProvider();
-
-  async function call<T>(path: string, schema: z.ZodType<T>, body?: object): Promise<{ data: T; response: Response }> {
-    const response = await request(`${ORGANIZATION}${path}`, {
-      method: body ? 'POST' : 'GET',
-      headers: {
-        Authorization: authorization,
-        Accept: 'application/json',
-        ...(body ? { 'Content-Type': 'application/json' } : {}),
-      },
-      body: body ? JSON.stringify(body) : undefined,
-      redirect: 'error',
-      signal: AbortSignal.timeout(30000),
-    });
-    if (!response.ok) throw new Error(`Azure DevOps : erreur HTTP ${response.status}`);
-    const json: unknown = await response.json();
-    const result = schema.safeParse(json);
-    if (!result.success) throw new Error('Azure DevOps : reponse inattendue');
-    return { data: result.data, response };
-  }
-
-  async function countComments(projectPath: string, repositoryId: string, pullRequestId: number): Promise<number> {
-    try {
-      const threads = await call(
-        `/${projectPath}/_apis/git/repositories/${encodeURIComponent(repositoryId)}/pullRequests/${pullRequestId}/threads?api-version=7.1`,
-        collection(prThreadSchema),
-      );
-      return threads.data.value.reduce(
-        (sum, thread) => sum + (thread.comments ?? []).filter((c) => c.commentType !== 'system' && !c.isDeleted).length,
-        0,
-      );
-    } catch {
-      return 0;
-    }
-  }
-
+async function loadScope(call: Awaited<ReturnType<typeof createAzureClient>>['call']) {
   const identity = await call(
     '/_apis/connectionData?connectOptions=none&lastChangeId=-1&lastChangeId64=-1',
-    z.object({ authenticatedUser: z.object({ id: z.string().uuid() }) }),
+    z.object({ authenticatedUser: z.object({
+      id: z.string().uuid(),
+      customDisplayName: z.string().nullable().optional(),
+      providerDisplayName: z.string().nullable().optional(),
+      displayName: z.string().nullable().optional(),
+    }) }),
   );
   const projects: Project[] = [];
   let continuation: string | null = null;
@@ -108,6 +80,99 @@ export async function getAzureDashboard(
     if (continuation && seenTokens.has(continuation)) throw new Error('Azure DevOps : pagination des projets invalide');
     if (continuation) seenTokens.add(continuation);
   } while (continuation);
+  return { identity, projects };
+}
+
+export async function getAzurePullRequestHistory(
+  authorizationProvider: () => Promise<string> = () => azureConnection.authorization(),
+  request: typeof fetch = fetch,
+  now = new Date(),
+) {
+  const start = new Date(now);
+  start.setHours(0, 0, 0, 0);
+  let weekdays = 0;
+  while (true) {
+    if (start.getDay() !== 0 && start.getDay() !== 6) weekdays++;
+    if (weekdays === 10) break;
+    start.setDate(start.getDate() - 1);
+  }
+  const { call } = await createAzureClient(authorizationProvider, request);
+  const { identity, projects } = await loadScope(call);
+  const schema = pullRequestSchema.extend({
+    status: z.enum(['active', 'completed', 'abandoned']),
+    creationDate: z.string().datetime({ offset: true }),
+  });
+  type HistoryItem = {
+    id: number; title: string; project: string; repository: string;
+    url: string; status: z.infer<typeof schema>['status']; creationDate: string;
+  };
+  const results: HistoryItem[][] = new Array(projects.length);
+  const errors: AzureDashboard['errors'] = [];
+  let nextProject = 0;
+  await Promise.all(Array.from({ length: Math.min(PROJECT_CONCURRENCY, projects.length) }, async () => {
+    while (nextProject < projects.length) {
+      const index = nextProject++;
+      const project = projects[index]!;
+      const projectPath = encodeURIComponent(project.id);
+      try {
+        const items: HistoryItem[] = [];
+        for (let skip = 0; ; skip += PAGE_SIZE) {
+          const params = new URLSearchParams({
+            'api-version': '7.1',
+            'searchCriteria.creatorId': identity.data.authenticatedUser.id,
+            'searchCriteria.status': 'all',
+            'searchCriteria.queryTimeRangeType': 'created',
+            'searchCriteria.minTime': start.toISOString(),
+            'searchCriteria.maxTime': now.toISOString(),
+            '$top': String(PAGE_SIZE), '$skip': String(skip),
+          });
+          const page = await call(`/${projectPath}/_apis/git/pullrequests?${params}`, collection(schema));
+          for (const item of page.data.value) {
+            const created = Date.parse(item.creationDate);
+            if (created < start.getTime() || created > now.getTime()) continue;
+            items.push({
+              id: item.pullRequestId, title: item.title, project: project.name,
+              repository: item.repository.name, status: item.status, creationDate: item.creationDate,
+              url: `${ORGANIZATION}/${projectPath}/_git/${encodeURIComponent(item.repository.id)}/pullrequest/${item.pullRequestId}`,
+            });
+          }
+          if (page.data.value.length < PAGE_SIZE) break;
+        }
+        results[index] = items;
+      } catch (error) {
+        errors.push({ project: project.name, section: 'Historique PR', message: message(error) });
+        results[index] = [];
+      }
+    }
+  }));
+  const unique = new Map(results.flat().map((item) => [item.id, item]));
+  return {
+    startDate: start.toISOString(), endDate: now.toISOString(), errors,
+    pullRequests: [...unique.values()].sort((a, b) => Date.parse(b.creationDate) - Date.parse(a.creationDate) || b.id - a.id),
+  };
+}
+
+export async function getAzureDashboard(
+  authorizationProvider: () => Promise<string> = () => azureConnection.authorization(),
+  request: typeof fetch = fetch,
+): Promise<AzureDashboard> {
+  const { call } = await createAzureClient(authorizationProvider, request);
+
+  async function loadComments(projectPath: string, repositoryId: string, pullRequestId: number) {
+    const threads = await call(
+      `/${projectPath}/_apis/git/repositories/${encodeURIComponent(repositoryId)}/pullRequests/${pullRequestId}/threads?api-version=7.1`,
+      collection(prThreadSchema),
+    );
+    const comments = threads.data.value.flatMap((thread) => thread.comments
+      .filter((comment) => comment.commentType !== 'system' && !comment.isDeleted)
+      .map((comment) => thread.id !== undefined && comment.id !== undefined ? `${thread.id}:${comment.id}` : null));
+    return {
+      commentCount: comments.length,
+      ...(comments.every((id): id is string => id !== null) ? { commentIds: comments } : {}),
+    };
+  }
+
+  const { identity, projects } = await loadScope(call);
 
   async function loadProject(project: Project): Promise<AzureDashboard> {
     const dashboard: AzureDashboard = { workItems: [], contextParents: [], pullRequests: [], errors: [] };
@@ -195,14 +260,23 @@ export async function getAzureDashboard(
           });
           const page = await call(`/${projectPath}/_apis/git/pullrequests?${params}`, collection(pullRequestSchema));
           const withCounts = await Promise.all(
-            page.data.value.map(async (item) => ({
-              id: item.pullRequestId,
-              title: item.title,
-              project: project.name,
-              repository: item.repository.name,
-              url: `${ORGANIZATION}/${projectPath}/_git/${encodeURIComponent(item.repository.id)}/pullrequest/${item.pullRequestId}`,
-              commentCount: await countComments(projectPath, item.repository.id, item.pullRequestId),
-            })),
+            page.data.value.map(async (item) => {
+              let comments: { commentCount: number; commentIds?: string[]; commentsAvailable?: boolean };
+              try {
+                comments = await loadComments(projectPath, item.repository.id, item.pullRequestId);
+              } catch (error) {
+                dashboard.errors.push({ project: project.name, section: 'Commentaires PR', message: `!${item.pullRequestId} : ${message(error)}` });
+                comments = { commentCount: 0, commentsAvailable: false };
+              }
+              return {
+                id: item.pullRequestId,
+                title: item.title,
+                project: project.name,
+                repository: item.repository.name,
+                url: `${ORGANIZATION}/${projectPath}/_git/${encodeURIComponent(item.repository.id)}/pullrequest/${item.pullRequestId}`,
+                ...comments,
+              };
+            }),
           );
           items.push(...withCounts);
           if (page.data.value.length < PAGE_SIZE) break;
@@ -226,7 +300,11 @@ export async function getAzureDashboard(
       projectResults[index] = await loadProject(projects[index]!);
     }
   }));
-  const dashboard: AzureDashboard = { workItems: [], contextParents: [], pullRequests: [], errors: [] };
+  const { customDisplayName, providerDisplayName, displayName: identityDisplayName } = identity.data.authenticatedUser;
+  const displayName = [customDisplayName, providerDisplayName, identityDisplayName]
+    .map((name) => name?.trim()).find(Boolean);
+  const accountKey = createHash('sha256').update(identity.data.authenticatedUser.id).digest('hex');
+  const dashboard: AzureDashboard = { accountKey, ...(displayName ? { displayName } : {}), workItems: [], contextParents: [], pullRequests: [], errors: [] };
   for (const result of projectResults) {
     dashboard.workItems.push(...result.workItems);
     dashboard.contextParents.push(...result.contextParents);
