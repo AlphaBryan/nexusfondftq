@@ -18,7 +18,7 @@ export interface RouteDeps {
   actionsFile: ActionsFile;
   getRepoContext: () => RepoContext;
   sessions: PtySessionManager;
-  azureConnection?: Pick<AzureConnection, 'method' | 'connectCli' | 'connectPat' | 'disconnect'>;
+  azureConnection?: Pick<AzureConnection, 'method' | 'status' | 'connectCli' | 'connectPat' | 'disconnect'>;
   azurePortal?: Pick<AzurePortalConnection, 'status' | 'login' | 'cancel' | 'select' | 'disconnect'>;
   calendar?: CalendarStore;
   azureAnalysis?: Pick<AzureAnalysis, 'getContext' | 'getImage'>;
@@ -248,7 +248,7 @@ export function createApiRouter(deps: RouteDeps): Router {
   router.get('/connections/azure-devops', async (_req, res) => {
     res.set('Cache-Control', 'no-store');
     try {
-      res.json({ method: await connection.method() });
+      res.json(await connection.status());
     } catch (error) {
       res.status(502).json({ error: toMessage(error) });
     }
@@ -284,7 +284,7 @@ export function createApiRouter(deps: RouteDeps): Router {
       analysisRequests.clear();
       await repositories.clear();
       await copilot.clear();
-      res.json({ method: body.method, azureConnectionRevision });
+      res.json({ method: body.method, connected: body.method !== 'none', azureConnectionRevision });
     } catch (error) {
       res.status(502).json({ error: toMessage(error) });
     }

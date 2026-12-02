@@ -18,6 +18,8 @@ Les compteurs et les filtres classent chaque groupe selon l'état du parent affi
 
 Les dernières données du tableau de bord, y compris le nom affiché, sont conservées dans le stockage de session de l'onglet, sans jeton, pour rester visibles lors d'un rechargement pendant l'actualisation en arrière-plan. Un changement de connexion dans le hub ou un redémarrage du serveur invalide ce cache. Si le compte Azure CLI est modifié en dehors du hub, redémarrer le hub avant de recharger la page.
 
+Dans **Connexions**, Azure DevOps affiche **Connecté à Azure DevOps · Azure CLI** (ou **jeton personnel**) en gras avec une coche verte après vérification de l'identité auprès d'Azure DevOps. Une méthode seulement enregistrée ne suffit pas à afficher cette confirmation ; une session expirée ou un accès refusé reste une erreur visible. La déconnexion retire la coche.
+
 ## Adresse locale du hub
 
 Le hub démarre toujours sur **http://localhost:6144/**, avec `npm run dev` ou la commande `hub`. `localhost` est le nom local standard du poste : aucune configuration DNS ou modification de Windows n'est nécessaire. Le serveur reste lié à `127.0.0.1`, sans accès depuis le réseau. L'adresse **http://127.0.0.1:6144/** fonctionne également.

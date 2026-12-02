@@ -125,6 +125,16 @@ export class AzureConnection {
     return (await this.read()).method;
   }
 
+  async status(): Promise<{ method: ConnectionMethod; connected: boolean }> {
+    const connection = await this.read();
+    if (connection.method === 'none') return { method: 'none', connected: false };
+    const authorization = connection.method === 'pat'
+      ? `Basic ${Buffer.from(`:${connection.token}`).toString('base64')}`
+      : await this.loadCliAuthorization();
+    await this.validate(authorization);
+    return { method: connection.method, connected: true };
+  }
+
   async authorization(): Promise<string> {
     const connection = await this.read();
     if (connection.method === 'none') throw new Error('Connecte Azure DevOps dans Compte et connexions.');

@@ -16,6 +16,24 @@ function setup() {
 }
 
 describe('Azure DevOps connections', () => {
+  it.each(['cli', 'pat'] as const)('ne confirme la connexion %s qu’après validation Azure et ne renvoie aucun jeton', async (method) => {
+    const { connection, validate } = setup();
+    if (method === 'pat') await connection.connectPat('test-pat');
+    validate.mockClear();
+    expect(await connection.status()).toEqual({ method, connected: true });
+    expect(validate).toHaveBeenCalledOnce();
+    validate.mockRejectedValueOnce(new Error('Connexion expirée'));
+    await expect(connection.status()).rejects.toThrow('Connexion expirée');
+  });
+
+  it('ne vérifie pas Azure après une déconnexion explicite', async () => {
+    const { connection, validate, cli } = setup();
+    await connection.disconnect();
+    expect(await connection.status()).toEqual({ method: 'none', connected: false });
+    expect(validate).not.toHaveBeenCalled();
+    expect(cli).not.toHaveBeenCalled();
+  });
+
   it('lit le jeton et son expiration UTC fournis par Azure CLI sans relancer la commande pour chaque requête', async () => {
     runCli.mockResolvedValueOnce({ stdout: JSON.stringify({ accessToken: 'test-cli-token', expires_on: Math.floor(Date.now() / 1000) + 3600 }) });
     const connection = new AzureConnection(() => ({

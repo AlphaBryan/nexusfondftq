@@ -74,6 +74,7 @@ const analysis = {
 };
 const connection = {
   method: vi.fn(async () => 'cli' as const),
+  status: vi.fn(async () => ({ method: 'cli' as const, connected: true })),
   connectCli: vi.fn(async () => {}),
   connectPat: vi.fn(async (_token: string) => {}),
   disconnect: vi.fn(async () => {}),

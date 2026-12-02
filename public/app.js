@@ -1810,10 +1810,10 @@ async function renderConnections() {
   const content = h('div', {});
   content.appendChild(h('div', { class: 'page-header' }, h('h1', {}, 'Compte et connexions')));
 
-  const card = h('div', { class: 'card' });
+  const card = h('div', { class: 'card azure-devops-connection' });
   card.appendChild(h('h3', {}, 'Azure DevOps'));
   card.appendChild(h('p', { class: 'muted' }, 'Organisation : fstq.visualstudio.com'));
-  const status = h('p', { class: 'muted' }, 'Chargement de la connexion…');
+  const status = h('p', { class: 'muted', role: 'status', 'aria-live': 'polite' }, 'Vérification de la connexion Azure DevOps…');
   card.appendChild(status);
 
   card.appendChild(h('h3', {}, 'Azure CLI'));
@@ -1855,11 +1855,22 @@ async function renderConnections() {
   for (const button of [cliButton, patButton, disconnectButton]) button.disabled = true;
 
   const labels = { cli: 'Azure CLI', pat: 'jeton personnel', none: 'aucune' };
-  function showMethod(method) {
-    status.textContent = `Méthode active : ${labels[method]}`;
+  function showMethod(method, connected) {
+    status.innerHTML = '';
+    status.className = connected ? 'copilot-connection-status' : 'muted';
+    if (connected) {
+      const label = h('strong');
+      label.textContent = `Connecté à Azure DevOps · ${labels[method]}`;
+      status.appendChild(label);
+      status.appendChild(h('span', { class: 'copilot-connection-check', 'aria-hidden': 'true' }, icon('check', { size: 20 })));
+    } else status.textContent = method === 'none' ? 'Azure DevOps n’est pas connecté.'
+      : `Méthode enregistrée : ${labels[method]} · Connexion non vérifiée.`;
   }
   async function changeConnection(body) {
     for (const button of [cliButton, patButton, disconnectButton]) button.disabled = true;
+    status.className = 'muted';
+    status.innerHTML = '';
+    status.textContent = 'Vérification de la connexion Azure DevOps…';
     message.className = 'muted';
     message.textContent = 'Vérification en cours…';
     try {
@@ -1881,7 +1892,7 @@ async function renderConnections() {
       clearAzureCache();
       updateNotificationBadges();
       token.value = '';
-      showMethod(result.method);
+      showMethod(result.method, result.connected);
       message.textContent = result.method === 'none' ? 'Connexion supprimée du hub.' : 'Connexion vérifiée et enregistrée.';
       if (result.method !== 'none') {
         const revision = result.azureConnectionRevision;
@@ -1893,6 +1904,8 @@ async function renderConnections() {
         });
       }
     } catch (err) {
+      status.className = 'error';
+      status.textContent = 'Connexion Azure DevOps non confirmée.';
       message.className = 'error';
       message.textContent = err.message;
     } finally {
@@ -1908,7 +1921,7 @@ async function renderConnections() {
 
   try {
     const result = await api('/api/connections/azure-devops');
-    showMethod(result.method);
+    showMethod(result.method, result.connected);
   } catch (err) {
     status.className = 'error';
     status.textContent = `Impossible de lire la connexion : ${err.message}`;

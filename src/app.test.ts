@@ -475,6 +475,34 @@ describe('navigation du tableau de bord', () => {
     expect(find(ui.root, (element) => element.attributes['aria-label'] === 'Connexions')).toBeDefined();
   });
 
+  it.each([
+    { method: 'cli', connected: true, label: 'Azure CLI' },
+    { method: 'pat', connected: true, label: 'jeton personnel' },
+    { method: 'none', connected: false, label: '' },
+  ])('signale la connexion Azure DevOps $method avec une confirmation seulement si vérifiée', async (result) => {
+    const ui = app(async (input) => response(String(input).endsWith('/azure-devops') ? result : { connected: false }));
+    await ui.renderConnections();
+    const card = find(ui.root, (element) => element.className === 'card azure-devops-connection')!;
+    const label = find(card, (element) => element.tag === 'strong');
+    const check = find(card, (element) => element.className === 'copilot-connection-check');
+    if (result.connected) {
+      expect(label?.textContent).toBe(`Connecté à Azure DevOps · ${result.label}`);
+      expect(check?.attributes['aria-hidden']).toBe('true');
+    } else {
+      expect(label).toBeUndefined();
+      expect(check).toBeUndefined();
+    }
+  });
+
+  it('ne montre aucune coche Azure DevOps quand la vérification échoue', async () => {
+    const ui = app(async (input) => String(input).endsWith('/azure-devops')
+      ? response({ error: 'Connexion expirée.' }, 502) : response({ connected: false }));
+    await ui.renderConnections();
+    const card = find(ui.root, (element) => element.className === 'card azure-devops-connection')!;
+    expect(find(card, (element) => element.className === 'copilot-connection-check')).toBeUndefined();
+    expect(find(card, (element) => element.textContent.includes('Connexion expirée.'))).toBeDefined();
+  });
+
   it('montre le compte Copilot dans Connexions et mémorise la préférence du terminal', async () => {
     const storage = new Map<string, string>();
     const ui = app(async (input) => response(String(input).endsWith('/copilot')

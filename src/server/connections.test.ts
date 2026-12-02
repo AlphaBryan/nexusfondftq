@@ -11,6 +11,7 @@ import { CalendarStore } from '../calendar.js';
 
 const connection = {
   method: vi.fn(async () => 'pat' as const),
+  status: vi.fn(async () => ({ method: 'pat' as const, connected: true })),
   connectCli: vi.fn(async () => undefined),
   connectPat: vi.fn(async (_token: string) => undefined),
   disconnect: vi.fn(async () => undefined),
@@ -75,11 +76,18 @@ describe('connexions locales', () => {
     expect(after.azureConnectionRevision).toBe(before.azureConnectionRevision);
   });
 
-  it('ne renvoie que la méthode et interdit les hôtes non locaux', async () => {
+  it('renvoie la méthode et son état vérifié sans identifiants et interdit les hôtes non locaux', async () => {
     const status = await fetch(`${base}/api/connections/azure-devops`);
-    expect(await status.json()).toEqual({ method: 'pat' });
+    expect(await status.json()).toEqual({ method: 'pat', connected: true });
     expect(status.headers.get('cache-control')).toBe('no-store');
     expect(await statusWithHost('attacker.example')).toBe(403);
+  });
+
+  it('ne transforme pas un échec de vérification Azure DevOps en connexion réussie', async () => {
+    connection.status.mockRejectedValueOnce(new Error('Connexion Azure DevOps refusée.'));
+    const status = await fetch(`${base}/api/connections/azure-devops`);
+    expect(status.status).toBe(502);
+    expect(await status.json()).toEqual({ error: 'Connexion Azure DevOps refusée.' });
   });
 
   describe('API calendrier locale', () => {
