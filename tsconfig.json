@@ -7,6 +7,7 @@
     "outDir": "dist",
     "rootDir": ".",
     "strict": true,
+    "allowJs": true,
     "noUncheckedIndexedAccess": true,
     "noUnusedLocals": true,
     "noUnusedParameters": true,
@@ -17,5 +18,5 @@
     "declaration": false,
     "verbatimModuleSyntax": true
   },
-  "include": ["bin", "src", "tests"]
+  "include": ["bin", "src", "tests", "public/work-items.js"]
 }

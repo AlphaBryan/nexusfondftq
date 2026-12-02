@@ -1,5 +1,6 @@
 import { Terminal } from '/vendor/xterm/xterm.mjs';
 import { FitAddon } from '/vendor/xterm-addon-fit/addon-fit.mjs';
+import { groupWorkItems, isInMyCourt, isTestableByAnalyst } from '/work-items.js';
 
 const appEl = document.getElementById('app');
 const MY_COURT_FILTER = '__my_court__';
@@ -32,6 +33,8 @@ const state = {
 let azureRequest = null;
 let manualAzureRequest = null;
 let pullRequestHistory = null;
+let repositoryTracking = null;
+let repositoryIndicators = [];
 let greetingEl = null;
 let analysisRequest = 0;
 let disposeCopilotView = null;
@@ -920,69 +923,6 @@ function renderCalendar() {
 const ATTENTION_DAYS = 7;
 const STALE_DAYS = 14;
 const FRESH_HOURS = 48;
-const DEVELOPER_WORK_ITEM_STATES = new Set(['active', 'actif', 'revue de code', 'prêt au sprint', 'new']);
-
-function isInMyCourt(item) {
-  const itemState = item.state.trim().toLowerCase();
-  return DEVELOPER_WORK_ITEM_STATES.has(itemState);
-}
-
-function isTestableByAnalyst(item) {
-  return /(^|[^\p{L}\p{N}])ti(?=$|[^\p{L}\p{N}])/iu.test(item.state);
-}
-
-function groupWorkItems(items, parents) {
-  const assignedIds = new Set(items.map((item) => item.id));
-  const byId = new Map([...parents, ...items].map((item) => [item.id, item]));
-  const nodes = new Map();
-  const roots = new Map();
-
-  for (const item of items) {
-    let path = [item];
-    const visited = new Set([item.id]);
-    while ((path.at(-1).type ?? '').trim().toLowerCase() === 'task' && path.at(-1).parentId) {
-      const child = path.at(-1);
-      if (visited.has(child.parentId)) {
-        path = [item];
-        break;
-      }
-      visited.add(child.parentId);
-      const parent = byId.get(child.parentId) ?? {
-        id: child.parentId,
-        title: 'Parent inaccessible',
-        state: 'Indisponible',
-        project: child.project,
-        changedDate: null,
-      };
-      path.push(parent);
-    }
-
-    for (const entry of path) {
-      if (!nodes.has(entry.id)) nodes.set(entry.id, { item: entry, children: [], contextOnly: !assignedIds.has(entry.id) });
-    }
-    for (let i = path.length - 1; i > 0; i--) {
-      const parent = nodes.get(path[i].id);
-      const child = nodes.get(path[i - 1].id);
-      if (!parent.children.includes(child)) parent.children.push(child);
-    }
-    const root = nodes.get(path.at(-1).id);
-    roots.set(root.item.id, root);
-  }
-  return sortByLatestUpdate([...roots.values()]);
-}
-
-function sortByLatestUpdate(nodes) {
-  nodes.sort((a, b) => {
-    const first = Date.parse(a.item.changedDate);
-    const second = Date.parse(b.item.changedDate);
-    if (Number.isNaN(first)) return Number.isNaN(second) ? 0 : 1;
-    if (Number.isNaN(second)) return -1;
-    return second - first;
-  });
-  for (const node of nodes) sortByLatestUpdate(node.children);
-  return nodes;
-}
-
 function daysSince(iso) {
   return (Date.now() - Date.parse(iso)) / 86_400_000;
 }
@@ -1012,7 +952,7 @@ function strip({ clipFlag, href, cells }) {
   return h(tag, attrs, [clip, body]);
 }
 
-function renderRackRow(item, contextOnly = false, toggle = null, group = { item, children: [] }) {
+function renderRackRow(item, contextOnly = false, toggle = null, group = { item, children: [] }, showRepositories = false) {
   const flag = itemFlag(item.changedDate);
   const title = `${item.title}${contextOnly ? ' (parent)' : ''}`;
   const versions = workItemVersions(group);
@@ -1042,18 +982,19 @@ function renderRackRow(item, contextOnly = false, toggle = null, group = { item,
     cells: [
       h('span', { class: 'c-id' }, [document.createTextNode(`#${item.id}`), indicator]),
       h('span', { class: 'c-title' }, titleContent),
-      h('span', { class: 'c-project' }, item.project),
+      showRepositories ? renderRepositoryCell(item) : h('span', { class: 'c-project' }, item.project),
       h('span', { class: 'c-state' }, item.state),
       h('span', { class: 'c-when' }, relativeTime(item.changedDate)),
     ],
   });
 }
 
-function renderWorkItemGroup(node) {
-  if (!node.children.length) return h('div', { class: node.item.url ? 'work-item-row is-link' : 'work-item-row' }, renderRackRow(node.item, node.contextOnly, null, node));
+function renderWorkItemGroup(node, showRepositories = false) {
+  const rowClass = `work-item-row${node.item.url ? ' is-link' : ''}${showRepositories ? ' has-repositories' : ''}`;
+  if (!node.children.length) return h('div', { class: rowClass }, renderRackRow(node.item, node.contextOnly, null, node, showRepositories));
 
   const expanded = state.expandedWorkItems.has(node.item.id);
-  const children = h('div', { class: 'work-item-children' }, node.children.map(renderWorkItemGroup));
+  const children = h('div', { class: 'work-item-children' }, node.children.map((child) => renderWorkItemGroup(child, showRepositories)));
   children.hidden = !expanded;
   const toggle = h('button', {
     type: 'button',
@@ -1068,7 +1009,7 @@ function renderWorkItemGroup(node) {
     },
   }, `Sous-tâches (${node.children.length})`);
   return h('div', { class: 'work-item-group' }, [
-    h('div', { class: node.item.url ? 'work-item-row is-link' : 'work-item-row' }, [renderRackRow(node.item, node.contextOnly, toggle, node)]),
+    h('div', { class: rowClass }, [renderRackRow(node.item, node.contextOnly, toggle, node, showRepositories)]),
     children,
   ]);
 }
@@ -1308,6 +1249,7 @@ function refreshAzure() {
       if (state.azureConnectionRevision !== data.azureConnectionRevision || state.azure?.accountKey !== data.accountKey) {
         analysisCache.clear();
         pullRequestHistory = null;
+        clearRepositoryTracking();
       }
       state.azureConnectionRevision = data.azureConnectionRevision;
       updateAzure(data);
@@ -1384,6 +1326,7 @@ function refreshManually(focus) {
 
 function renderOverview({ focus, refresh = true } = {}) {
   notificationIndicators = [];
+  repositoryIndicators = [];
   if (refresh && !azureRequest && (!state.azureLoadedAt || Date.now() - state.azureLoadedAt >= AZURE_REFRESH_INTERVAL)) {
     refreshAzure();
   }
@@ -1534,8 +1477,13 @@ function wrapRack(title, rows, projectLabel = 'Projet') {
 }
 
 function renderWorkItemsSection(groups, focus) {
-  const wrap = h('div', {});
+  const showRepositories = focus === 'workitems';
+  const wrap = h('div', { class: showRepositories ? 'work-items-repositories' : '' });
   wrap.appendChild(h('h2', {}, 'Éléments de travail'));
+  if (showRepositories) {
+    wrap.appendChild(renderRepositoryProgress());
+    if (typeof state.azure?.accountKey === 'string') refreshRepositoryAssociations();
+  }
 
   const states = Array.from(new Set(groups.map((group) => group.item.state))).sort();
   const filterKey = focus === 'workitems' ? 'workItemFilter' : 'overviewFilter';
@@ -1575,8 +1523,150 @@ function renderWorkItemsSection(groups, focus) {
   const predicate = state[filterKey] === MY_COURT_FILTER ? isInMyCourt
     : state[filterKey] === ANALYST_FILTER ? isTestableByAnalyst
     : state[filterKey] === 'all' ? () => true : (i) => i.state === state[filterKey];
-  wrap.appendChild(buildRackBody(grouped(predicate).map(renderWorkItemGroup)));
+  wrap.appendChild(buildRackBody(grouped(predicate).map((group) => renderWorkItemGroup(group, showRepositories)), '', showRepositories ? 'Dépôts concernés' : 'Projet'));
   return wrap;
+}
+
+// ---------- associations des dépôts ----------
+
+function clearRepositoryTracking() {
+  if (repositoryTracking?.timer !== null && repositoryTracking?.timer !== undefined) window.clearInterval(repositoryTracking.timer);
+  repositoryTracking = null;
+}
+
+function updateRepositoryIndicators() {
+  for (const update of repositoryIndicators) update();
+}
+
+function refreshRepositoryAssociations(retry = false) {
+  const dashboard = state.azure;
+  if (!dashboard) return;
+  const scope = groupWorkItems(dashboard.workItems, dashboard.contextParents ?? [])
+    .map(({ item }) => item).filter((item) => item.url && (isInMyCourt(item) || isTestableByAnalyst(item)));
+  const key = JSON.stringify([state.azureConnectionRevision, dashboard.accountKey, state.azureLoadedAt,
+    scope.map(({ id, title, state, changedDate }) => ({ id, title, state, changedDate }))]);
+  if (!repositoryTracking || repositoryTracking.key !== key) {
+    clearRepositoryTracking();
+    repositoryTracking = {
+      key, scope: new Set(scope.map(({ id }) => id)), revision: state.azureConnectionRevision,
+      generation: azureGeneration, data: null, error: null, request: null, timer: null, started: false,
+    };
+  }
+  const tracking = repositoryTracking;
+  if (tracking.request || (tracking.started && !retry)) {
+    scheduleRepositoryPolling(tracking);
+    return tracking.request;
+  }
+  tracking.started = true;
+  return requestRepositoryAssociations(tracking, { method: 'POST', body: { retry } });
+}
+
+function scheduleRepositoryPolling(tracking) {
+  if (tracking !== repositoryTracking || tracking.timer !== null || tracking.data?.status !== 'running' || tracking.error) return;
+  tracking.timer = window.setInterval(() => {
+    if (tracking !== repositoryTracking || !state.dashboardVisible || state.activeNav !== 'workitems') {
+      window.clearInterval(tracking.timer);
+      tracking.timer = null;
+      return;
+    }
+    requestRepositoryAssociations(tracking);
+  }, 2000);
+}
+
+function requestRepositoryAssociations(tracking, options = {}) {
+  if (tracking.request) return tracking.request;
+  tracking.error = null;
+  tracking.request = api('/api/azure-devops/repositories', options).then((data) => {
+    if (tracking !== repositoryTracking || tracking.generation !== azureGeneration) return;
+    if (data.azureConnectionRevision !== tracking.revision || tracking.revision !== state.azureConnectionRevision) {
+      throw new Error('La connexion Azure DevOps a changé. Actualise les tâches.');
+    }
+    if (!['idle', 'running', 'completed', 'failed'].includes(data.status)
+      || !['total', 'processed', 'copilotCalls', 'cacheHits'].every((key) => Number.isSafeInteger(data[key]) && data[key] >= 0)
+      || !data.items || typeof data.items !== 'object' || Array.isArray(data.items)
+      || !Array.isArray(data.warnings) || !data.warnings.every((warning) => typeof warning === 'string')
+      || !Object.values(data.items).every((item) => Array.isArray(item.matches) && typeof item.reason === 'string'
+        && item.matches.every((match) => ['pr', 'description', 'title', 'copilot'].includes(match.source)
+          && typeof match.reason === 'string' && typeof match.repository?.name === 'string'
+          && /^https:\/\/fstq\.visualstudio\.com\/[^?#]+\/_git\/[^/?#]+$/.test(match.repository.url)))) {
+      throw new Error('Réponse d’association invalide. Réessaie la recherche des dépôts.');
+    }
+    tracking.data = data;
+  }).catch((error) => {
+    if (tracking === repositoryTracking && tracking.generation === azureGeneration) tracking.error = error.message;
+  }).finally(() => {
+    tracking.request = null;
+    if (tracking !== repositoryTracking) return;
+    if (tracking.data?.status !== 'running' || tracking.error) {
+      if (tracking.timer !== null) window.clearInterval(tracking.timer);
+      tracking.timer = null;
+    }
+    if (state.dashboardVisible && state.activeNav === 'workitems') {
+      updateRepositoryIndicators();
+      scheduleRepositoryPolling(tracking);
+    }
+  });
+  updateRepositoryIndicators();
+  return tracking.request;
+}
+
+function renderRepositoryProgress() {
+  const progress = h('p', { class: 'muted', role: 'status', 'aria-live': 'polite' });
+  const retry = h('button', { type: 'button', onclick: () => refreshRepositoryAssociations(true) }, 'Réessayer l’association');
+  retry.hidden = true;
+  const warnings = h('details', { class: 'repository-warnings' });
+  const update = () => {
+    const tracking = repositoryTracking;
+    const data = tracking?.data;
+    const error = tracking?.error || data?.error;
+    progress.className = error ? 'error' : 'muted';
+    const counters = data ? `${data.processed}/${data.total} éléments · ${data.copilotCalls} appel${data.copilotCalls > 1 ? 's' : ''} Copilot · ${data.cacheHits} en cache` : '';
+    progress.textContent = error ? `${error}${counters ? ` · ${counters}` : ''}`
+      : data?.status === 'completed' ? `Association terminée · ${counters}`
+      : `Recherche des dépôts en arrière-plan${counters ? ` · ${counters}` : '…'}`;
+    retry.hidden = !error;
+    retry.disabled = !!tracking?.request;
+    retry.setAttribute('aria-busy', String(!!tracking?.request));
+    retry.textContent = tracking?.request ? 'Nouvelle recherche…' : 'Réessayer l’association';
+    warnings.innerHTML = '';
+    warnings.hidden = !data?.warnings.length;
+    if (data?.warnings.length) {
+      warnings.appendChild(h('summary', {}, `${data.warnings.length} point${data.warnings.length > 1 ? 's' : ''} à vérifier`));
+      for (const warning of data.warnings) warnings.appendChild(h('p', { class: 'muted' }, warning));
+    }
+  };
+  repositoryIndicators.push(update);
+  update();
+  return h('div', { class: 'repository-progress' }, [
+    h('p', { class: 'muted' }, 'Association automatique : Dans ma cour d’abord, puis Testable par l’analyste. Les cas incertains transmettent à Copilot les titres, extraits descriptifs et exemples de PR liés. Aucun code ni image ; résultats conservés en cache.'),
+    progress, retry, warnings,
+  ]);
+}
+
+function renderRepositoryCell(item) {
+  const cell = h('span', { class: 'c-project repository-links', title: item.project });
+  const labels = { pr: 'Confirmé · PR liée', description: 'Dépôt cité', title: 'Suggéré · titre', copilot: 'Suggéré · Copilot' };
+  const update = () => {
+    cell.innerHTML = '';
+    const tracking = repositoryTracking;
+    const association = tracking?.data?.items[item.id];
+    if (association?.matches.length) {
+      for (const match of association.matches) {
+        cell.appendChild(h('span', { class: 'repository-match', title: match.reason }, [
+          h('a', { href: match.repository.url, target: '_blank', rel: 'noopener noreferrer' }, match.repository.name),
+          h('span', { class: 'repository-source' }, labels[match.source]),
+        ]));
+      }
+    } else {
+      const error = tracking?.error || tracking?.data?.status === 'failed';
+      cell.appendChild(h('span', { class: 'repository-source', title: association?.reason || '' },
+        association ? 'À déterminer' : !tracking?.scope.has(item.id) ? 'Hors périmètre'
+          : error ? 'Non analysé' : 'Recherche…'));
+    }
+  };
+  repositoryIndicators.push(update);
+  update();
+  return cell;
 }
 
 // ---------- connexions ----------
@@ -1639,6 +1729,7 @@ async function renderConnections() {
       const result = await api('/api/connections/azure-devops', { method: 'POST', body });
       azureGeneration++;
       pullRequestHistory = null;
+      clearRepositoryTracking();
       analysisCache.clear();
       analysisPrefetch = null;
       notifications = null;

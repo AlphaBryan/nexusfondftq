@@ -6,12 +6,14 @@ import { join } from 'node:path';
 import { marked } from 'marked';
 import { analysisText, type AnalysisContext } from './azure-analysis.js';
 import { HUB_REPO_ROOT } from './paths.js';
+import { REPOSITORY_RESPONSE_SCHEMA } from './repository-associations.js';
 
 const MAX_CONTEXT_LENGTH = 200_000;
 const MAX_OUTPUT_LENGTH = 80_000;
 const MAX_JOBS = 20;
 const TIMEOUT = 3 * 60_000;
 export const COPILOT_SKILL_PATH = join(HUB_REPO_ROOT, 'skills', 'estimation-tache', 'SKILL.md');
+const REPOSITORY_SKILL_PATH = join(HUB_REPO_ROOT, 'skills', 'association-depots', 'SKILL.md');
 
 export interface CopilotJob {
   id: string;
@@ -132,6 +134,7 @@ export class CopilotService {
   private stopped = false;
   private loginAttempt: LoginAttempt | null = null;
   private loginRequest: Promise<CopilotConnection> | null = null;
+  private readonly repositoryRequests = new Set<{ controller: AbortController; done: Promise<string> }>();
 
   constructor(private readonly makeClient: () => CopilotClient = createClient) {}
 
@@ -160,6 +163,7 @@ export class CopilotService {
     if (this.stopped) throw new Error('Le service Copilot est arrêté.');
     if (this.loginRequest) return this.loginRequest;
     if (this.loginAttempt?.flow?.status === 'waiting') return this.connectionStatus();
+    if (this.repositoryRequests.size) throw new Error('Une association des dépôts est en cours. Attends sa fin avant de changer de compte Copilot.');
     if ([...this.jobs.values()].some(({ job }) => job.status === 'running')) {
       throw new Error('Annule l’estimation en cours avant de changer de compte Copilot.');
     }
@@ -220,12 +224,83 @@ export class CopilotService {
     const running = [...this.jobs.values()];
     for (const entry of running) entry.controller.abort(new Error('La connexion Azure DevOps a changé.'));
     this.jobs.clear();
+    const repositoryRequests = [...this.repositoryRequests];
+    for (const request of repositoryRequests) request.controller.abort(new Error('Le contexte Copilot a changé.'));
     await Promise.all(running.map((entry) => entry.done));
+    const stopped = await Promise.allSettled(repositoryRequests.map((request) => request.done));
+    for (const [index, result] of stopped.entries()) {
+      if (result.status === 'rejected' && result.reason !== repositoryRequests[index]!.controller.signal.reason) {
+        console.error('Arrêt de l’association Copilot :', message(result.reason));
+      }
+    }
   }
 
   async stop(): Promise<void> {
     this.stopped = true;
     await Promise.all([this.clear(), this.cancelLogin()]);
+  }
+
+  async associateRepositories(prompt: string, signal: AbortSignal): Promise<string> {
+    if (this.stopped) throw new Error('Le service Copilot est arrêté.');
+    if (this.loginRequest || this.loginAttempt?.flow?.status === 'waiting') throw new Error('Termine la connexion GitHub avant l’association des dépôts.');
+    if (prompt.length > MAX_CONTEXT_LENGTH) throw new Error('Contexte d’association trop volumineux. Aucun contenu envoyé.');
+    const controller = new AbortController();
+    const request = { controller, done: this.runRepositoryPrompt(prompt, AbortSignal.any([signal, controller.signal, AbortSignal.timeout(TIMEOUT)])) };
+    this.repositoryRequests.add(request);
+    try { return await request.done; }
+    finally { this.repositoryRequests.delete(request); }
+  }
+
+  private async runRepositoryPrompt(prompt: string, signal: AbortSignal): Promise<string> {
+    let client: CopilotClient | undefined;
+    let session: CopilotSession | undefined;
+    let directory: string | undefined;
+    let rejectAbort: ((reason: unknown) => void) | undefined;
+    let output: string | undefined;
+    let failed = false;
+    let failure: unknown;
+    const abort = () => {
+      rejectAbort?.(signal.reason);
+      if (session) void session.abort().catch((error: unknown) => console.error('Annulation de l’association Copilot :', message(error)));
+    };
+    signal.addEventListener('abort', abort, { once: true });
+    try {
+      signal.throwIfAborted();
+      const skill = await readFile(REPOSITORY_SKILL_PATH, 'utf8');
+      if (!skill.trim()) throw new Error('Le skill association-depots est vide.');
+      client = this.makeClient();
+      await client.start();
+      signal.throwIfAborted();
+      if (!(await client.getAuthStatus()).isAuthenticated) throw new Error('Copilot n’est pas connecté. Ouvre Connexions, puis réessaie l’association.');
+      directory = await mkdtemp(join(tmpdir(), 'nexus-repositories-'));
+      session = await client.createSession({
+        ...sessionOptions(directory),
+        systemMessage: { mode: 'replace', content: skill },
+      });
+      await session.rpc.options.update({ plugins: { installed: [] } });
+      signal.throwIfAborted();
+      const cancelled = new Promise<never>((_resolve, reject) => { rejectAbort = reject; });
+      const response = await Promise.race([session.sendAndWait({ prompt, responseSchema: REPOSITORY_RESPONSE_SCHEMA }, TIMEOUT), cancelled]);
+      signal.throwIfAborted();
+      output = response?.data.content?.trim();
+      if (!output || output.length > MAX_OUTPUT_LENGTH) throw new Error('Réponse d’association Copilot vide ou trop volumineuse.');
+    } catch (error) {
+      failed = true;
+      failure = error;
+    } finally {
+      rejectAbort = undefined;
+      signal.removeEventListener('abort', abort);
+      const errors = await cleanup(client, session, directory);
+      if (errors.length) {
+        console.error('Nettoyage de l’association Copilot :', errors.join('; '));
+        if (!failed) {
+          failed = true;
+          failure = new Error(`Impossible de nettoyer la session d’association : ${errors.join('; ')}`);
+        }
+      }
+    }
+    if (failed) throw failure;
+    return output!;
   }
 
   private async beginLogin(): Promise<CopilotConnection> {

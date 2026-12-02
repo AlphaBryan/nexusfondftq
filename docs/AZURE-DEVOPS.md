@@ -18,6 +18,14 @@ Les compteurs et les filtres classent chaque groupe selon l'état du parent affi
 
 Les dernières données du tableau de bord, y compris le nom affiché, sont conservées dans le stockage de session de l'onglet, sans jeton, pour rester visibles lors d'un rechargement pendant l'actualisation en arrière-plan. Un changement de connexion dans le hub ou un redémarrage du serveur invalide ce cache. Si le compte Azure CLI est modifié en dehors du hub, redémarrer le hub avant de recharger la page.
 
+## Adresse locale du hub
+
+Le hub démarre toujours sur **http://localhost:6144/**, avec `npm run dev` ou la commande `hub`. `localhost` est le nom local standard du poste : aucune configuration DNS ou modification de Windows n'est nécessaire. Le serveur reste lié à `127.0.0.1`, sans accès depuis le réseau. L'adresse **http://127.0.0.1:6144/** fonctionne également.
+
+Si le port est occupé, le démarrage affiche une erreur explicite plutôt que de choisir une autre adresse. Fermer l'instance déjà ouverte ou choisir volontairement un autre port avec `npm run dev -- --port 6145` (ou `hub --port 6145`). `--no-open` permet de démarrer sans ouvrir le navigateur.
+
+Les préférences et indicateurs de lecture du navigateur sont liés à l'adresse utilisée : ceux enregistrés sous une ancienne adresse à port aléatoire ne sont pas transférés. Utiliser désormais toujours `localhost:6144` pour les conserver d'un démarrage à l'autre. Les données enregistrées côté serveur, comme le calendrier et les associations de dépôts, ne changent pas.
+
 ## Pull requests récentes
 
 La section **Pull requests** conserve les PR actives, même anciennes, et ajoute **Mes PR récentes · 10 jours ouvrables** : les PR créées par l'identité connectée pendant cette période, actives, terminées ou abandonnées. L'historique indique leur dépôt, leur état et leur date de création, avec un lien direct, du plus récent au plus ancien. Les deux listes présentent la colonne **Dépôt** plutôt que **Projet** ; les titres et noms de dépôt passent sur plusieurs lignes au lieu d'être tronqués. Sur petit écran, le dépôt reste visible sous le titre. L'historique n'apparaît pas dans l'Overview et ne modifie ni son compteur de PR actives ni les badges de commentaires.
@@ -65,6 +73,18 @@ La session travaille dans un dossier temporaire vide, sans outils disponibles, s
 Le runtime SDK tourne dans un processus séparé en mode `coding-agent` pour conserver l'accès au coffre système : son mode `empty` désactive ce coffre, même pour la connexion OAuth. L'isolation est configurée explicitement sur chaque session : outils, hooks du dépôt, découverte d'instructions, skills automatiques, plugins installés, mémoire et récupération intersessions désactivés.
 
 L'option **Afficher le terminal intégré** est enregistrée dans le stockage local du navigateur pour cette adresse du hub. Elle affiche le journal et la sortie progressive de **la même session SDK** en lecture seule : pas de deuxième estimation ni de shell interactif. Quitter la page ferme cette vue, pas le traitement. Revenir à l'analyse retrouve son état et son résultat ; les erreurs sont affichées et une nouvelle tentative reste possible. Le hub garde en mémoire au plus 20 estimations jusqu'à son arrêt ou au changement de connexion Azure. Le SDK utilise son répertoire Copilot habituel (`COPILOT_HOME` ou `~/.copilot`) ; le hub demande la suppression de sa session SDK après exécution et signale les erreurs de nettoyage. Le fonctionnement nécessite Node.js 20.19+ ou 22.12+ (hors branche 21).
+
+## Dépôts concernés par les tâches
+
+L'écran **Éléments de travail** associe automatiquement les dépôts uniquement aux groupes **Dans ma cour** et **Testable par l'analyste**, avec les mêmes regroupements et filtres que le dashboard. Les sous-tâches regroupées ne déclenchent pas une classification supplémentaire ; les tâches fermées, retirées ou en QA TA sont hors périmètre. L'Overview reste inchangé.
+
+Le hub commence par les liens PR natifs des tâches (y compris les PR plus anciennes), les liens réels des PR des dix derniers jours ouvrables et les dépôts explicitement cités dans les champs descriptifs. Il lit Description, Besoin d'affaires, Étapes de reproduction, Critères d'acceptation et Notes. Les tâches et leurs dépôts peuvent appartenir à des projets Azure différents. Aucun code de dépôt n'est téléchargé. Plusieurs dépôts peuvent être associés au même élément.
+
+Les correspondances nettes de titres sont proposées localement. Pour les ambiguïtés, le skill [`association-depots`](../skills/association-depots/SKILL.md) reçoit automatiquement des groupes d'au plus six tâches : **Dans ma cour** d'abord, puis les éléments testables. Chaque tâche fournit au plus huit dépôts candidats et douze exemples réels, ainsi que les 4 000 premiers caractères descriptifs ; les extraits tronqués sont signalés. Aucun wiki complet, image ou code source n'est transmis. Le SDK impose une sortie structurée JSON avec un schéma natif, plutôt que de compter uniquement sur les consignes du skill. Le serveur valide aussi les identifiants connus, au plus trois suggestions par tâche, une réponse par élément, et n'impose aucune association lorsque la confiance est faible. Un modèle incompatible avec la sortie structurée produit une erreur explicite, sans repli silencieux ni appel supplémentaire.
+
+L'avancement, le nombre d'appels Copilot et les lectures du cache sont visibles sans bloquer la liste. **Confirmé · PR liée**, **Dépôt cité**, **Suggéré · titre** et **Suggéré · Copilot** distinguent les preuves des propositions. Une erreur conserve les résultats partiels et propose une reprise ; aucun échec n'est transformé en association.
+
+Les suggestions et leurs justifications sont conservées localement dans `~/.nexus-fondftq/repository-associations/`, séparées par identité Azure. Aucun jeton ni champ descriptif brut n'est enregistré : le cache conserve une empreinte du contexte et le résultat avec sa justification. Il reste utilisable après redémarrage ; un contexte inchangé ne relance pas Copilot. Les métadonnées et preuves Azure sont revérifiées au prochain rafraîchissement ; pour un périmètre inchangé, ces lectures sont espacées de dix minutes sauf reprise explicite. Le nombre d'appels n'est pas une estimation monétaire : la facturation dépend du modèle et de l'abonnement Copilot. Changer de connexion Azure annule les traitements en cours et efface leur état en mémoire, sans réutiliser le cache d'un autre compte.
 
 ## Calendrier personnel
 

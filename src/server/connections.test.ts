@@ -37,19 +37,21 @@ afterAll(async () => {
   await rm(calendarDir, { recursive: true, force: true });
 });
 
+function statusWithHost(host: string): Promise<number | undefined> {
+  return new Promise((resolve, reject) => {
+    get(`${base}/api/connections/azure-devops`, { headers: { Host: host } }, (response) => {
+      response.resume();
+      resolve(response.statusCode);
+    }).on('error', reject);
+  });
+}
+
 describe('connexions locales', () => {
   it('ne renvoie que la méthode et interdit les hôtes non locaux', async () => {
     const status = await fetch(`${base}/api/connections/azure-devops`);
     expect(await status.json()).toEqual({ method: 'pat' });
     expect(status.headers.get('cache-control')).toBe('no-store');
-    const statusCode = await new Promise<number | undefined>((resolve, reject) => {
-      get(`${base}/api/connections/azure-devops`, { headers: { Host: 'attacker.example' } }, (response) => {
-        response.resume();
-        resolve(response.statusCode);
-      }).on('error', reject);
-    });
-
-    expect(statusCode).toBe(403);
+    expect(await statusWithHost('attacker.example')).toBe(403);
   });
 
   describe('API calendrier locale', () => {
@@ -94,5 +96,27 @@ describe('connexions locales', () => {
     const after = await (await fetch(`${base}/api/state`)).json() as { azureConnectionRevision: string };
     expect(after.azureConnectionRevision).toBe(body.azureConnectionRevision);
     expect(connection.connectPat).toHaveBeenCalledWith('test-secret');
+  });
+
+  it('accepte localhost pour la page et les API sans accepter une autre origine locale', async () => {
+    const origin = base.replace('127.0.0.1', 'localhost');
+    const headers = { Origin: origin, 'Content-Type': 'application/json' };
+    const request = (path: string, body: object, requestOrigin = origin) => fetch(`${origin}${path}`, {
+      method: 'POST', headers: { ...headers, Origin: requestOrigin }, body: JSON.stringify(body),
+    });
+    expect((await fetch(`${origin}/`)).status).toBe(200);
+    expect((await request('/api/calendar', { date: '2026-12-30', title: 'Adresse locale' }, base)).status).toBe(403);
+    expect((await request('/api/calendar', { date: '2026-12-30', title: 'Adresse locale' }, 'https://attacker.example')).status).toBe(403);
+    const created = await request('/api/calendar', { date: '2026-12-30', title: 'Adresse locale' });
+    expect(created.status).toBe(201);
+    const entry = await created.json() as { id: string };
+    expect((await fetch(`${origin}/api/calendar/${entry.id}`, { method: 'DELETE', headers, body: '{}' })).status).toBe(200);
+    expect((await request('/api/connections/azure-devops', { method: 'pat', token: 'test-secret' })).status).toBe(200);
+    expect((await request('/api/azure-devops/repositories', {})).status).toBe(409);
+    expect((await request('/api/copilot/workitems/0', {})).status).toBe(400);
+  });
+
+  it.each(['localhost.attacker.example', 'attacker.localhost'])('refuse le faux hôte local %s', async (host) => {
+    expect(await statusWithHost(`${host}:${new URL(base).port}`)).toBe(403);
   });
 });

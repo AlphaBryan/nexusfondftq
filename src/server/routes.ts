@@ -2,11 +2,13 @@ import { Router, type Response } from 'express';
 import { createHash, randomUUID } from 'node:crypto';
 import { buildLocalCommand } from '../actions/build-command.js';
 import { resolveAction } from '../actions/resolve.js';
-import { getAzureDashboard, getAzurePullRequestHistory } from '../azure-devops.js';
+import { getAzureDashboard, getAzurePullRequestHistory, type AzureDashboard } from '../azure-devops.js';
 import { azureConnection, type AzureConnection } from '../azure-connection.js';
 import { CalendarError, CalendarStore } from '../calendar.js';
 import { AzureAnalysis, type AnalysisContext } from '../azure-analysis.js';
 import { CopilotService } from '../copilot.js';
+import { RepositoryAssociations } from '../repository-associations.js';
+import { isLocalJsonRequest } from './local-origin.js';
 import type { ActionsFile, FormValues, ResolvedAction } from '../actions/types.js';
 import type { RepoContext } from '../context/types.js';
 import type { PtySessionManager } from './pty-session-manager.js';
@@ -19,7 +21,9 @@ export interface RouteDeps {
   calendar?: CalendarStore;
   azureAnalysis?: Pick<AzureAnalysis, 'getContext' | 'getImage'>;
   getPullRequestHistory?: typeof getAzurePullRequestHistory;
-  copilot?: Pick<CopilotService, 'connectionStatus' | 'login' | 'cancelLogin' | 'get' | 'start' | 'cancel' | 'clear'>;
+  getDashboard?: typeof getAzureDashboard;
+  repositoryAssociations?: Pick<RepositoryAssociations, 'get' | 'start' | 'clear'>;
+  copilot?: Pick<CopilotService, 'connectionStatus' | 'login' | 'cancelLogin' | 'get' | 'start' | 'cancel' | 'clear' | 'associateRepositories'>;
 }
 
 function toMessage(error: unknown): string {
@@ -43,9 +47,26 @@ export function createApiRouter(deps: RouteDeps): Router {
   const calendar = deps.calendar ?? new CalendarStore();
   const analysis = deps.azureAnalysis ?? new AzureAnalysis();
   const copilot = deps.copilot ?? new CopilotService();
+  const repositories = deps.repositoryAssociations ?? new RepositoryAssociations((prompt, signal) => copilot.associateRepositories(prompt, signal));
   let azureConnectionRevision = randomUUID();
+  let latestDashboard: AzureDashboard | null = null;
+  let historyCache: { data: Awaited<ReturnType<typeof getAzurePullRequestHistory>>; loadedAt: number } | null = null;
+  let historyRequest: Promise<Awaited<ReturnType<typeof getAzurePullRequestHistory>>> | null = null;
   const analysisCache = new Map<number, { context: AnalysisContext; loadedAt: number }>();
   const analysisRequests = new Map<number, Promise<{ context: AnalysisContext; loadedAt: number }>>();
+
+  async function loadHistory(refresh = false) {
+    if (!refresh && historyCache && Date.now() - historyCache.loadedAt < 10 * 60_000) return historyCache.data;
+    if (historyRequest) return historyRequest;
+    const revision = azureConnectionRevision;
+    const pending = (deps.getPullRequestHistory ?? getAzurePullRequestHistory)().then((history) => {
+      if (revision !== azureConnectionRevision) throw new Error('La connexion Azure DevOps a changé pendant le chargement. Réessaie.');
+      historyCache = { data: history, loadedAt: Date.now() };
+      return history;
+    }).finally(() => { if (historyRequest === pending) historyRequest = null; });
+    historyRequest = pending;
+    return pending;
+  }
 
   async function loadAnalysis(id: number, refresh = false) {
     const revision = azureConnectionRevision;
@@ -84,8 +105,9 @@ export function createApiRouter(deps: RouteDeps): Router {
     res.set('Cache-Control', 'no-store');
     try {
       const revision = azureConnectionRevision;
-      const dashboard = await getAzureDashboard();
+      const dashboard = await (deps.getDashboard ?? getAzureDashboard)();
       if (revision !== azureConnectionRevision) throw new Error('La connexion Azure DevOps a changé pendant le chargement. Réessaie.');
+      latestDashboard = dashboard;
       res.json({ ...dashboard, azureConnectionRevision: revision });
     } catch (error) {
       res.status(502).json({ error: toMessage(error) });
@@ -96,11 +118,42 @@ export function createApiRouter(deps: RouteDeps): Router {
     res.set('Cache-Control', 'no-store');
     try {
       const revision = azureConnectionRevision;
-      const history = await (deps.getPullRequestHistory ?? getAzurePullRequestHistory)();
+      const history = await loadHistory(true);
       if (revision !== azureConnectionRevision) throw new Error('La connexion Azure DevOps a changé pendant le chargement. Réessaie.');
       res.json({ ...history, azureConnectionRevision: revision });
     } catch (error) {
       res.status(502).json({ error: `Impossible de charger l’historique des PR : ${toMessage(error)}` });
+    }
+  });
+
+  router.get('/azure-devops/repositories', (_req, res) => {
+    res.set('Cache-Control', 'no-store');
+    res.json({ ...repositories.get(), azureConnectionRevision });
+  });
+
+  router.post('/azure-devops/repositories', (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    if (!isLocalJsonRequest(req)) {
+      res.status(403).json({ error: 'Requête locale invalide.' });
+      return;
+    }
+    const body: unknown = req.body;
+    if (!body || typeof body !== 'object' || Array.isArray(body)
+      || Object.keys(body).some((key) => key !== 'retry') || ('retry' in body && typeof body.retry !== 'boolean')) {
+      res.status(400).json({ error: 'Options d’association invalides.' });
+      return;
+    }
+    if (!latestDashboard) {
+      res.status(409).json({ error: 'Actualise Azure DevOps avant de rechercher les dépôts.' });
+      return;
+    }
+    try {
+      res.status(202).json({
+        ...repositories.start(latestDashboard, () => loadHistory(), 'retry' in body && body.retry === true),
+        azureConnectionRevision,
+      });
+    } catch (error) {
+      res.status(409).json({ error: toMessage(error) });
     }
   });
 
@@ -149,7 +202,7 @@ export function createApiRouter(deps: RouteDeps): Router {
 
   router.use('/calendar', (req, res, next) => {
     res.set('Cache-Control', 'no-store');
-    if (req.hostname !== '127.0.0.1' || req.get('origin') !== `http://${req.get('host')}` || !req.is('application/json')) {
+    if (!isLocalJsonRequest(req)) {
       res.status(403).json({ error: 'Requête locale invalide.' });
       return;
     }
@@ -200,7 +253,7 @@ export function createApiRouter(deps: RouteDeps): Router {
 
   router.post('/connections/azure-devops', async (req, res) => {
     res.set('Cache-Control', 'no-store');
-    if (req.hostname !== '127.0.0.1' || req.get('origin') !== `http://${req.get('host')}` || !req.is('application/json')) {
+    if (!isLocalJsonRequest(req)) {
       res.status(403).json({ error: 'Requête locale invalide.' });
       return;
     }
@@ -221,8 +274,12 @@ export function createApiRouter(deps: RouteDeps): Router {
         return;
       }
       azureConnectionRevision = randomUUID();
+      latestDashboard = null;
+      historyCache = null;
+      historyRequest = null;
       analysisCache.clear();
       analysisRequests.clear();
+      await repositories.clear();
       await copilot.clear();
       res.json({ method: body.method, azureConnectionRevision });
     } catch (error) {
@@ -232,9 +289,7 @@ export function createApiRouter(deps: RouteDeps): Router {
 
   router.use(['/connections/copilot', '/copilot'], (req, res, next) => {
     res.set('Cache-Control', 'no-store');
-    if (req.method !== 'GET' && (
-      req.hostname !== '127.0.0.1' || req.get('origin') !== `http://${req.get('host')}` || !req.is('application/json')
-    )) {
+    if (req.method !== 'GET' && !isLocalJsonRequest(req)) {
       res.status(403).json({ error: 'Requête locale invalide.' });
       return;
     }

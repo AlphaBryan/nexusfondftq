@@ -448,6 +448,51 @@ p {
   gap: 8px;
   overflow: visible;
 }
+.repository-progress {
+  margin-bottom: 20px;
+  max-width: 90ch;
+}
+.repository-progress > p {
+  margin: 0 0 10px;
+}
+.repository-warnings {
+  margin-top: 12px;
+}
+.repository-warnings summary {
+  cursor: pointer;
+}
+.work-items-repositories .rack-head .c-project,
+.work-item-row .repository-links {
+  width: 220px;
+}
+.work-item-row .repository-links {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  white-space: normal;
+  overflow: visible;
+  overflow-wrap: anywhere;
+}
+.repository-match {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.repository-match a {
+  color: var(--text);
+  text-underline-offset: 3px;
+}
+.repository-match a:hover {
+  text-decoration-thickness: 2px;
+}
+.repository-source {
+  color: var(--text-dim);
+  font-size: var(--text-xs);
+}
+.has-repositories .work-item-title-label {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
 .work-item-title-link,
 .work-item-title-label {
   min-width: 0;
@@ -1162,6 +1207,33 @@ pre.command {
 }
 
 @media (max-width: 1000px) {
+  .work-items-repositories .rack-head {
+    display: none;
+  }
+  .has-repositories .strip-body {
+    display: grid;
+    grid-template-columns: 52px minmax(0, 1fr);
+    gap: 10px 12px;
+  }
+  .has-repositories .c-id {
+    grid-column: 1;
+    width: auto;
+  }
+  .has-repositories .c-title,
+  .has-repositories .repository-links,
+  .has-repositories .c-state {
+    grid-column: 2;
+    width: auto;
+    padding-right: 0;
+  }
+  .has-repositories .c-when {
+    display: none;
+  }
+  .has-repositories .repository-match a {
+    display: flex;
+    align-items: center;
+    min-height: 44px;
+  }
   .pr-active .rack-head,
   .pr-history .rack-head {
     display: none;

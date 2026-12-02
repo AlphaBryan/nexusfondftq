@@ -135,7 +135,7 @@ export function analysisText(html: string): string {
   return text(parseFragment(html)).replace(/\s+/g, ' ').trim();
 }
 
-function htmlInfo(html: string, base: string): Pick<AnalysisSection, 'links' | 'images' | 'highlights'> {
+export function htmlInfo(html: string, base: string): Pick<AnalysisSection, 'links' | 'images' | 'highlights'> {
   const fragment = parseFragment(html);
   const links = new Map<string, AnalysisLink>();
   const images: AnalysisImage[] = [];

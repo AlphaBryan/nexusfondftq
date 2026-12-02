@@ -8,6 +8,7 @@ import { ACTIONS_FILE_PATH } from './paths.js';
 import { PtySessionManager } from './server/pty-session-manager.js';
 import { createServer } from './server/create-server.js';
 import { CopilotService } from './copilot.js';
+import { RepositoryAssociations } from './repository-associations.js';
 
 interface ParsedArgs {
   printCommandFor?: string;
@@ -15,6 +16,7 @@ interface ParsedArgs {
   ticket?: string;
   context?: string;
   noOpen?: boolean;
+  port?: number;
 }
 
 function parseArgs(argv: string[]): ParsedArgs {
@@ -32,6 +34,12 @@ function parseArgs(argv: string[]): ParsedArgs {
       result.context = next();
     } else if (arg === '--no-open') {
       result.noOpen = true;
+    } else if (arg === '--port') {
+      const value = next();
+      if (!value || !/^[1-9]\d*$/.test(value) || Number(value) > 65535) {
+        throw new Error('--port attend un entier entre 1 et 65535.');
+      }
+      result.port = Number(value);
     }
   }
   return result;
@@ -63,23 +71,37 @@ export async function runPrintCommand(actionId: string, formValues: FormValues, 
   return lines.filter((l) => l.length > 0 || l === '').join('\n');
 }
 
-async function runServer(cwd: string, shouldOpenBrowser: boolean): Promise<void> {
+async function runServer(cwd: string, shouldOpenBrowser: boolean, port = 6144): Promise<void> {
   const actionsFile = loadActionsFile(ACTIONS_FILE_PATH);
   const repoContext = await buildRepoContext(cwd, actionsFile.stacks);
   const sessions = new PtySessionManager();
   const copilot = new CopilotService();
+  const repositoryAssociations = new RepositoryAssociations((prompt, signal) => copilot.associateRepositories(prompt, signal));
 
   const server = createServer({
     actionsFile,
     getRepoContext: () => repoContext,
     sessions,
     copilot,
+    repositoryAssociations,
   });
 
-  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
-  const address = server.address();
-  const port = typeof address === 'object' && address ? address.port : 0;
-  const url = `http://127.0.0.1:${port}/`;
+  await new Promise<void>((resolve, reject) => {
+    const onError = (error: NodeJS.ErrnoException) => {
+      server.off('listening', onListening);
+      reject(error.code === 'EADDRINUSE'
+        ? new Error(`Le port ${port} est déjà utilisé. Ferme l'autre instance du hub ou utilise --port <numéro> pour choisir un autre port.`, { cause: error })
+        : error);
+    };
+    const onListening = () => {
+      server.off('error', onError);
+      resolve();
+    };
+    server.once('error', onError);
+    server.once('listening', onListening);
+    server.listen(port, '127.0.0.1');
+  });
+  const url = `http://localhost:${port}/`;
 
   console.log(`Nexus-Fondftq est demarre sur ${url} — Ctrl+C pour arreter.`);
   if (shouldOpenBrowser) {
@@ -92,7 +114,7 @@ async function runServer(cwd: string, shouldOpenBrowser: boolean): Promise<void>
     stopping = true;
     sessions.killAll();
     try {
-      await copilot.stop();
+      await Promise.all([repositoryAssociations.stop(), copilot.stop()]);
     } catch (error) {
       console.error('Arrêt Copilot :', error);
       process.exitCode = 1;
@@ -116,5 +138,5 @@ export async function main(argv: string[]): Promise<void> {
     return;
   }
 
-  await runServer(process.cwd(), !args.noOpen);
+  await runServer(process.cwd(), !args.noOpen, args.port);
 }

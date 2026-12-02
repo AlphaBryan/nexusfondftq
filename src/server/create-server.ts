@@ -6,6 +6,8 @@ import { PUBLIC_DIR } from '../paths.js';
 import { createApiRouter, type RouteDeps } from './routes.js';
 import { attachWebSocketServer } from './websocket.js';
 import { CopilotService } from '../copilot.js';
+import { RepositoryAssociations } from '../repository-associations.js';
+import { isLocalHost } from './local-origin.js';
 
 const require = createRequire(import.meta.url);
 
@@ -15,16 +17,17 @@ function vendorDir(packageJsonSubpath: string): string {
 
 export function createServer(deps: RouteDeps): Server {
   const copilot = deps.copilot ?? new CopilotService();
+  const repositories = deps.repositoryAssociations ?? new RepositoryAssociations((prompt, signal) => copilot.associateRepositories(prompt, signal));
   const app = express();
   app.use((req, res, next) => {
-    if (!/^127\.0\.0\.1:\d+$/.test(req.get('host') ?? '')) {
+    if (!isLocalHost(req.get('host'))) {
       res.status(403).send('Accès local uniquement');
       return;
     }
     next();
   });
   app.use(express.json());
-  app.use('/api', createApiRouter({ ...deps, copilot }));
+  app.use('/api', createApiRouter({ ...deps, copilot, repositoryAssociations: repositories }));
 
   // Assets navigateur de xterm.js servis depuis node_modules : pas de CDN,
   // fonctionne hors ligne, pas de duplication de fichiers.
@@ -36,6 +39,11 @@ export function createServer(deps: RouteDeps): Server {
 
   const server = createHttpServer(app);
   attachWebSocketServer(server, deps.sessions);
+  if (repositories instanceof RepositoryAssociations) {
+    server.on('close', () => {
+      void repositories.stop().catch((error: unknown) => console.error('Arrêt des associations :', error));
+    });
+  }
   if (copilot instanceof CopilotService) {
     server.on('close', () => {
       void copilot.stop().catch((error: unknown) => console.error('Arrêt Copilot :', error));

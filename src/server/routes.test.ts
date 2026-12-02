@@ -5,6 +5,7 @@ import type { ActionsFile } from '../actions/types.js';
 import type { RepoContext } from '../context/types.js';
 import type { AnalysisContext } from '../azure-analysis.js';
 import type { CopilotJob } from '../copilot.js';
+import type { RepositoryAssociations } from '../repository-associations.js';
 import { PtySessionManager } from './pty-session-manager.js';
 import { createApiRouter } from './routes.js';
 
@@ -100,6 +101,7 @@ const copilot = {
   start: vi.fn((_id: number, _load: () => Promise<AnalysisContext>) => copilotJob),
   cancel: vi.fn(async (_id: number) => ({ ...copilotJob, status: 'cancelled' as const })),
   clear: vi.fn(async () => {}),
+  associateRepositories: vi.fn(async (_prompt: string, _signal: AbortSignal) => '{"items":[]}'),
 };
 
 beforeAll(async () => {
@@ -130,6 +132,49 @@ afterAll(() => {
 });
 
 describe('GET /api/state', () => {
+  it('ne lance les associations que sur POST local avec le dashboard serveur, puis les efface au changement de compte', async () => {
+    const dashboard = { accountKey: 'synthetic', workItems: [], contextParents: [], pullRequests: [], errors: [] };
+    const state = { status: 'running' as const, total: 0, processed: 0, copilotCalls: 0, cacheHits: 0, items: {}, warnings: [] };
+    const repositories = {
+      get: vi.fn(() => state),
+      start: vi.fn<RepositoryAssociations['start']>(() => state),
+      clear: vi.fn(async () => {}),
+    };
+    const app = express();
+    app.use(express.json());
+    app.use('/api', createApiRouter({
+      actionsFile, getRepoContext: () => repoContext, sessions, copilot,
+      azureConnection: connection, repositoryAssociations: repositories, getDashboard: async () => dashboard,
+      getPullRequestHistory: async () => history,
+    }));
+    const local = app.listen(0, '127.0.0.1');
+    await new Promise<void>((resolve) => local.once('listening', resolve));
+    const address = local.address();
+    if (!address || typeof address === 'string') throw new Error('Port de test indisponible.');
+    const url = `http://127.0.0.1:${address.port}`;
+    const post = (body: object, origin = url) => fetch(`${url}/api/azure-devops/repositories`, {
+      method: 'POST', headers: { Origin: origin, 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+    });
+    try {
+      expect((await post({})).status).toBe(409);
+      const current = await fetch(`${url}/api/azure-devops/repositories`);
+      expect(current.headers.get('cache-control')).toBe('no-store');
+      expect(repositories.start).not.toHaveBeenCalled();
+      await fetch(`${url}/api/azure-devops`);
+      expect((await post({}, 'https://example.invalid')).status).toBe(403);
+      expect((await post({ ids: [999], prompt: 'Ne pas utiliser ce contexte' })).status).toBe(400);
+      const started = await post({ retry: true });
+      expect(started.status).toBe(202);
+      expect(await started.json()).toMatchObject({ ...state, azureConnectionRevision: expect.any(String) });
+      expect(repositories.start).toHaveBeenCalledWith(dashboard, expect.any(Function), true);
+      await fetch(`${url}/api/connections/azure-devops`, {
+        method: 'POST', headers: { Origin: url, 'Content-Type': 'application/json' }, body: JSON.stringify({ method: 'none' }),
+      });
+      expect(repositories.clear).toHaveBeenCalledOnce();
+      expect((await post({})).status).toBe(409);
+    } finally { await new Promise<void>((resolve, reject) => local.close((error) => error ? reject(error) : resolve())); }
+  });
+
   it('expose l’historique des PR sans cache HTTP, avec sa révision de connexion et une erreur explicite en cas d’échec', async () => {
     const result = await fetch(`${baseUrl}/api/azure-devops/pullrequests/history`);
     expect(result.status).toBe(200);

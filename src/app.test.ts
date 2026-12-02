@@ -61,7 +61,8 @@ function app(fetchMock: typeof fetch, session = new Map<string, string>(), stora
   openWindow?: (url: string, target: string, features: string) => unknown;
 } = {}) {
   const root = new Element('root');
-  const source = readFileSync(new URL('../public/app.js', import.meta.url), 'utf8')
+  const scope = readFileSync(new URL('../public/work-items.js', import.meta.url), 'utf8').replace(/^export /gm, '');
+  const source = scope + '\n' + readFileSync(new URL('../public/app.js', import.meta.url), 'utf8')
     .replace(/^import .*;\r?\n/gm, '')
     .replace(/\r?\ninit\(\);\s*$/, '\nglobalThis.testApp = { state, navigate, renderOverview, refreshAzure, refreshPullRequestHistory, renderConnections, openCalendar, syncCalendar, openAnalysis, init };');
   const context = {
@@ -135,6 +136,52 @@ function namedButton(root: Element, text: string) {
 }
 
 describe('navigation du tableau de bord', () => {
+  it('associe automatiquement les dépôts dans Éléments de travail et actualise les preuves sans reconstruire les filtres', async () => {
+    const timers: Array<{ run: () => void; delay: number }> = [];
+    const clearInterval = vi.fn();
+    let data: object = {
+      status: 'running', total: 1, processed: 0, copilotCalls: 0, cacheHits: 0, items: {}, warnings: [], azureConnectionRevision: null,
+    };
+    const fetchMock = vi.fn<typeof fetch>(async () => response(data));
+    const ui = app(fetchMock, undefined, undefined, {
+      setInterval: (run, delay) => { timers.push({ run, delay }); return timers.length; }, clearInterval,
+    });
+    ui.state.azure = { ...dashboard, accountKey: 'synthetic', contextParents: [] };
+    ui.renderOverview({ focus: 'workitems', refresh: false });
+    const filter = namedButton(ui.root, 'Dans ma cour (1)');
+    await vi.waitFor(() => expect(timers.length).toBe(1));
+    expect(fetchMock.mock.calls[0]![0]).toBe('/api/azure-devops/repositories');
+    expect(fetchMock.mock.calls[0]![1]?.method).toBe('POST');
+    expect(JSON.parse(String(fetchMock.mock.calls[0]![1]?.body))).toEqual({ retry: false });
+    expect(timers[0]!.delay).toBe(2000);
+    data = {
+      status: 'completed', total: 1, processed: 1, copilotCalls: 0, cacheHits: 0, warnings: [], azureConnectionRevision: null,
+      items: { 1: { reason: '', matches: [
+        { repository: { id: 'alpha', name: 'depot-fictif', url: 'https://fstq.visualstudio.com/Code/_git/alpha' },
+          source: 'pr', reason: 'PR !7 liée.' },
+      ] } },
+    };
+    timers[0]!.run();
+    await vi.waitFor(() => expect(find(ui.root, (element) => element.attributes.href === 'https://fstq.visualstudio.com/Code/_git/alpha')).toBeDefined());
+    expect(find(ui.root, (element) => element.textContent === 'Confirmé · PR liée')).toBeDefined();
+    expect(namedButton(ui.root, 'Dans ma cour (1)')).toBe(filter);
+    expect(clearInterval).toHaveBeenCalledOnce();
+    ui.renderOverview({ refresh: false });
+    expect(find(ui.root, (element) => element.className === 'c-project repository-links')).toBeUndefined();
+  });
+
+  it('affiche les erreurs d’association et propose une reprise sans accepter un lien de dépôt étranger', async () => {
+    const ui = app(async () => response({
+      status: 'completed', total: 1, processed: 1, copilotCalls: 1, cacheHits: 0, warnings: [], azureConnectionRevision: null,
+      items: { 1: { reason: '', matches: [{ source: 'copilot', reason: 'Inventé', repository: { name: 'faux', url: 'https://example.invalid/repo' } }] } },
+    }));
+    ui.state.azure = { ...dashboard, accountKey: 'synthetic', contextParents: [] };
+    ui.renderOverview({ focus: 'workitems', refresh: false });
+    await vi.waitFor(() => expect(namedButton(ui.root, 'Réessayer l’association').hidden).toBe(false));
+    expect(find(ui.root, (element) => element.attributes.href === 'https://example.invalid/repo')).toBeUndefined();
+    expect(find(ui.root, (element) => element.textContent.includes('Réponse d’association invalide'))).toBeDefined();
+  });
+
   it('montre le code dans Connexions, le copie et attend la validation GitHub sans ouvrir de terminal', async () => {
     const pending = deferred<Response>();
     let result: object = { connected: false };

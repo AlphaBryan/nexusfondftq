@@ -1,6 +1,6 @@
 import { existsSync } from 'node:fs';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { CopilotClientOptions, CopilotSession, CreateSessionOptions, GetAuthStatusResponse } from '@microsoft/copilot-sdk';
+import type { CopilotClientOptions, CopilotSession, CreateSessionOptions, GetAuthStatusResponse, MessageOptions } from '@microsoft/copilot-sdk';
 import type { AnalysisContext } from './azure-analysis.js';
 import { CopilotService, copilotContext } from './copilot.js';
 import { HUB_REPO_ROOT } from './paths.js';
@@ -12,7 +12,7 @@ const sdk = vi.hoisted(() => {
   const session = {
     sessionId: 'synthetic-session',
     on: vi.fn<(type: string, handler: (event: { data: { deltaContent: string } }) => void) => void>(),
-    sendAndWait: vi.fn<(options: { prompt: string }, timeout: number) => Promise<{ data: { content: string } } | undefined>>(),
+    sendAndWait: vi.fn<(options: MessageOptions, timeout: number) => Promise<{ data: { content: string } } | undefined>>(),
     abort: vi.fn<() => Promise<void>>(),
     disconnect: vi.fn<() => Promise<void>>(),
     rpc: { options: { update: vi.fn<() => Promise<void>>() }, accounts: { login: {
@@ -103,6 +103,37 @@ afterEach(async () => {
 });
 
 describe('Copilot', () => {
+  it('associe des dépôts dans une session isolée avec le skill dédié, sans créer une estimation', async () => {
+    sdk.session.sendAndWait.mockResolvedValueOnce({ data: { content: '{"items":[]}' } });
+    expect(await service.associateRepositories('[]', new AbortController().signal)).toBe('{"items":[]}');
+    const options = sdk.createSession.mock.calls[0]![0];
+    expect(options.systemMessage).toMatchObject({ mode: 'replace', content: expect.stringContaining('# Association des dépôts') });
+    expect(options).toMatchObject({ tools: { availableTools: [] }, enableConfigDiscovery: false, state: { memory: { enabled: false } } });
+    expect(sdk.session.rpc.options.update).toHaveBeenCalledWith({ plugins: { installed: [] } });
+    expect(sdk.session.sendAndWait).toHaveBeenCalledWith({
+      prompt: '[]',
+      responseSchema: expect.objectContaining({
+        type: 'object', additionalProperties: false, required: ['items'],
+        properties: { items: expect.objectContaining({ type: 'array', items: expect.objectContaining({
+          additionalProperties: false, required: ['workItemId', 'repositoryIds', 'confidence', 'reason'],
+        }) }) },
+      }),
+    }, expect.any(Number));
+    expect(service.get(42)).toBeNull();
+    expect(sdk.deleteSession).toHaveBeenCalledOnce();
+  });
+
+  it('annule une association lors du nettoyage même si la génération ne répond plus', async () => {
+    sdk.session.sendAndWait.mockImplementationOnce(() => new Promise(() => {}));
+    const request = service.associateRepositories('[]', new AbortController().signal);
+    const rejected = expect(request).rejects.toThrow('contexte Copilot a changé');
+    await vi.waitFor(() => expect(sdk.session.sendAndWait).toHaveBeenCalledOnce());
+    await service.clear();
+    await rejected;
+    expect(sdk.session.abort).toHaveBeenCalledOnce();
+    expect(sdk.session.disconnect).toHaveBeenCalledOnce();
+  });
+
   it('fournit le code OAuth avant d’ouvrir GitHub, partage la connexion en cours et détecte son succès sans lancer de modèle', async () => {
     const first = service.login();
     const second = service.login();
