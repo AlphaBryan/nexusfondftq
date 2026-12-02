@@ -9,7 +9,7 @@ const FORBIDDEN_FLAGS = new Set([
 export class ForbiddenFlagError extends Error {}
 
 /**
- * Derniere ligne de defense (ceinture + bretelles) : copilot-hub ne doit
+ * Derniere ligne de defense (ceinture + bretelles) : Nexus-Fondftq ne doit
  * JAMAIS generer une commande qui court-circuite le moindre privilege,
  * meme si un bug amont (YAML malveillant, erreur de merge de stack) en
  * produirait une.
@@ -20,6 +20,6 @@ export function assertNoForbiddenFlags(args: string[], env: NodeJS.ProcessEnv = 
     throw new ForbiddenFlagError(`flag interdit detecte dans la commande generee: ${found}`);
   }
   if (env.COPILOT_ALLOW_ALL === 'true') {
-    throw new ForbiddenFlagError('COPILOT_ALLOW_ALL=true est interdit dans l\'environnement de copilot-hub');
+    throw new ForbiddenFlagError('COPILOT_ALLOW_ALL=true est interdit dans l\'environnement de Nexus-Fondftq');
   }
 }

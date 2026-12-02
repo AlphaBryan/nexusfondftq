@@ -78,7 +78,7 @@ async function runServer(cwd: string, shouldOpenBrowser: boolean): Promise<void>
   const port = typeof address === 'object' && address ? address.port : 0;
   const url = `http://127.0.0.1:${port}/`;
 
-  console.log(`copilot-hub est demarre sur ${url} — Ctrl+C pour arreter.`);
+  console.log(`Nexus-Fondftq est demarre sur ${url} — Ctrl+C pour arreter.`);
   if (shouldOpenBrowser) {
     await open(url);
   }

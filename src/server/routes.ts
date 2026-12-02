@@ -1,8 +1,10 @@
 import { Router, type Response } from 'express';
+import { randomUUID } from 'node:crypto';
 import { buildLocalCommand } from '../actions/build-command.js';
 import { resolveAction } from '../actions/resolve.js';
 import { getAzureDashboard } from '../azure-devops.js';
 import { azureConnection, type AzureConnection } from '../azure-connection.js';
+import { CalendarError, CalendarStore } from '../calendar.js';
 import type { ActionsFile, FormValues, ResolvedAction } from '../actions/types.js';
 import type { RepoContext } from '../context/types.js';
 import type { PtySessionManager } from './pty-session-manager.js';
@@ -12,6 +14,7 @@ export interface RouteDeps {
   getRepoContext: () => RepoContext;
   sessions: PtySessionManager;
   azureConnection?: Pick<AzureConnection, 'method' | 'connectCli' | 'connectPat' | 'disconnect'>;
+  calendar?: CalendarStore;
 }
 
 function toMessage(error: unknown): string {
@@ -32,20 +35,77 @@ function resolveRequestedAction(deps: RouteDeps, id: string, res: Response): Res
 export function createApiRouter(deps: RouteDeps): Router {
   const router = Router();
   const connection = deps.azureConnection ?? azureConnection;
+  const calendar = deps.calendar ?? new CalendarStore();
+  let azureConnectionRevision = randomUUID();
 
   router.get('/state', (_req, res) => {
+    res.set('Cache-Control', 'no-store');
     const repoContext = deps.getRepoContext();
     const detectedStacks = repoContext.inGitRepo ? repoContext.detectedStacks : [];
     const resolvedActions = deps.actionsFile.actions.map((raw) => resolveAction(raw, detectedStacks));
-    res.json({ repoContext, resolvedActions });
+    res.json({ repoContext, resolvedActions, azureConnectionRevision });
   });
 
   router.get('/azure-devops', async (_req, res) => {
     res.set('Cache-Control', 'no-store');
     try {
-      res.json(await getAzureDashboard());
+      const revision = azureConnectionRevision;
+      const dashboard = await getAzureDashboard();
+      if (revision !== azureConnectionRevision) throw new Error('La connexion Azure DevOps a changé pendant le chargement. Réessaie.');
+      res.json({ ...dashboard, azureConnectionRevision: revision });
     } catch (error) {
       res.status(502).json({ error: toMessage(error) });
+    }
+  });
+
+  router.get('/calendar', async (_req, res) => {
+    res.set('Cache-Control', 'no-store');
+    try {
+      res.json(await calendar.list());
+    } catch (error) {
+      res.status(error instanceof CalendarError ? error.status : 500).json({ error: `Impossible de lire le calendrier : ${toMessage(error)}` });
+    }
+  });
+
+  router.use('/calendar', (req, res, next) => {
+    res.set('Cache-Control', 'no-store');
+    if (req.hostname !== '127.0.0.1' || req.get('origin') !== `http://${req.get('host')}` || !req.is('application/json')) {
+      res.status(403).json({ error: 'Requête locale invalide.' });
+      return;
+    }
+    next();
+  });
+
+  router.post('/calendar', async (req, res) => {
+    try {
+      res.status(201).json(await calendar.save(req.body));
+    } catch (error) {
+      res.status(error instanceof CalendarError ? error.status : 500).json({ error: `Impossible d’enregistrer : ${toMessage(error)}` });
+    }
+  });
+
+  router.post('/calendar/sync', async (req, res) => {
+    try {
+      res.json({ added: await calendar.sync(req.body) });
+    } catch (error) {
+      res.status(error instanceof CalendarError ? error.status : 500).json({ error: `Impossible d’ajouter les tâches automatiquement : ${toMessage(error)}` });
+    }
+  });
+
+  router.put('/calendar/:id', async (req, res) => {
+    try {
+      res.json(await calendar.save(req.body, req.params.id));
+    } catch (error) {
+      res.status(error instanceof CalendarError ? error.status : 500).json({ error: `Impossible d’enregistrer : ${toMessage(error)}` });
+    }
+  });
+
+  router.delete('/calendar/:id', async (req, res) => {
+    try {
+      await calendar.remove(req.params.id);
+      res.json({ ok: true });
+    } catch (error) {
+      res.status(error instanceof CalendarError ? error.status : 500).json({ error: `Impossible de supprimer : ${toMessage(error)}` });
     }
   });
 
@@ -80,7 +140,8 @@ export function createApiRouter(deps: RouteDeps): Router {
         res.status(400).json({ error: 'Méthode de connexion invalide.' });
         return;
       }
-      res.json({ method: body.method });
+      azureConnectionRevision = randomUUID();
+      res.json({ method: body.method, azureConnectionRevision });
     } catch (error) {
       res.status(502).json({ error: toMessage(error) });
     }

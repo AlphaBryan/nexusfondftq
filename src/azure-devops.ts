@@ -3,6 +3,7 @@ import { azureConnection } from './azure-connection.js';
 
 const ORGANIZATION = 'https://fstq.visualstudio.com';
 const PAGE_SIZE = 100;
+const PROJECT_CONCURRENCY = 4;
 const collection = <T extends z.ZodTypeAny>(item: T) => z.object({ value: z.array(item) });
 const projectSchema = z.object({ id: z.string(), name: z.string() });
 const workItemSchema = z.object({
@@ -12,6 +13,8 @@ const workItemSchema = z.object({
     'System.State': z.string(),
     'System.WorkItemType': z.string(),
     'System.ChangedDate': z.string(),
+    'System.Parent': z.number().optional(),
+    'System.TeamProject': z.string().optional(),
   }),
 });
 const pullRequestSchema = z.object({
@@ -24,16 +27,20 @@ const prThreadSchema = z.object({
 });
 type Project = z.infer<typeof projectSchema>;
 
+interface WorkItem {
+  id: number;
+  title: string;
+  state: string;
+  type: string;
+  project: string;
+  url: string;
+  changedDate: string;
+  parentId?: number;
+}
+
 export interface AzureDashboard {
-  workItems: Array<{
-    id: number;
-    title: string;
-    state: string;
-    type: string;
-    project: string;
-    url: string;
-    changedDate: string;
-  }>;
+  workItems: WorkItem[];
+  contextParents: WorkItem[];
   pullRequests: Array<{
     id: number;
     title: string;
@@ -102,8 +109,8 @@ export async function getAzureDashboard(
     if (continuation) seenTokens.add(continuation);
   } while (continuation);
 
-  const dashboard: AzureDashboard = { workItems: [], pullRequests: [], errors: [] };
-  for (const project of projects) {
+  async function loadProject(project: Project): Promise<AzureDashboard> {
+    const dashboard: AzureDashboard = { workItems: [], contextParents: [], pullRequests: [], errors: [] };
     const projectPath = encodeURIComponent(project.id);
     const [workItems, pullRequests] = await Promise.allSettled([
       (async () => {
@@ -120,7 +127,7 @@ export async function getAzureDashboard(
             collection(workItemSchema),
             {
               ids: ids.slice(i, i + 200),
-              fields: ['System.Title', 'System.State', 'System.WorkItemType', 'System.ChangedDate'],
+              fields: ['System.Title', 'System.State', 'System.WorkItemType', 'System.ChangedDate', 'System.Parent'],
               errorPolicy: 'Fail',
             },
           );
@@ -132,7 +139,47 @@ export async function getAzureDashboard(
             project: project.name,
             url: `${ORGANIZATION}/${projectPath}/_workitems/edit/${item.id}`,
             changedDate: item.fields['System.ChangedDate'],
+            parentId: item.fields['System.Parent'],
           })));
+        }
+        const assignedIds = new Set(items.map((item) => item.id));
+        const parentIds = [...new Set(items
+          .filter((item) => item.type.trim().toLowerCase() === 'task' && item.parentId && !assignedIds.has(item.parentId))
+          .map((item) => item.parentId!))];
+        for (let i = 0; i < parentIds.length; i += 200) {
+          const batchIds = parentIds.slice(i, i + 200);
+          try {
+            const batch = await call(
+              '/_apis/wit/workitemsbatch?api-version=7.1',
+              collection(workItemSchema),
+              {
+                ids: batchIds,
+                fields: ['System.Title', 'System.State', 'System.WorkItemType', 'System.ChangedDate', 'System.TeamProject'],
+                errorPolicy: 'Omit',
+              },
+            );
+            const validParents = batch.data.value.filter((item) => item.fields['System.TeamProject']);
+            const returnedIds = new Set(validParents.map((item) => item.id));
+            const missing = batchIds.filter((id) => !returnedIds.has(id));
+            if (missing.length) {
+              dashboard.errors.push({ project: project.name, section: 'Parents des tâches', message: `Parents inaccessibles ou incomplets : ${missing.join(', ')}` });
+            }
+            for (const item of validParents) {
+              const parentProject = item.fields['System.TeamProject'];
+              if (!parentProject) continue;
+              dashboard.contextParents.push({
+                id: item.id,
+                title: item.fields['System.Title'],
+                state: item.fields['System.State'],
+                type: item.fields['System.WorkItemType'],
+                project: parentProject,
+                url: `${ORGANIZATION}/${encodeURIComponent(parentProject)}/_workitems/edit/${item.id}`,
+                changedDate: item.fields['System.ChangedDate'],
+              });
+            }
+          } catch (error) {
+            dashboard.errors.push({ project: project.name, section: 'Parents des tâches', message: message(error) });
+          }
         }
         return items;
       })(),
@@ -168,6 +215,23 @@ export async function getAzureDashboard(
     else dashboard.errors.push({ project: project.name, section: 'Elements de travail', message: message(workItems.reason) });
     if (pullRequests.status === 'fulfilled') dashboard.pullRequests.push(...pullRequests.value);
     else dashboard.errors.push({ project: project.name, section: 'Pull requests', message: message(pullRequests.reason) });
+    return dashboard;
+  }
+
+  const projectResults: AzureDashboard[] = new Array(projects.length);
+  let nextProject = 0;
+  await Promise.all(Array.from({ length: Math.min(PROJECT_CONCURRENCY, projects.length) }, async () => {
+    while (nextProject < projects.length) {
+      const index = nextProject++;
+      projectResults[index] = await loadProject(projects[index]!);
+    }
+  }));
+  const dashboard: AzureDashboard = { workItems: [], contextParents: [], pullRequests: [], errors: [] };
+  for (const result of projectResults) {
+    dashboard.workItems.push(...result.workItems);
+    dashboard.contextParents.push(...result.contextParents);
+    dashboard.pullRequests.push(...result.pullRequests);
+    dashboard.errors.push(...result.errors);
   }
   return dashboard;
 }

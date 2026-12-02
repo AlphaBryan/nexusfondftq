@@ -1,9 +1,13 @@
 import { get, type Server } from 'node:http';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import type { ActionsFile } from '../actions/types.js';
 import type { RepoContext } from '../context/types.js';
 import { createServer } from './create-server.js';
 import { PtySessionManager } from './pty-session-manager.js';
+import { CalendarStore } from '../calendar.js';
 
 const connection = {
   method: vi.fn(async () => 'pat' as const),
@@ -13,11 +17,14 @@ const connection = {
 };
 let server: Server;
 let base: string;
+let calendarDir: string;
 
 beforeAll(async () => {
   const actionsFile: ActionsFile = { stacks: {}, actions: [] };
   const context: RepoContext = { inGitRepo: false, cwd: process.cwd() };
-  server = createServer({ actionsFile, getRepoContext: () => context, sessions: new PtySessionManager(), azureConnection: connection });
+  calendarDir = await mkdtemp(join(tmpdir(), 'nexus-calendar-api-'));
+  const calendar = new CalendarStore(join(calendarDir, 'calendar.json'), () => new Date(2026, 11, 30, 12));
+  server = createServer({ actionsFile, getRepoContext: () => context, sessions: new PtySessionManager(), azureConnection: connection, calendar });
   server.listen(0, '127.0.0.1');
   await new Promise<void>((resolve) => server.once('listening', resolve));
   const address = server.address();
@@ -25,7 +32,10 @@ beforeAll(async () => {
   base = `http://127.0.0.1:${address.port}`;
 });
 
-afterAll(() => server.close());
+afterAll(async () => {
+  await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
+  await rm(calendarDir, { recursive: true, force: true });
+});
 
 describe('connexions locales', () => {
   it('ne renvoie que la méthode et interdit les hôtes non locaux', async () => {
@@ -38,10 +48,37 @@ describe('connexions locales', () => {
         resolve(response.statusCode);
       }).on('error', reject);
     });
+
     expect(statusCode).toBe(403);
   });
 
+  describe('API calendrier locale', () => {
+    it('protège les écritures et permet création, modification et suppression', async () => {
+      const body = JSON.stringify({ date: '2026-12-30', title: 'Travail' });
+      const request = (path: string, method: string, origin: string, json = body) => fetch(`${base}${path}`, {
+        method, headers: { 'Content-Type': 'application/json', Origin: origin }, body: json,
+      });
+      expect((await request('/api/calendar', 'POST', 'https://attacker.example')).status).toBe(403);
+      expect((await request('/api/calendar/sync', 'POST', 'https://attacker.example', JSON.stringify({ date: '2026-12-30', items: [] }))).status).toBe(403);
+      expect((await fetch(`${base}/api/calendar`, { method: 'POST', headers: { Origin: base }, body })).status).toBe(403);
+      const created = await request('/api/calendar', 'POST', base);
+      expect(created.status).toBe(201);
+      const entry = await created.json() as { id: string };
+      expect((await request(`/api/calendar/${entry.id}`, 'PUT', base, JSON.stringify({
+        date: '2026-12-29', title: 'Autre', hours: 1.5,
+      }))).status).toBe(200);
+      const listed = await fetch(`${base}/api/calendar`);
+      expect(listed.headers.get('cache-control')).toBe('no-store');
+      expect((await listed.json() as { entries: Array<{ title: string; hours: number }> }).entries)
+        .toMatchObject([{ title: 'Autre', hours: 1.5 }]);
+      expect((await request(`/api/calendar/${entry.id}`, 'DELETE', 'https://attacker.example', '{}')).status).toBe(403);
+      expect((await request(`/api/calendar/${entry.id}`, 'DELETE', base, '{}')).status).toBe(200);
+      expect((await request(`/api/calendar/${entry.id}`, 'DELETE', base, '{}')).status).toBe(404);
+    });
+  });
+
   it('refuse les requêtes de modification sans origine locale et accepte un PAT local', async () => {
+    const before = await (await fetch(`${base}/api/state`)).json() as { azureConnectionRevision: string };
     const request = (origin: string) => fetch(`${base}/api/connections/azure-devops`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Origin: origin },
@@ -51,7 +88,11 @@ describe('connexions locales', () => {
     expect(connection.connectPat).not.toHaveBeenCalled();
     const result = await request(base);
     expect(result.status).toBe(200);
-    expect(await result.json()).toEqual({ method: 'pat' });
+    const body = await result.json() as { method: string; azureConnectionRevision: string };
+    expect(body.method).toBe('pat');
+    expect(body.azureConnectionRevision).not.toBe(before.azureConnectionRevision);
+    const after = await (await fetch(`${base}/api/state`)).json() as { azureConnectionRevision: string };
+    expect(after.azureConnectionRevision).toBe(body.azureConnectionRevision);
     expect(connection.connectPat).toHaveBeenCalledWith('test-secret');
   });
 });

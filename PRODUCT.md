@@ -12,7 +12,7 @@ Développeurs de Nexus Innovation qui livrent des projets pour le client Fonds F
 
 ## Product Purpose
 
-copilot-hub est un tableau de bord local (un serveur Node que chaque dev lance sur son poste, `hub`) qui unifie :
+Nexus-Fondftq est un tableau de bord local (un serveur Node que chaque dev lance sur son poste, `hub`) qui unifie :
 1. Une vue d'ensemble Azure DevOps en lecture seule (éléments de travail assignés, pull requests actives, par projet) pour savoir où en est le travail sans naviguer dans Azure DevOps.
 2. Un accès en un clic aux actions GitHub Copilot CLI (Bug / Feature / Task / Review) : le dev choisit un bouton, remplit une description, voit la commande exacte avant de la lancer, puis une vraie session Copilot interactive tourne dans un terminal intégré au navigateur.
 
@@ -20,7 +20,7 @@ Succès : un dev ouvre `hub`, voit immédiatement l'état de son travail (Azure 
 
 ## Positioning
 
-Les autres outils d'équipe (portail Azure DevOps web, CLI Copilot nue) exigent soit de naviguer une interface web générique soit de rédiger un prompt à la main. copilot-hub est le seul point d'entrée qui combine "où en est mon travail" et "lance Copilot dessus" dans une seule interface locale, pensée pour un dev qui n'a jamais utilisé Copilot CLI.
+Les autres outils d'équipe (portail Azure DevOps web, CLI Copilot nue) exigent soit de naviguer une interface web générique soit de rédiger un prompt à la main. Nexus-Fondftq est le seul point d'entrée qui combine "où en est mon travail" et "lance Copilot dessus" dans une seule interface locale, pensée pour un dev qui n'a jamais utilisé Copilot CLI.
 
 ## Operating Context
 
@@ -40,7 +40,7 @@ Les autres outils d'équipe (portail Azure DevOps web, CLI Copilot nue) exigent 
 
 ## Brand Commitments
 
-Nom de travail : "copilot-hub". Pas d'identité visuelle, de logo ni de palette de marque établis — à définir dans DESIGN.md. Aucun engagement de marque externe (produit interne, pas destiné au client final Fonds FTQ).
+Nom du produit : "Nexus-Fondftq". Aucun engagement de marque externe (produit interne, pas destiné au client final Fonds FTQ).
 
 ## Evidence on Hand
 

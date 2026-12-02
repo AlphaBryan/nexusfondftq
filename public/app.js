@@ -2,6 +2,8 @@ import { Terminal } from '/vendor/xterm/xterm.mjs';
 import { FitAddon } from '/vendor/xterm-addon-fit/addon-fit.mjs';
 
 const appEl = document.getElementById('app');
+const MY_COURT_FILTER = '__my_court__';
+const ANALYST_FILTER = '__analyst__';
 
 const state = {
   repoContext: null,
@@ -9,9 +11,27 @@ const state = {
   selectedActionId: null,
   formValues: {},
   azure: null,
+  azureError: null,
+  azureLoadedAt: 0,
+  azureConnectionRevision: null,
   activeNav: 'overview',
-  workItemFilter: 'all',
+  dashboardVisible: false,
+  workItemFilter: MY_COURT_FILTER,
+  expandedWorkItems: new Set(),
+  calendar: null,
+  calendarWeek: 'current',
+  calendarEditing: null,
+  calendarDate: null,
+  calendarFormOpen: false,
+  calendarStatus: '',
 };
+
+let azureRequest = null;
+let calendarSync = null;
+let calendarTimer = null;
+let calendarLastSyncAt = 0;
+let azureGeneration = 0;
+const AZURE_REFRESH_INTERVAL = 60_000;
 
 // ---------- tiny DOM helper ----------
 
@@ -46,6 +66,7 @@ const ICONS = {
   dot: '<circle cx="10" cy="10" r="2.4"/>',
   external: '<path d="M8 5H4.6A1.6 1.6 0 0 0 3 6.6v8.8A1.6 1.6 0 0 0 4.6 17h8.8A1.6 1.6 0 0 0 15 15.4V12M11 3h6v6M9.5 10.5 17 3"/>',
   comment: '<path d="M3 4.5h14v9H8.2L5 17v-3.5H3Z"/>',
+  calendar: '<rect x="3" y="4.5" width="14" height="12.5" rx="1.5"/><path d="M6.5 2.5v4M13.5 2.5v4M3 8h14M6.5 11h2M11.5 11h2M6.5 14h2"/>',
 };
 
 function icon(name, { filled = false, size = 18 } = {}) {
@@ -75,6 +96,8 @@ async function loadState() {
   const data = await api('/api/state');
   state.repoContext = data.repoContext;
   state.resolvedActions = data.resolvedActions;
+  state.azureConnectionRevision = data.azureConnectionRevision;
+  restoreAzureCache();
 }
 
 function findSelectedAction() {
@@ -88,7 +111,7 @@ const SHOW_COPILOT_SECTION = false;
 const NAV_SECTIONS = [
   {
     group: 'Vue',
-    items: [{ id: 'overview', label: 'Overview', icon: 'overview' }],
+    items: [{ id: 'overview', label: 'Overview', icon: 'overview' }, { id: 'calendar', label: 'Calendrier', icon: 'calendar' }],
   },
   {
     group: 'Azure DevOps',
@@ -123,11 +146,12 @@ function navCountBadge(unseen, total) {
   return h('span', { class: 'count' }, String(total));
 }
 
-function renderShell(activeNavId, contentEl) {
+function renderShell(activeNavId, contentEl, dashboardVisible = false) {
   state.activeNav = activeNavId;
+  state.dashboardVisible = dashboardVisible;
   const rail = h('div', { class: 'rail' });
   rail.appendChild(
-    h('div', { class: 'brand' }, [icon('overview', { filled: false, size: 16 }), h('span', {}, 'copilot-hub')]),
+    h('div', { class: 'brand' }, [icon('overview', { filled: false, size: 16 }), h('span', {}, 'Nexus-Fondftq')]),
   );
 
   for (const section of NAV_SECTIONS) {
@@ -138,6 +162,7 @@ function renderShell(activeNavId, contentEl) {
         'button',
         {
           class: `nav-item${isActive ? ' active' : ''}`,
+          'aria-label': item.label,
           onclick: () => navigate(item.id),
         },
         [icon(item.icon, { size: 16 }), h('span', { class: 'label' }, item.label)],
@@ -167,9 +192,235 @@ function navigate(navId) {
     return;
   }
   if (navId === 'connexions') return renderConnections();
+  if (navId === 'calendar') return openCalendar();
   if (navId === 'workitems') return renderOverview({ focus: 'workitems' });
   if (navId === 'pullrequests') return renderOverview({ focus: 'pullrequests' });
   return renderOverview({});
+}
+
+// ---------- calendrier ----------
+
+function calendarDate(value, offset = 0) {
+  const [year, month, day] = value.split('-').map(Number);
+  const date = new Date(year, month - 1, day + offset);
+  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
+}
+
+function calendarLabel(value, options) {
+  const [year, month, day] = value.split('-').map(Number);
+  return new Intl.DateTimeFormat('fr-CA', options).format(new Date(year, month - 1, day));
+}
+
+async function openCalendar() {
+  renderShell('calendar', h('div', {}, [
+    h('div', { class: 'page-header' }, h('h1', {}, 'Calendrier')),
+    h('p', { class: 'muted', 'aria-live': 'polite' }, 'Chargement du calendrier…'),
+  ]));
+  try {
+    state.calendar = await api('/api/calendar');
+    if (state.activeNav === 'calendar') {
+      renderCalendar();
+      syncCalendar();
+      if (!calendarTimer) {
+        calendarTimer = window.setInterval(() => {
+          const today = new Date();
+          const localToday = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, '0')}-${String(today.getDate()).padStart(2, '0')}`;
+          if (state.activeNav !== 'calendar') return;
+          if (state.calendar?.range.today !== localToday) {
+            if (!state.calendarFormOpen) openCalendar();
+          } else if (Date.now() - calendarLastSyncAt >= 300_000) {
+            syncCalendar();
+          }
+        }, 60_000);
+      }
+    }
+  } catch (error) {
+    if (state.activeNav === 'calendar') {
+      renderShell('calendar', h('div', {}, [
+        h('div', { class: 'page-header' }, h('h1', {}, 'Calendrier')),
+        h('p', { class: 'error', role: 'alert' }, error.message),
+        h('button', { type: 'button', onclick: openCalendar }, 'Réessayer'),
+      ]));
+    }
+  }
+}
+
+function syncCalendar() {
+  if (calendarSync) return calendarSync;
+  calendarLastSyncAt = Date.now();
+  const date = state.calendar.range.today;
+  const weekday = new Date(...date.split('-').map((part, index) => Number(part) - (index === 1 ? 1 : 0))).getDay();
+  if (weekday === 0 || weekday === 6) return Promise.resolve();
+  const request = (async () => {
+    try {
+      if (!state.azureLoadedAt || Date.now() - state.azureLoadedAt >= AZURE_REFRESH_INTERVAL || state.azureError) await refreshAzure();
+      if (!state.azure || state.azureError) throw new Error(state.azureError ?? 'Azure DevOps est indisponible.');
+      const failures = state.azure.errors.filter((error) => error.section !== 'Pull requests');
+      if (failures.length) throw new Error('Certaines tâches Azure sont indisponibles. Réessaie après l’actualisation.');
+      const items = groupWorkItems(state.azure.workItems, state.azure.contextParents ?? [])
+        .filter((group) => isInMyCourt(group.item))
+        .map(({ item }) => ({ title: item.title, workItemId: item.id, url: item.url }));
+      const result = await api('/api/calendar/sync', { method: 'POST', body: { date, items } });
+      state.calendarStatus = result.added ? `${result.added} tâche(s) de ta cour ajoutée(s) aujourd’hui.` : '';
+      if (result.added) state.calendar = await api('/api/calendar');
+      if (state.activeNav === 'calendar' && !state.calendarFormOpen) renderCalendar();
+      else if (state.activeNav === 'calendar') {
+        const status = document.getElementById('calendar-status');
+        if (status) status.textContent = state.calendarStatus;
+      }
+    } catch (error) {
+      state.calendarStatus = `Ajout automatique indisponible : ${error.message} Tu peux toujours saisir une tâche manuellement.`;
+      if (state.activeNav === 'calendar') {
+        const status = document.getElementById('calendar-status');
+        if (status) status.textContent = state.calendarStatus;
+      }
+    }
+  })().finally(() => { if (calendarSync === request) calendarSync = null; });
+  calendarSync = request;
+  return request;
+}
+
+function renderCalendar() {
+  const { entries, range } = state.calendar;
+  const start = state.calendarWeek === 'current' ? range.currentWeek : range.start;
+  const end = calendarDate(start, 4);
+  const editing = state.calendarEditing;
+  const selectedDate = editing?.date ?? state.calendarDate;
+  const date = selectedDate && selectedDate >= range.start && selectedDate <= range.today
+    ? selectedDate : (state.calendarWeek === 'current' ? range.today : start);
+  const uniqueTasks = groupWorkItems(state.azure?.workItems ?? [], state.azure?.contextParents ?? [])
+    .map((group) => group.item)
+    .filter((item) => item.url);
+  if (editing?.workItemId && !uniqueTasks.some((item) => item.id === editing.workItemId)) {
+    uniqueTasks.push({ id: editing.workItemId, title: editing.title, url: editing.url });
+  }
+  uniqueTasks.sort((a, b) => a.title.localeCompare(b.title, 'fr'));
+
+  const selector = h('select', { id: 'calendar-task' }, [
+    h('option', { value: '' }, 'Saisie manuelle'),
+    ...uniqueTasks.map((item) => h('option', { value: String(item.id) }, `#${item.id} — ${item.title}`)),
+  ]);
+  selector.value = editing?.workItemId ? String(editing.workItemId) : '';
+  const title = h('input', { id: 'calendar-title', type: 'text', maxlength: '500', placeholder: 'Ex. Réunion d’équipe' });
+  title.value = editing?.workItemId ? '' : (editing?.title ?? '');
+  const titleField = h('label', { class: 'calendar-field' }, [h('span', {}, 'Nom de la tâche'), title]);
+  titleField.hidden = Boolean(selector.value);
+  title.required = !selector.value;
+  selector.addEventListener('change', () => {
+    titleField.hidden = Boolean(selector.value);
+    title.required = !selector.value;
+  });
+  const dateInput = h('input', { id: 'calendar-date', type: 'date', min: range.start, max: range.today, required: 'true' });
+  dateInput.value = date;
+  const hours = h('input', { id: 'calendar-hours', type: 'number', min: '0', max: '24', step: 'any', placeholder: 'Facultatif' });
+  if (editing?.hours !== undefined) hours.value = String(editing.hours);
+  const feedback = h('p', { class: 'error calendar-feedback', role: 'alert' }, '');
+  const submit = h('button', { type: 'submit', class: 'primary' }, editing ? 'Enregistrer les modifications' : 'Ajouter');
+  const form = h('form', { class: 'calendar-form' }, [
+    h('h2', {}, editing ? 'Modifier l’entrée' : 'Ajouter une tâche'),
+    h('div', { class: 'calendar-fields' }, [
+      h('label', { class: 'calendar-field' }, [h('span', {}, 'Jour'), dateInput]),
+      h('label', { class: 'calendar-field calendar-task-field' }, [h('span', {}, 'Tâche Azure DevOps ou saisie manuelle'), selector]),
+      titleField,
+      h('label', { class: 'calendar-field calendar-hours-field' }, [h('span', {}, 'Heures (facultatif)'), hours]),
+    ]),
+    !state.azure ? h('p', { class: 'muted' }, 'Les tâches Azure ne sont pas chargées. La saisie manuelle reste disponible.') : h('span'),
+    feedback,
+    h('div', { class: 'calendar-actions' }, [
+      submit,
+      h('button', { type: 'button', onclick: () => { state.calendarEditing = null; state.calendarFormOpen = false; renderCalendar(); } }, 'Annuler'),
+    ]),
+  ]);
+  form.addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const item = uniqueTasks.find((task) => String(task.id) === selector.value);
+    const body = { date: dateInput.value, title: item ? item.title : title.value };
+    if (item) { body.workItemId = item.id; body.url = item.url; }
+    if (hours.value !== '') body.hours = Number(hours.value);
+    submit.disabled = true;
+    feedback.textContent = '';
+    try {
+      await api(editing ? `/api/calendar/${editing.id}` : '/api/calendar', { method: editing ? 'PUT' : 'POST', body });
+      state.calendarEditing = null;
+      state.calendarFormOpen = false;
+      state.calendarDate = dateInput.value;
+      state.calendarWeek = dateInput.value < range.currentWeek ? 'previous' : 'current';
+      if (state.activeNav === 'calendar') await openCalendar();
+    } catch (error) {
+      feedback.textContent = error.message;
+      submit.disabled = false;
+    }
+  });
+
+  const weekButtons = h('div', { class: 'filter-row calendar-week-controls', 'aria-label': 'Semaine affichée' }, [
+    ...[['previous', 'Semaine précédente'], ['current', 'Semaine courante']].map(([value, label]) =>
+      h('button', {
+        type: 'button', class: `filter-chip${state.calendarWeek === value ? ' active' : ''}`,
+        'aria-pressed': String(state.calendarWeek === value),
+        onclick: () => { state.calendarWeek = value; state.calendarEditing = null; state.calendarDate = null; state.calendarFormOpen = false; renderCalendar(); },
+      }, label)),
+  ]);
+  const days = h('div', { class: 'calendar-days' });
+  for (let offset = 0; offset < 7; offset++) {
+    const day = calendarDate(start, offset);
+    const future = day > range.today;
+    const dayEntries = entries.filter((entry) => entry.date === day);
+    if (offset >= 5 && !dayEntries.length) continue;
+    const rows = dayEntries.map((entry) => {
+      const name = entry.url
+        ? h('a', { href: entry.url, target: '_blank', rel: 'noopener noreferrer' }, `#${entry.workItemId} — ${entry.title}`)
+        : h('span', {}, entry.title);
+      const deleteButton = h('button', { type: 'button', onclick: async () => {
+        if (!window.confirm('Supprimer cette entrée du calendrier ?')) return;
+        deleteButton.disabled = true;
+        try {
+          await api(`/api/calendar/${entry.id}`, { method: 'DELETE', body: {} });
+          if (state.calendarEditing?.id === entry.id) state.calendarEditing = null;
+          if (state.activeNav === 'calendar') await openCalendar();
+        } catch (error) {
+          state.calendarStatus = error.message;
+          const status = document.getElementById('calendar-status');
+          if (status) status.textContent = error.message;
+          deleteButton.disabled = false;
+        }
+      } }, 'Supprimer');
+      return h('li', { class: 'calendar-entry' }, [
+        h('div', { class: 'calendar-entry-name' }, name),
+        h('span', { class: 'calendar-entry-hours' }, entry.hours === undefined ? '—' : `${entry.hours} h`),
+        h('div', { class: 'calendar-entry-actions' }, [
+          h('button', { type: 'button', onclick: () => { state.calendarEditing = entry; state.calendarFormOpen = true; renderCalendar(); document.getElementById('calendar-task').focus(); } }, 'Modifier'),
+          deleteButton,
+        ]),
+      ]);
+    });
+    days.appendChild(h('section', { class: `calendar-day${future ? ' is-future' : ''}` }, [
+      h('div', { class: 'calendar-day-heading' }, [
+        h('h3', {}, calendarLabel(day, { weekday: 'long', day: 'numeric', month: 'short' })),
+        h('span', { class: 'muted' }, day === range.today ? 'Aujourd’hui' : future ? 'À venir' : ''),
+      ]),
+      rows.length ? h('ul', { class: 'calendar-entries' }, rows) : h('p', { class: 'calendar-empty' }, future ? 'Jour à venir' : 'Aucune tâche inscrite'),
+      ...(!future ? [h('button', { type: 'button', class: 'calendar-add-day', onclick: () => {
+        state.calendarEditing = null; state.calendarDate = day; state.calendarFormOpen = true; renderCalendar();
+        document.getElementById('calendar-task').focus();
+      } }, 'Ajouter une tâche')] : []),
+    ]));
+  }
+  renderShell('calendar', h('div', {}, [
+    h('div', { class: 'page-header' }, [
+      h('div', {}, [h('h1', {}, 'Calendrier'), h('div', { class: 'sub' }, 'Tes tâches de la semaine, conservées sur ce poste pendant deux semaines.')]),
+      h('button', { type: 'button', class: 'primary', onclick: () => {
+        state.calendarEditing = null; state.calendarDate = state.calendarWeek === 'current' ? range.today : start;
+        state.calendarFormOpen = true; renderCalendar(); document.getElementById('calendar-task').focus();
+      } }, 'Ajouter une tâche'),
+    ]),
+    h('div', { class: 'calendar-toolbar' }, [
+      h('p', { class: 'calendar-period' }, `${calendarLabel(start, { day: 'numeric', month: 'long' })} au ${calendarLabel(end, { day: 'numeric', month: 'long', year: 'numeric' })}`),
+      weekButtons,
+    ]),
+    h('p', { class: 'calendar-status muted', id: 'calendar-status', role: 'status' }, state.calendarStatus || 'Les tâches dans ta cour sont ajoutées automatiquement pour aujourd’hui, à l’ouverture du calendrier.'),
+    ...(state.calendarFormOpen ? [form] : []),
+    days,
+  ]));
 }
 
 // ---------- overview ----------
@@ -177,13 +428,76 @@ function navigate(navId) {
 const ATTENTION_DAYS = 7;
 const STALE_DAYS = 14;
 const FRESH_HOURS = 48;
+const DEVELOPER_WORK_ITEM_STATES = new Set(['active', 'actif', 'revue de code', 'prêt au sprint', 'new']);
+
+function isInMyCourt(item) {
+  const itemState = item.state.trim().toLowerCase();
+  return DEVELOPER_WORK_ITEM_STATES.has(itemState);
+}
+
+function isTestableByAnalyst(item) {
+  return /(^|[^\p{L}\p{N}])ti(?=$|[^\p{L}\p{N}])/iu.test(item.state);
+}
+
+function groupWorkItems(items, parents) {
+  const assignedIds = new Set(items.map((item) => item.id));
+  const byId = new Map([...parents, ...items].map((item) => [item.id, item]));
+  const nodes = new Map();
+  const roots = new Map();
+
+  for (const item of items) {
+    let path = [item];
+    const visited = new Set([item.id]);
+    while ((path.at(-1).type ?? '').trim().toLowerCase() === 'task' && path.at(-1).parentId) {
+      const child = path.at(-1);
+      if (visited.has(child.parentId)) {
+        path = [item];
+        break;
+      }
+      visited.add(child.parentId);
+      const parent = byId.get(child.parentId) ?? {
+        id: child.parentId,
+        title: 'Parent inaccessible',
+        state: 'Indisponible',
+        project: child.project,
+        changedDate: null,
+      };
+      path.push(parent);
+    }
+
+    for (const entry of path) {
+      if (!nodes.has(entry.id)) nodes.set(entry.id, { item: entry, children: [], contextOnly: !assignedIds.has(entry.id) });
+    }
+    for (let i = path.length - 1; i > 0; i--) {
+      const parent = nodes.get(path[i].id);
+      const child = nodes.get(path[i - 1].id);
+      if (!parent.children.includes(child)) parent.children.push(child);
+    }
+    const root = nodes.get(path.at(-1).id);
+    roots.set(root.item.id, root);
+  }
+  return sortByLatestUpdate([...roots.values()]);
+}
+
+function sortByLatestUpdate(nodes) {
+  nodes.sort((a, b) => {
+    const first = Date.parse(a.item.changedDate);
+    const second = Date.parse(b.item.changedDate);
+    if (Number.isNaN(first)) return Number.isNaN(second) ? 0 : 1;
+    if (Number.isNaN(second)) return -1;
+    return second - first;
+  });
+  for (const node of nodes) sortByLatestUpdate(node.children);
+  return nodes;
+}
 
 function daysSince(iso) {
-  return (Date.now() - new Date(iso).getTime()) / 86_400_000;
+  return (Date.now() - Date.parse(iso)) / 86_400_000;
 }
 
 function relativeTime(iso) {
   const days = daysSince(iso);
+  if (!Number.isFinite(days)) return 'Date inconnue';
   if (days < 1) return "aujourd'hui";
   if (days < 2) return 'hier';
   return `il y a ${Math.floor(days)} j`;
@@ -191,6 +505,7 @@ function relativeTime(iso) {
 
 function itemFlag(iso) {
   const days = daysSince(iso);
+  if (!Number.isFinite(days)) return 'quiet';
   if (days * 24 < FRESH_HOURS) return 'new';
   if (days >= STALE_DAYS) return 'stale';
   if (days >= ATTENTION_DAYS) return 'attention';
@@ -205,14 +520,23 @@ function strip({ clipFlag, href, cells }) {
   return h(tag, attrs, [clip, body]);
 }
 
-function renderRackRow(item) {
+function renderRackRow(item, contextOnly = false, toggle = null) {
   const flag = itemFlag(item.changedDate);
+  const title = `${item.title}${contextOnly ? ' (parent)' : ''}`;
+  let titleContent = title;
+  if (toggle) {
+    const titleLabel = h('span', { class: 'work-item-title-label' }, title);
+    const titleLink = item.url
+      ? h('a', { class: 'work-item-title-link', href: item.url, target: '_blank', rel: 'noopener noreferrer' }, titleLabel)
+      : titleLabel;
+    titleContent = [titleLink, toggle];
+  }
   return strip({
     clipFlag: flag === 'quiet' ? null : flag,
-    href: item.url,
+    href: toggle ? null : item.url,
     cells: [
       h('span', { class: 'c-id' }, `#${item.id}`),
-      h('span', { class: 'c-title' }, item.title),
+      h('span', { class: 'c-title' }, titleContent),
       h('span', { class: 'c-project' }, item.project),
       h('span', { class: 'c-state' }, item.state),
       h('span', { class: 'c-when' }, relativeTime(item.changedDate)),
@@ -220,8 +544,84 @@ function renderRackRow(item) {
   });
 }
 
+function renderWorkItemGroup(node) {
+  if (!node.children.length) return renderRackRow(node.item, node.contextOnly);
+
+  const expanded = state.expandedWorkItems.has(node.item.id);
+  const children = h('div', { class: 'work-item-children' }, node.children.map(renderWorkItemGroup));
+  children.hidden = !expanded;
+  const toggle = h('button', {
+    type: 'button',
+    class: 'work-item-toggle',
+    'aria-expanded': String(expanded),
+    'aria-label': `Sous-tâches de #${node.item.id}`,
+    onclick: () => {
+      children.hidden = !children.hidden;
+      toggle.setAttribute('aria-expanded', String(!children.hidden));
+      if (children.hidden) state.expandedWorkItems.delete(node.item.id);
+      else state.expandedWorkItems.add(node.item.id);
+    },
+  }, `Sous-tâches (${node.children.length})`);
+  return h('div', { class: 'work-item-group' }, [
+    h('div', { class: node.item.url ? 'work-item-row is-link' : 'work-item-row' }, [renderRackRow(node.item, node.contextOnly, toggle)]),
+    children,
+  ]);
+}
+
 const SEEN_WORKITEMS_KEY = 'copilot-hub:seen-workitems';
 const SEEN_PR_COMMENTS_KEY = 'copilot-hub:seen-pr-comments';
+const AZURE_CACHE_KEY = 'copilot-hub:azure-dashboard';
+
+function isCachedDashboard(data) {
+  const isWorkItem = (item) => item && typeof item.id === 'number'
+    && ['title', 'state', 'project', 'url', 'changedDate'].every((field) => typeof item[field] === 'string')
+    && (item.type === undefined || typeof item.type === 'string');
+  const isPullRequest = (pr) => pr && typeof pr.id === 'number' && typeof pr.commentCount === 'number'
+    && ['title', 'project', 'repository', 'url'].every((field) => typeof pr[field] === 'string');
+  const isError = (err) => err && ['project', 'section', 'message'].every((field) => typeof err[field] === 'string');
+  return data && Array.isArray(data.workItems) && data.workItems.every(isWorkItem)
+    && (data.contextParents === undefined || (Array.isArray(data.contextParents) && data.contextParents.every(isWorkItem)))
+    && Array.isArray(data.pullRequests) && data.pullRequests.every(isPullRequest)
+    && Array.isArray(data.errors) && data.errors.every(isError);
+}
+
+function clearAzureCache() {
+  try {
+    sessionStorage.removeItem(AZURE_CACHE_KEY);
+  } catch (err) {
+    console.warn('Impossible de supprimer le cache Azure DevOps de cet onglet.', err);
+  }
+}
+
+function restoreAzureCache() {
+  if (typeof state.azureConnectionRevision !== 'string') return;
+  try {
+    const raw = sessionStorage.getItem(AZURE_CACHE_KEY);
+    if (!raw) return;
+    const cached = JSON.parse(raw);
+    if (cached.revision !== state.azureConnectionRevision) {
+      clearAzureCache();
+      return;
+    }
+    if (!isCachedDashboard(cached.dashboard)) throw new Error('Données en cache invalides.');
+    updateAzure(cached.dashboard);
+  } catch (err) {
+    console.warn('Impossible de restaurer le cache Azure DevOps de cet onglet.', err);
+    clearAzureCache();
+  }
+}
+
+function saveAzureCache(data) {
+  if (typeof data.azureConnectionRevision !== 'string') return;
+  try {
+    sessionStorage.setItem(AZURE_CACHE_KEY, JSON.stringify({
+      revision: data.azureConnectionRevision,
+      dashboard: data,
+    }));
+  } catch (err) {
+    console.warn('Impossible de conserver le cache Azure DevOps de cet onglet.', err);
+  }
+}
 
 function readJSON(key, fallback) {
   try {
@@ -242,11 +642,15 @@ function writeJSON(key, value) {
 
 async function loadAzure() {
   try {
-    state.azure = await api('/api/azure-devops');
+    const data = await api('/api/azure-devops');
+    return data;
   } catch (err) {
-    state.azure = { workItems: [], pullRequests: [], errors: [{ project: '—', section: 'Connexion', message: err.message }] };
+    throw new Error(`Impossible d'actualiser Azure DevOps : ${err.message}`);
   }
+}
 
+function updateAzure(data) {
+  state.azure = data;
   // Un element est "non vu" s'il est nouveau depuis la derniere fois que
   // cette liste a ete affichee, ou si sa PR a recu de nouveaux commentaires.
   const seenWorkItemIds = new Set(readJSON(SEEN_WORKITEMS_KEY, []));
@@ -264,27 +668,67 @@ async function loadAzure() {
   writeJSON(SEEN_PR_COMMENTS_KEY, nextSeenPrComments);
 }
 
-async function renderOverview({ focus } = {}) {
-  await loadAzure();
+function refreshAzure() {
+  if (azureRequest) return azureRequest;
+  const generation = azureGeneration;
+  const request = loadAzure()
+    .then((data) => {
+      if (generation !== azureGeneration) return;
+      state.azureConnectionRevision = data.azureConnectionRevision;
+      updateAzure(data);
+      saveAzureCache(data);
+      state.azureError = null;
+      state.azureLoadedAt = Date.now();
+    })
+    .catch((err) => {
+      if (generation === azureGeneration) state.azureError = err.message;
+    })
+    .finally(() => {
+      if (azureRequest !== request) return;
+      azureRequest = null;
+      if (state.dashboardVisible) {
+        renderOverview({ focus: state.activeNav === 'overview' ? undefined : state.activeNav, refresh: false });
+      }
+    });
+  azureRequest = request;
+  return request;
+}
+
+function renderOverview({ focus, refresh = true } = {}) {
+  if (refresh && !azureRequest && (!state.azureLoadedAt || Date.now() - state.azureLoadedAt >= AZURE_REFRESH_INTERVAL)) {
+    refreshAzure();
+  }
   const d = state.azure;
 
   const header = h('div', { class: 'page-header' }, [
     h('div', {}, [h('h1', {}, 'Overview'), h('div', { class: 'sub' }, 'fstq.visualstudio.com')]),
+    h('button', { type: 'button', onclick: () => { refreshAzure(); renderOverview({ focus, refresh: false }); } }, 'Actualiser'),
   ]);
 
   const content = h('div', {}, [header]);
+
+  if (azureRequest && !d) content.appendChild(h('p', { class: 'muted', 'aria-live': 'polite' }, 'Chargement Azure DevOps en cours…'));
+  if (state.azureError) content.appendChild(h('p', { class: 'error', role: 'alert' }, state.azureError));
+  if (!d) {
+    renderShell(focus ?? 'overview', content, true);
+    return;
+  }
 
   for (const err of d.errors) {
     content.appendChild(h('p', { class: 'error' }, `${err.project} — ${err.section} : ${err.message}`));
   }
 
-  const attention = d.workItems.filter((i) => ['attention', 'stale'].includes(itemFlag(i.changedDate))).length;
-  const fresh = d.workItems.filter((i) => itemFlag(i.changedDate) === 'new').length;
+  const groups = groupWorkItems(d.workItems, d.contextParents ?? []);
+  const myCourt = groups.filter((group) => isInMyCourt(group.item));
+  const testable = groups.filter((group) => isTestableByAnalyst(group.item)).length;
+  const attention = myCourt.filter((group) => ['attention', 'stale'].includes(itemFlag(group.item.changedDate))).length;
+  const fresh = myCourt.filter((group) => itemFlag(group.item.changedDate) === 'new').length;
 
   const tiles = h('div', { class: 'tiles' }, [
-    h('div', { class: 'tile' }, [h('div', { class: 'n' }, String(d.workItems.length)), h('div', { class: 'l' }, 'Éléments assignés')]),
+    h('div', { class: 'tile' }, [h('div', { class: 'n' }, String(myCourt.length)), h('div', { class: 'l' }, 'Dans ma cour')]),
+    h('div', { class: 'tile' }, [h('div', { class: 'n' }, String(testable)), h('div', { class: 'l' }, 'Testable par l’analyste')]),
     h('div', { class: 'tile' }, [h('div', { class: 'n' }, String(d.pullRequests.length)), h('div', { class: 'l' }, 'Pull requests actives')]),
-    h('div', { class: attention > 0 ? 'tile amber' : 'tile' }, [h('div', { class: 'n' }, String(attention)), h('div', { class: 'l' }, `Besoin d'attention (>${ATTENTION_DAYS} j)`)]),
+    h('div', { class: attention > 0 ? 'tile amber' : 'tile' }, [h('div', { class: 'n' }, String(attention)), h('div', { class: 'l' }, `Sans mise à jour (${ATTENTION_DAYS} j et plus)`)]),
     h('div', { class: 'tile' }, [h('div', { class: 'n' }, String(fresh)), h('div', { class: 'l' }, 'Mis à jour récemment')]),
   ]);
   content.appendChild(tiles);
@@ -292,7 +736,7 @@ async function renderOverview({ focus } = {}) {
   const sections = h('div', { class: 'sections' });
 
   if (!focus || focus === 'workitems') {
-    sections.appendChild(renderWorkItemsSection(d.workItems, focus));
+    sections.appendChild(renderWorkItemsSection(groups, focus));
   }
   if (!focus || focus === 'pullrequests') {
     const prRows = d.pullRequests.map((pr) =>
@@ -316,7 +760,7 @@ async function renderOverview({ focus } = {}) {
   }
 
   content.appendChild(sections);
-  renderShell('overview', content);
+  renderShell(focus ?? 'overview', content, true);
 }
 
 function buildRackBody(rows) {
@@ -344,13 +788,13 @@ function wrapRack(title, rows) {
   return wrap;
 }
 
-function renderWorkItemsSection(items, focus) {
+function renderWorkItemsSection(groups, focus) {
   const wrap = h('div', {});
   wrap.appendChild(h('h2', {}, 'Éléments de travail'));
 
-  const states = Array.from(new Set(items.map((i) => i.state))).sort();
-  if (state.workItemFilter !== 'all' && !states.includes(state.workItemFilter)) {
-    state.workItemFilter = 'all';
+  const states = Array.from(new Set(groups.map((group) => group.item.state))).sort();
+  if (state.workItemFilter !== 'all' && state.workItemFilter !== MY_COURT_FILTER && state.workItemFilter !== ANALYST_FILTER && !states.includes(state.workItemFilter)) {
+    state.workItemFilter = MY_COURT_FILTER;
   }
 
   function chip(value, label, count) {
@@ -362,21 +806,28 @@ function renderWorkItemsSection(items, focus) {
         class: active ? 'filter-chip active' : 'filter-chip',
         onclick: () => {
           state.workItemFilter = value;
-          renderOverview({ focus });
+          renderOverview({ focus, refresh: false });
         },
       },
       `${label} (${count})`,
     );
   }
 
-  const filterRow = h('div', { class: 'filter-row' }, [chip('all', 'Tous', items.length)]);
+  const grouped = (predicate) => groups.filter((group) => predicate(group.item));
+  const filterRow = h('div', { class: 'filter-row' }, [
+    chip(MY_COURT_FILTER, 'Dans ma cour', grouped(isInMyCourt).length),
+    chip(ANALYST_FILTER, 'Testable par l’analyste', grouped(isTestableByAnalyst).length),
+    chip('all', 'Tous', groups.length),
+  ]);
   for (const s of states) {
-    filterRow.appendChild(chip(s, s, items.filter((i) => i.state === s).length));
+    filterRow.appendChild(chip(s, s, grouped((i) => i.state === s).length));
   }
   wrap.appendChild(filterRow);
 
-  const filtered = state.workItemFilter === 'all' ? items : items.filter((i) => i.state === state.workItemFilter);
-  wrap.appendChild(buildRackBody(filtered.map(renderRackRow)));
+  const predicate = state.workItemFilter === MY_COURT_FILTER ? isInMyCourt
+    : state.workItemFilter === ANALYST_FILTER ? isTestableByAnalyst
+    : state.workItemFilter === 'all' ? () => true : (i) => i.state === state.workItemFilter;
+  wrap.appendChild(buildRackBody(grouped(predicate).map(renderWorkItemGroup)));
   return wrap;
 }
 
@@ -435,6 +886,13 @@ async function renderConnections() {
     message.textContent = 'Vérification en cours…';
     try {
       const result = await api('/api/connections/azure-devops', { method: 'POST', body });
+      azureGeneration++;
+      azureRequest = null;
+      state.azure = null;
+      state.azureError = null;
+      state.azureLoadedAt = 0;
+      state.azureConnectionRevision = result.azureConnectionRevision;
+      clearAzureCache();
       token.value = '';
       showMethod(result.method);
       message.textContent = result.method === 'none' ? 'Connexion supprimée du hub.' : 'Connexion vérifiée et enregistrée.';
