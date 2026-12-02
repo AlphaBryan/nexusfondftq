@@ -60,6 +60,7 @@ function app(fetchMock: typeof fetch, session = new Map<string, string>(), stora
   terminalWrite?: (text: string) => void;
   terminalDispose?: () => void;
   openWindow?: (url: string, target: string, features: string) => unknown;
+  portalFetch?: typeof fetch;
 } = {}) {
   const root = new Element('root');
   const scope = readFileSync(new URL('../public/work-items.js', import.meta.url), 'utf8').replace(/^export /gm, '');
@@ -106,7 +107,9 @@ function app(fetchMock: typeof fetch, session = new Map<string, string>(), stora
       writeText: options.writeClipboard ?? (async () => {}),
       ...(options.writeRichClipboard ? { write: options.writeRichClipboard } : {}),
     } },
-    fetch: fetchMock,
+    fetch: (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => String(input).includes('/api/connections/azure-portal')
+      ? options.portalFetch?.(input, init) ?? Promise.resolve(response({ connected: false, subscriptionId: null, subscriptions: [] }))
+      : fetchMock(input, init),
     window: {
       setInterval: options.setInterval ?? (() => 1),
       clearInterval: options.clearInterval ?? (() => {}),
@@ -492,6 +495,41 @@ describe('navigation du tableau de bord', () => {
     expect(storage.get('nexus-fondftq:copilot-terminal')).toBe('true');
     await ui.renderConnections();
     expect(find(ui.root, (element) => element.attributes.type === 'checkbox')?.checked).toBe(true);
+  });
+
+  it('connecte Azure séparément sur clic, suit Microsoft et sélectionne explicitement un abonnement', async () => {
+    const id = '11111111-1111-4111-8111-111111111111';
+    const tenantId = '22222222-2222-4222-8222-222222222222';
+    let result: object = { connected: false, subscriptionId: null, subscriptions: [] };
+    const timers: Array<() => void> = [];
+    const clearInterval = vi.fn();
+    const portalFetch = vi.fn<typeof fetch>(async (input, options) => {
+      if (String(input).endsWith('/login')) result = { ...result, loginFlow: { status: 'running' } };
+      if (String(input).endsWith('/subscription')) {
+        expect(JSON.parse(String(options?.body))).toEqual({ subscriptionId: id });
+        result = { connected: true, subscriptionId: id, subscriptions: [{ id, tenantId, name: 'Démo', account: 'demo@example.invalid' }] };
+      }
+      return response(result);
+    });
+    const ui = app(async (input) => response(String(input).endsWith('/copilot') ? { connected: false } : { method: 'cli' }),
+      undefined, undefined, { portalFetch, clearInterval, setInterval: (run) => { timers.push(run); return timers.length; } });
+    await ui.renderConnections();
+    await vi.waitFor(() => expect(namedButton(ui.root, 'Se connecter à Azure').disabled).toBe(false));
+    expect(portalFetch.mock.calls.some(([, options]) => options?.method === 'POST')).toBe(false);
+    await namedButton(ui.root, 'Se connecter à Azure').listeners.click!();
+    expect(find(ui.root, (element) => element.tag === 'button' && element.textContent === 'Connexion Microsoft en cours…')?.disabled).toBe(true);
+    expect(namedButton(ui.root, 'Annuler la connexion Azure').hidden).toBe(false);
+    result = { connected: true, subscriptionId: null, subscriptions: [{ id, tenantId, name: 'Démo', account: 'demo@example.invalid' }] };
+    timers[0]!();
+    await vi.waitFor(() => expect(find(ui.root, (element) => element.textContent === 'Connecté à Azure · Choisis un abonnement')).toBeDefined());
+    expect(namedButton(ui.root, 'Utiliser cet abonnement').disabled).toBe(true);
+    const select = find(ui.root, (element) => element.attributes['aria-label'] === 'Abonnement Azure')!;
+    select.value = id;
+    select.listeners.change!();
+    await namedButton(ui.root, 'Utiliser cet abonnement').listeners.click!();
+    expect(find(ui.root, (element) => element.textContent === 'Connecté à Azure · Abonnement sélectionné')).toBeDefined();
+    expect(find(ui.root, (element) => element.textContent === `Abonnement : Démo · Compte : demo@example.invalid · Tenant : ${tenantId}`)).toBeDefined();
+    expect(clearInterval).toHaveBeenCalledOnce();
   });
 
   it('retire la confirmation visuelle pendant une reconnexion et rétablit les actions non connectées après échec', async () => {

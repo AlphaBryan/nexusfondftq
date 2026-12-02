@@ -15,6 +15,13 @@ const connection = {
   connectPat: vi.fn(async (_token: string) => undefined),
   disconnect: vi.fn(async () => undefined),
 };
+const portal = {
+  status: vi.fn(async () => ({ connected: false, subscriptionId: null, subscriptions: [] })),
+  login: vi.fn(async () => ({ connected: false, subscriptionId: null, subscriptions: [], loginFlow: { status: 'running' as const } })),
+  cancel: vi.fn(async () => undefined),
+  select: vi.fn(async (_id: string) => ({ connected: true, subscriptionId: _id, subscriptions: [] })),
+  disconnect: vi.fn(async () => ({ connected: false, subscriptionId: null, subscriptions: [] })),
+};
 let server: Server;
 let base: string;
 let calendarDir: string;
@@ -24,7 +31,7 @@ beforeAll(async () => {
   const context: RepoContext = { inGitRepo: false, cwd: process.cwd() };
   calendarDir = await mkdtemp(join(tmpdir(), 'nexus-calendar-api-'));
   const calendar = new CalendarStore(join(calendarDir, 'calendar.json'), () => new Date(2026, 11, 30, 12));
-  server = createServer({ actionsFile, getRepoContext: () => context, sessions: new PtySessionManager(), azureConnection: connection, calendar });
+  server = createServer({ actionsFile, getRepoContext: () => context, sessions: new PtySessionManager(), azureConnection: connection, azurePortal: portal, calendar });
   server.listen(0, '127.0.0.1');
   await new Promise<void>((resolve) => server.once('listening', resolve));
   const address = server.address();
@@ -47,6 +54,27 @@ function statusWithHost(host: string): Promise<number | undefined> {
 }
 
 describe('connexions locales', () => {
+  it('protège les actions Azure Portal et conserve la connexion Azure DevOps indépendante', async () => {
+    const before = await (await fetch(`${base}/api/state`)).json() as { azureConnectionRevision: string };
+    const status = await fetch(`${base}/api/connections/azure-portal`);
+    expect(status.headers.get('cache-control')).toBe('no-store');
+    expect(await status.json()).toMatchObject({ connected: false });
+    for (const action of ['login', 'cancel', 'subscription', 'disconnect']) {
+      const request = (origin: string, json = true) => fetch(`${base}/api/connections/azure-portal/${action}`, {
+        method: 'POST', headers: { Origin: origin, ...(json ? { 'Content-Type': 'application/json' } : {}) },
+        body: JSON.stringify({ subscriptionId: '11111111-1111-4111-8111-111111111111' }),
+      });
+      expect((await request('https://attacker.example')).status).toBe(403);
+      expect((await request(base, false)).status).toBe(403);
+      expect((await request(base)).status).toBe(200);
+    }
+    expect(portal.login).toHaveBeenCalledOnce();
+    expect(portal.cancel).toHaveBeenCalledOnce();
+    expect(portal.select).toHaveBeenCalledWith('11111111-1111-4111-8111-111111111111');
+    const after = await (await fetch(`${base}/api/state`)).json() as { azureConnectionRevision: string };
+    expect(after.azureConnectionRevision).toBe(before.azureConnectionRevision);
+  });
+
   it('ne renvoie que la méthode et interdit les hôtes non locaux', async () => {
     const status = await fetch(`${base}/api/connections/azure-devops`);
     expect(await status.json()).toEqual({ method: 'pat' });

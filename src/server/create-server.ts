@@ -6,6 +6,7 @@ import { PUBLIC_DIR } from '../paths.js';
 import { createApiRouter, type RouteDeps } from './routes.js';
 import { attachWebSocketServer } from './websocket.js';
 import { CopilotService } from '../copilot.js';
+import { AzurePortalConnection } from '../azure-portal.js';
 import { RepositoryAssociations } from '../repository-associations.js';
 import { isLocalHost } from './local-origin.js';
 
@@ -17,6 +18,7 @@ function vendorDir(packageJsonSubpath: string): string {
 
 export function createServer(deps: RouteDeps): Server {
   const copilot = deps.copilot ?? new CopilotService();
+  const azurePortal = deps.azurePortal ?? new AzurePortalConnection();
   const repositories = deps.repositoryAssociations ?? new RepositoryAssociations((prompt, signal) => copilot.associateRepositories(prompt, signal));
   const app = express();
   app.use((req, res, next) => {
@@ -27,7 +29,7 @@ export function createServer(deps: RouteDeps): Server {
     next();
   });
   app.use(express.json());
-  app.use('/api', createApiRouter({ ...deps, copilot, repositoryAssociations: repositories }));
+  app.use('/api', createApiRouter({ ...deps, copilot, azurePortal, repositoryAssociations: repositories }));
 
   // Assets navigateur de xterm.js servis depuis node_modules : pas de CDN,
   // fonctionne hors ligne, pas de duplication de fichiers.
@@ -47,6 +49,11 @@ export function createServer(deps: RouteDeps): Server {
   if (copilot instanceof CopilotService) {
     server.on('close', () => {
       void copilot.stop().catch((error: unknown) => console.error('Arrêt Copilot :', error));
+    });
+  }
+  if (azurePortal instanceof AzurePortalConnection) {
+    server.on('close', () => {
+      void azurePortal.stop().catch((error: unknown) => console.error('Arrêt Azure Portal :', error));
     });
   }
   return server;

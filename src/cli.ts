@@ -8,6 +8,7 @@ import { ACTIONS_FILE_PATH } from './paths.js';
 import { PtySessionManager } from './server/pty-session-manager.js';
 import { createServer } from './server/create-server.js';
 import { CopilotService } from './copilot.js';
+import { AzurePortalConnection } from './azure-portal.js';
 import { RepositoryAssociations } from './repository-associations.js';
 
 interface ParsedArgs {
@@ -76,6 +77,7 @@ async function runServer(cwd: string, shouldOpenBrowser: boolean, port = 6144): 
   const repoContext = await buildRepoContext(cwd, actionsFile.stacks);
   const sessions = new PtySessionManager();
   const copilot = new CopilotService();
+  const azurePortal = new AzurePortalConnection();
   const repositoryAssociations = new RepositoryAssociations((prompt, signal) => copilot.associateRepositories(prompt, signal));
 
   const server = createServer({
@@ -83,6 +85,7 @@ async function runServer(cwd: string, shouldOpenBrowser: boolean, port = 6144): 
     getRepoContext: () => repoContext,
     sessions,
     copilot,
+    azurePortal,
     repositoryAssociations,
   });
 
@@ -114,7 +117,7 @@ async function runServer(cwd: string, shouldOpenBrowser: boolean, port = 6144): 
     stopping = true;
     sessions.killAll();
     try {
-      await Promise.all([repositoryAssociations.stop(), copilot.stop()]);
+      await Promise.all([repositoryAssociations.stop(), copilot.stop(), azurePortal.stop()]);
     } catch (error) {
       console.error('Arrêt Copilot :', error);
       process.exitCode = 1;

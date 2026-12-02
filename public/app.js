@@ -1845,10 +1845,12 @@ async function renderConnections() {
   card.appendChild(h('p', { class: 'muted' }, 'La déconnexion retire le jeton du hub, sans déconnecter Azure CLI des autres outils.'));
 
   const copilotConnection = renderCopilotConnection();
-  content.appendChild(h('div', { class: 'connections-grid' }, [card, copilotConnection.card]));
+  const portalConnection = renderAzurePortalConnection();
+  content.appendChild(h('div', { class: 'connections-grid' }, [card, copilotConnection.card, portalConnection.card]));
   renderShell('connexions', content);
-  disposeCopilotView = copilotConnection.dispose;
+  disposeCopilotView = () => { copilotConnection.dispose(); portalConnection.dispose(); };
   void copilotConnection.verify();
+  void portalConnection.verify();
 
   for (const button of [cliButton, patButton, disconnectButton]) button.disabled = true;
 
@@ -1913,6 +1915,111 @@ async function renderConnections() {
   } finally {
     for (const button of [cliButton, patButton, disconnectButton]) button.disabled = false;
   }
+}
+
+function renderAzurePortalConnection() {
+  let disposed = false;
+  let busy = null;
+  let polling = null;
+  let current = null;
+  const status = h('p', { class: 'muted', role: 'status', 'aria-live': 'polite' }, 'Vérification d’Azure Portal…');
+  const login = h('button', { type: 'button' }, 'Se connecter à Azure');
+  const check = h('button', { type: 'button' }, 'Actualiser Azure');
+  const cancel = h('button', { type: 'button' }, 'Annuler la connexion Azure');
+  const disconnect = h('button', { type: 'button' }, 'Déconnecter Azure du hub');
+  const subscriptions = h('select', { 'aria-label': 'Abonnement Azure' });
+  const apply = h('button', { type: 'button' }, 'Utiliser cet abonnement');
+  const identity = h('p', { class: 'muted' });
+  const controls = [[login, 'login'], [check, 'verify'], [cancel, 'cancel'], [disconnect, 'disconnect'], [apply, 'subscription']];
+  const selection = h('div', { class: 'action-form' }, [
+    h('label', {}, ['Abonnement Azure', subscriptions]), apply, identity,
+  ]);
+  selection.hidden = true;
+  cancel.hidden = true;
+  disconnect.hidden = true;
+  const card = h('div', { class: 'card copilot-connection azure-portal-connection' }, [
+    h('h3', {}, 'Azure Portal'),
+    h('p', { class: 'muted' }, 'Connexion Microsoft séparée, gérée par Azure CLI dans un profil propre au hub. Azure DevOps et tes autres outils ne changent pas de compte.'),
+    status, h('div', { class: 'row' }, [login, check, cancel, disconnect]), selection,
+    h('p', { class: 'muted' }, 'Se connecter ouvre l’authentification Microsoft dans ton navigateur. Aucune clé ni aucun jeton à coller ici. Azure CLI doit être installé.'),
+    h('p', { class: 'muted' }, 'Préparation des futures lectures Azure : aucun outil Azure n’est encore transmis à Copilot. La connexion n’ajoute aucun droit RBAC et ne réduit pas les droits de ton compte. Les accès Copilot devront être limités à la lecture lors de leur ajout.'),
+  ]);
+  function stopPolling() {
+    if (polling !== null) window.clearInterval(polling);
+    polling = null;
+  }
+  function buttons() {
+    const running = current?.loginFlow?.status === 'running';
+    for (const [button, action] of controls) {
+      button.disabled = !!busy;
+      button.setAttribute('aria-busy', String(busy === action));
+    }
+    login.disabled = !!busy || running;
+    login.textContent = busy === 'login' || running ? 'Connexion Microsoft en cours…' : current?.connected ? 'Se reconnecter à Azure' : 'Se connecter à Azure';
+    login.setAttribute('aria-busy', String(busy === 'login' || running));
+    check.textContent = busy === 'verify' ? 'Vérification Azure…' : 'Actualiser Azure';
+    cancel.hidden = !running;
+    cancel.textContent = busy === 'cancel' ? 'Annulation…' : 'Annuler la connexion Azure';
+    disconnect.hidden = !current?.connected;
+    disconnect.textContent = busy === 'disconnect' ? 'Déconnexion…' : 'Déconnecter Azure du hub';
+    subscriptions.disabled = !!busy || !current?.connected;
+    apply.disabled = !!busy || !subscriptions.value || subscriptions.value === current?.subscriptionId;
+    apply.textContent = busy === 'subscription' ? 'Vérification de l’abonnement…' : 'Utiliser cet abonnement';
+  }
+  function show(result) {
+    current = result;
+    const running = result.loginFlow?.status === 'running';
+    status.innerHTML = '';
+    status.className = 'muted';
+    if (result.connected) {
+      status.className = 'copilot-connection-status';
+      const label = h('strong');
+      label.textContent = result.subscriptionId ? 'Connecté à Azure · Abonnement sélectionné' : 'Connecté à Azure · Choisis un abonnement';
+      status.appendChild(label);
+      status.appendChild(h('span', { class: 'copilot-connection-check', 'aria-hidden': 'true' }, icon('check', { size: 20 })));
+    } else {
+      status.textContent = running ? 'Termine la connexion dans la fenêtre Microsoft. Le hub attend sa confirmation…'
+        : result.loginFlow?.status === 'failed' ? result.loginFlow.error : 'Azure Portal n’est pas connecté.';
+      if (result.loginFlow?.status === 'failed') status.className = 'error';
+    }
+    selection.hidden = !result.connected;
+    subscriptions.innerHTML = '';
+    subscriptions.appendChild(h('option', { value: '' }, 'Choisir un abonnement'));
+    for (const item of result.subscriptions) {
+      subscriptions.appendChild(h('option', { value: item.id }, `${item.name} · ${item.tenantId}`));
+    }
+    subscriptions.value = result.subscriptionId ?? '';
+    const selected = result.subscriptions.find((item) => item.id === result.subscriptionId);
+    identity.textContent = selected ? `Abonnement : ${selected.name} · Compte : ${selected.account} · Tenant : ${selected.tenantId}` : '';
+    if (running && polling === null) polling = window.setInterval(() => request('verify'), 2000);
+    if (!running) stopPolling();
+    buttons();
+  }
+  async function request(action) {
+    if (busy || disposed) return;
+    busy = action;
+    buttons();
+    try {
+      const result = await api(`/api/connections/azure-portal${action === 'verify' ? '' : `/${action}`}`,
+        action === 'verify' ? {} : { method: 'POST', body: action === 'subscription' ? { subscriptionId: subscriptions.value } : {} });
+      if (!disposed) show(result);
+    } catch (error) {
+      if (disposed) return;
+      status.className = 'error';
+      status.innerHTML = '';
+      status.textContent = error.message;
+      stopPolling();
+    } finally {
+      busy = null;
+      if (!disposed) buttons();
+    }
+  }
+  subscriptions.addEventListener('change', buttons);
+  for (const [button, action] of controls) {
+    button.addEventListener('click', () => request(action));
+  }
+  for (const button of [login, check]) button.disabled = true;
+  return { card, verify: () => request('verify'), dispose: () => { disposed = true; stopPolling(); } };
 }
 
 function renderCopilotConnection() {

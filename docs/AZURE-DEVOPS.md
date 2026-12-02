@@ -60,6 +60,16 @@ Les images jointes aux tâches et les images `/.attachments/` des wikis sont cha
 
 Le contexte structuré est disponible via `GET /api/azure-devops/workitems/:id/analysis` : `sources` contient les champs HTML, les liens, images et leur provenance ; `wikis` contient le Markdown original, le rendu HTML, les images et les tâches sources ; `warnings` indique les résultats incomplets. Il n'est pas conservé dans le cache du tableau de bord, ni écrit sur disque par le hub. **Consulter ou précharger une analyse ne lance pas Copilot.**
 
+## Azure Portal : connexion séparée
+
+Dans **Connexions**, la carte **Azure Portal** prépare une connexion Azure pour de futures lectures par Copilot. Installer Azure CLI, cliquer sur **Se connecter à Azure**, puis terminer l'authentification Microsoft dans le navigateur. Les exigences MFA et les politiques d'accès de l'organisation restent applicables ; aucun contournement n'est proposé. L'attente est visible, annulable et limitée à dix minutes. Changer de page ne coupe pas la connexion en cours ; revenir aux connexions retrouve son état.
+
+Après connexion, choisir explicitement un abonnement actif puis **Utiliser cet abonnement**. Le hub affiche son tenant et le compte correspondant, vérifie que l'abonnement figure dans la session et qu'Azure CLI peut obtenir une session Azure Resource Manager valide. Aucun abonnement n'est sélectionné automatiquement. **Actualiser Azure** revérifie la session ; une session expirée, un abonnement retiré, une erreur Microsoft ou une CLI absente sont signalés.
+
+Toutes les commandes utilisent un profil Azure CLI propre au hub : `~/.nexus-fondftq/azure-portal/cli`. Une reconnexion remplace les comptes de ce profil uniquement. Le compte Azure DevOps, le profil global Azure CLI et son abonnement par défaut ne sont pas modifiés. Les identifiants sont gérés par Azure CLI dans ce profil ; le hub ne stocke dans `connection.json` que l'activation et l'identifiant de l'abonnement choisi. Aucun jeton n'est renvoyé au navigateur, enregistré dans les préférences du hub ou fourni à Copilot. **Déconnecter Azure du hub** désactive cette connexion et déconnecte seulement ce profil CLI, pas les autres outils ni la session Microsoft du navigateur.
+
+**Cette étape prépare la connexion, pas encore les outils Copilot.** Les sessions d'estimation et de relecture restent sans outils et ne lisent aucune ressource Azure. Les seules commandes exposées par le serveur servent à la connexion, à la liste des abonnements et à la vérification de session ; aucune commande Azure arbitraire, lecture de secrets ou modification de ressource n'est proposée. La connexion n'ajoute aucun droit RBAC et ne transforme pas un compte contributeur en compte lecteur. Les futurs outils devront imposer la lecture seule côté serveur, dans l'abonnement choisi et dans les limites des droits réels du compte. Les plans de données (par exemple les secrets Key Vault et les données de stockage) ne sont pas activés par cette connexion.
+
 ## Estimation Copilot
 
 Une fois connecté, le compte Copilot apparaît en gras avec une coche verte à droite. Les actions deviennent **Se reconnecter à GitHub** et **Actualiser l'état** ; une reconnexion conserve le même flux de code GitHub.

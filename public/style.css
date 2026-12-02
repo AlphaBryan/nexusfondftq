@@ -838,6 +838,7 @@ p {
   flex: 0 1 140px;
 }
 .calendar-field input,
+.azure-portal-connection select,
 .calendar-field select,
 .calendar-field textarea {
   width: 100%;
@@ -1078,6 +1079,10 @@ pre.command {
 .connections-grid .card {
   min-width: 0;
   max-width: none;
+}
+
+.azure-portal-connection {
+  overflow-wrap: anywhere;
 }
 
 .copilot-setting,

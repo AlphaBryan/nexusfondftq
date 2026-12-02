@@ -4,6 +4,7 @@ import { buildLocalCommand } from '../actions/build-command.js';
 import { resolveAction } from '../actions/resolve.js';
 import { getAzureDashboard, getAzurePullRequestHistory, type AzureDashboard } from '../azure-devops.js';
 import { azureConnection, type AzureConnection } from '../azure-connection.js';
+import { AzurePortalConnection } from '../azure-portal.js';
 import { CalendarError, CalendarStore } from '../calendar.js';
 import { AzureAnalysis, type AnalysisContext } from '../azure-analysis.js';
 import { CopilotService } from '../copilot.js';
@@ -18,6 +19,7 @@ export interface RouteDeps {
   getRepoContext: () => RepoContext;
   sessions: PtySessionManager;
   azureConnection?: Pick<AzureConnection, 'method' | 'connectCli' | 'connectPat' | 'disconnect'>;
+  azurePortal?: Pick<AzurePortalConnection, 'status' | 'login' | 'cancel' | 'select' | 'disconnect'>;
   calendar?: CalendarStore;
   azureAnalysis?: Pick<AzureAnalysis, 'getContext' | 'getImage'>;
   getPullRequestHistory?: typeof getAzurePullRequestHistory;
@@ -44,6 +46,7 @@ function resolveRequestedAction(deps: RouteDeps, id: string, res: Response): Res
 export function createApiRouter(deps: RouteDeps): Router {
   const router = Router();
   const connection = deps.azureConnection ?? azureConnection;
+  const portal = deps.azurePortal ?? new AzurePortalConnection();
   const calendar = deps.calendar ?? new CalendarStore();
   const analysis = deps.azureAnalysis ?? new AzureAnalysis();
   const copilot = deps.copilot ?? new CopilotService();
@@ -287,13 +290,29 @@ export function createApiRouter(deps: RouteDeps): Router {
     }
   });
 
-  router.use(['/connections/copilot', '/copilot'], (req, res, next) => {
+  router.use(['/connections/azure-portal', '/connections/copilot', '/copilot'], (req, res, next) => {
     res.set('Cache-Control', 'no-store');
     if (req.method !== 'GET' && !isLocalJsonRequest(req)) {
       res.status(403).json({ error: 'Requête locale invalide.' });
       return;
     }
     next();
+  });
+
+  router.get('/connections/azure-portal', async (_req, res) => {
+    try { res.json(await portal.status()); }
+    catch (error) { res.status(502).json({ error: toMessage(error) }); }
+  });
+
+  router.post('/connections/azure-portal/:action', async (req, res) => {
+    try {
+      if (req.params.action === 'login') res.json(await portal.login());
+      else if (req.params.action === 'cancel') { await portal.cancel(); res.json(await portal.status()); }
+      else if (req.params.action === 'disconnect') res.json(await portal.disconnect());
+      else if (req.params.action === 'subscription' && req.body && typeof req.body.subscriptionId === 'string') {
+        res.json(await portal.select(req.body.subscriptionId));
+      } else res.status(400).json({ error: 'Action Azure Portal invalide.' });
+    } catch (error) { res.status(502).json({ error: toMessage(error) }); }
   });
 
   router.get('/connections/copilot', async (_req, res) => {
