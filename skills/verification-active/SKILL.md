@@ -30,15 +30,29 @@ Si une permission concerne une opération d'écriture, même principe que
 JWT/de la matrice de sécurité et dis clairement qu'elle n'a pas été testée par appel
 réel.
 
-**Règle n°3 : ne jamais afficher la valeur d'un secret.** Pour vérifier un secret
-Azure Key Vault, interroge seulement ses métadonnées (nom, activation, date de mise
-à jour) — jamais `--query value` ni la valeur elle-même. Le but est de confirmer
-qu'il existe et qu'il est accessible avec les droits courants, pas de le révéler.
+**Règle n°3 : ne jamais afficher la valeur d'un secret ni des identifiants
+trouvés.** Pour vérifier un secret Azure Key Vault, interroge seulement ses
+métadonnées (nom, activation, date de mise à jour) — jamais `--query value` ni la
+valeur elle-même. Le but est de confirmer qu'il existe et qu'il est accessible avec
+les droits courants, pas de le révéler. Même règle pour un mot de passe ou un jeton
+trouvé dans un fichier de config/Postman (section 4) : utilise-le pour le test,
+mais ne l'écris jamais en clair dans le rapport final.
 
 **Règle n°4 : ne jamais deviner.** Même principe que `ddsa-preflight` : avant
 d'affirmer qu'une route, un type de donnée ou un nom de ressource existe, lis le
 vrai code source du microservice concerné sous `C:\Codezone\Fond`, ou appelle
 réellement l'API — jamais une supposition.
+
+**Règle n°5 : un gabarit n'est pas une valeur, et une absence de valeur n'est pas
+une absence d'information.** Les analyses donnent rarement les vraies valeurs en
+clair : le plus souvent un tableau avec des gabarits (`{{nomUtilisateur}}`,
+`{{motDePasse}}`, `{{applicationId}}`, `{{ressource}}`) ou même aucune valeur du
+tout (ex. « Appeler la route ... avec le compte applicatif »). N'utilise **jamais**
+le texte d'un gabarit tel quel dans une commande — ce n'est pas une vraie valeur —
+et ne classe **jamais** un élément `untestable` juste parce que la valeur n'est pas
+écrite en toutes lettres dans l'analyse : c'est le signal qu'il faut la chercher
+dans le dépôt (voir section 4). Ce n'est un manque d'information réel que si cette
+recherche n'a vraiment rien donné.
 
 ## 1. Repérer ce qui est testable dans l'analyse fournie
 
@@ -49,7 +63,9 @@ liens) :
   coffre)
 - Toute mention d'identifiants (BaseAddress, IdentifiantApplication,
   NomUtilisateur, MotDePasse, Ocp-Apim-Subscription-Key) permettant d'obtenir un
-  jeton
+  jeton — qu'ils soient littéraux, donnés comme gabarit (`{{...}}`) ou simplement
+  implicites (« le compte applicatif ») : les trois cas sont testables, voir
+  section 4
 - Un tableau de mapping M-Files (alias `PD.`/`CL.`/`VL.`/`OT.`/`WF.`/`WFS.`/`ST.`),
   si l'analyse touche M-Files/GED
 
@@ -83,10 +99,32 @@ az keyvault secret show --vault-name <coffre> --name <secret> --query "{name:nam
 
 ## 4. Jeton applicatif et appels API internes
 
-Si BaseAddress/IdentifiantApplication/NomUtilisateur/MotDePasse/
-Ocp-Apim-Subscription-Key sont fournis dans l'analyse ou le contexte du dépôt
-courant (`Configurations/configuration.*.json`, `Source/parameters.json` sous le
-dépôt concerné) :
+### 4.1 Résoudre les vraies valeurs (BaseAddress/IdentifiantApplication/NomUtilisateur/MotDePasse/Ocp-Apim-Subscription-Key)
+
+Rarement données en clair dans l'analyse : le plus souvent des gabarits
+(`{{nomUtilisateur}}`...) ou aucune valeur, juste une mention du « compte
+applicatif ». Avant de conclure que c'est non testable, fouille le dépôt de la
+solution/du microservice concerné (sous `C:\Codezone\Fond\<nom-du-depot>`), dans cet
+ordre :
+
+1. Environnement Postman : cherche `**/*.postman_environment.json` (souvent sous
+   `Tests/Postman/` ou `Source/Tests/Postman/`) et grep les clés qui correspondent
+   aux gabarits (`nomUtilisateur`, `motDePasse`, `applicationId`, `ressource`,
+   `BaseAddress`, `Ocp-Apim-Subscription-Key`...).
+2. Fichiers de configuration du dépôt : `Configurations/configuration.*.json`,
+   `Source/parameters.json`, `appsettings*.json`, `local.settings.json`, ou les
+   paramètres d'une Logic App (`parameters.json`, `connections.json`).
+3. Si une valeur trouvée est elle-même une référence Key Vault
+   (`@Microsoft.KeyVault(...)`) ou ressemble à un nom de secret plutôt qu'à une
+   valeur littérale, vérifie l'existence de ce secret dans le coffre correspondant
+   (même méthode que la section 3) avant de supposer qu'il est déjà résolu.
+4. Seulement si cette recherche n'a vraiment rien donné nulle part, classe
+   l'élément en `untestable` en précisant explicitement où tu as cherché (quels
+   fichiers, quel dépôt) et ce qui manque.
+
+### 4.2 Utiliser les vraies valeurs trouvées
+
+Une fois de vraies valeurs en main (littérales dans l'analyse ou résolues en 4.1) :
 
 1. Obtiens un jeton par `curl -s -X POST {BaseAddress}/v1/{env}/securite/authentification/authentifier ...` — seule exception admise à l'interdiction d'écriture, car c'est une authentification, pas une mutation de données métier.
 2. Décode uniquement la partie payload du JWT (base64url, aucun appel réseau) pour
