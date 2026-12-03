@@ -489,6 +489,16 @@ p {
   color: var(--text-dim);
   font-size: var(--text-xs);
 }
+.repository-source.error {
+  color: var(--red);
+}
+.repository-action {
+  align-self: flex-start;
+}
+.repository-action:disabled {
+  opacity: 0.5;
+  cursor: progress;
+}
 .has-repositories .work-item-title-label {
   white-space: normal;
   overflow-wrap: anywhere;

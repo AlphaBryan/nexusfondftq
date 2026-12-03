@@ -178,6 +178,27 @@ describe('association des dépôts', () => {
     expect(state.items['1']).toBeUndefined();
   });
 
+  it('enregistre la validation humaine d’un dépôt suggéré, la conserve après redémarrage et permet de l’annuler', async () => {
+    const board = dashboard();
+    const test = service(board);
+    test.associations.start(board, loadHistory);
+    const suggested = (await finished(test.associations)).items['1']!;
+    expect(suggested.matches.map((match) => match.source)).toEqual(['copilot']);
+    await expect(test.associations.confirm(1, ['inconnu'])).rejects.toThrow('Seuls les dépôts proposés');
+    const confirmed = await test.associations.confirm(1, ['alpha']);
+    expect(confirmed.items['1']).toMatchObject({ confirmed: true, matches: [{ repository: { id: 'alpha' }, source: 'user' }] });
+    expect(test.associations.repositoriesFor(1)).toEqual({ repositories: [repositories[0]], confirmed: true });
+
+    const restarted = service(board);
+    restarted.associations.start(board, loadHistory);
+    expect((await finished(restarted.associations)).items['1']).toMatchObject({ confirmed: true, matches: [{ source: 'user' }] });
+
+    const undone = await restarted.associations.confirm(1, null);
+    expect(undone.items['1']).toEqual({ matches: suggested.matches, reason: suggested.reason });
+    expect((await restarted.associations.confirm(1, [])).items['1']).toMatchObject({ confirmed: true, matches: [] });
+    expect(restarted.associations.repositoriesFor(1)).toEqual({ repositories: [], confirmed: true });
+  });
+
   it('ne transforme pas une confiance faible en dépôt confirmé et met aussi cette incertitude en cache', async () => {
     const board = dashboard();
     const test = service(board, vi.fn(async () => JSON.stringify({

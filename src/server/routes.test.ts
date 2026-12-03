@@ -4,7 +4,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import type { ActionsFile } from '../actions/types.js';
 import type { RepoContext } from '../context/types.js';
 import type { AnalysisContext } from '../azure-analysis.js';
-import type { CopilotJob, CopilotJobKind } from '../copilot.js';
+import type { CopilotJob, CopilotJobKind, VerificationSetup } from '../copilot.js';
 import type { RepositoryAssociations } from '../repository-associations.js';
 import { PtySessionManager } from './pty-session-manager.js';
 import { createApiRouter } from './routes.js';
@@ -99,10 +99,27 @@ const copilot = {
   })),
   cancelLogin: vi.fn(async () => {}),
   get: vi.fn<(_id: number, _kind?: CopilotJobKind) => CopilotJob | null>(() => null),
-  start: vi.fn((_id: number, _load: () => Promise<AnalysisContext>, _kind?: CopilotJobKind) => copilotJob),
+  start: vi.fn((_id: number, _load: () => Promise<AnalysisContext>, _kind?: CopilotJobKind, _setup?: () => Promise<VerificationSetup>) => copilotJob),
   cancel: vi.fn(async (_id: number, _kind?: CopilotJobKind) => ({ ...copilotJob, status: 'cancelled' as const })),
   clear: vi.fn(async () => {}),
   associateRepositories: vi.fn(async (_prompt: string, _signal: AbortSignal) => '{"items":[]}'),
+};
+const verificationRepositories = { repositories: [{ id: 'r1', name: 'az-la-demo', project: 'Projet', url: 'https://fstq.visualstudio.com/Projet/_git/r1' }], confirmed: true };
+const portalAccess = { connected: true as const, env: { AZURE_CONFIG_DIR: 'demo' }, account: 'demo@fondsdev.com', subscriptionId: 'sub', subscriptionName: 'DEV' };
+const portal = {
+  status: vi.fn(async () => ({ connected: true, subscriptionId: null, subscriptions: [] })),
+  login: vi.fn(async () => ({ connected: false, subscriptionId: null, subscriptions: [] })),
+  cancel: vi.fn(async () => undefined),
+  select: vi.fn(async (_id: string) => ({ connected: true, subscriptionId: _id, subscriptions: [] })),
+  disconnect: vi.fn(async () => ({ connected: false, subscriptionId: null, subscriptions: [] })),
+  cliAccess: vi.fn(async () => portalAccess),
+};
+const baseRepositories = {
+  get: vi.fn(() => ({ status: 'idle' as const, total: 0, processed: 0, copilotCalls: 0, cacheHits: 0, items: {}, warnings: [] })),
+  start: vi.fn<RepositoryAssociations['start']>(),
+  clear: vi.fn(async () => {}),
+  confirm: vi.fn<RepositoryAssociations['confirm']>(),
+  repositoriesFor: vi.fn<RepositoryAssociations['repositoriesFor']>(() => verificationRepositories),
 };
 
 beforeAll(async () => {
@@ -119,7 +136,7 @@ beforeAll(async () => {
 
   const app = express();
   app.use(express.json());
-  app.use('/api', createApiRouter({ actionsFile, getRepoContext: () => repoContext, sessions, azureAnalysis: analysis, azureConnection: connection, getPullRequestHistory, copilot }));
+  app.use('/api', createApiRouter({ actionsFile, getRepoContext: () => repoContext, sessions, azureAnalysis: analysis, azureConnection: connection, getPullRequestHistory, copilot, azurePortal: portal, repositoryAssociations: baseRepositories }));
 
   server = app.listen(0, '127.0.0.1');
   await new Promise<void>((resolve) => server.once('listening', resolve));
@@ -140,6 +157,8 @@ describe('GET /api/state', () => {
       get: vi.fn(() => state),
       start: vi.fn<RepositoryAssociations['start']>(() => state),
       clear: vi.fn(async () => {}),
+      confirm: vi.fn<RepositoryAssociations['confirm']>(async () => state),
+      repositoriesFor: vi.fn<RepositoryAssociations['repositoriesFor']>(() => null),
     };
     const app = express();
     app.use(express.json());
@@ -173,6 +192,18 @@ describe('GET /api/state', () => {
       });
       expect(repositories.clear).toHaveBeenCalledOnce();
       expect((await post({})).status).toBe(409);
+      const confirm = (id: string, body: object) => fetch(`${url}/api/azure-devops/repositories/${id}/confirmation`, {
+        method: 'POST', headers: { Origin: url, 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+      });
+      expect((await confirm('42', { repositoryIds: ['repo-a'] })).status).toBe(200);
+      expect(repositories.confirm).toHaveBeenLastCalledWith(42, ['repo-a']);
+      expect((await confirm('42', { repositoryIds: null })).status).toBe(200);
+      expect(repositories.confirm).toHaveBeenLastCalledWith(42, null);
+      for (const [id, body] of [['0', { repositoryIds: [] }], ['42', { repositoryIds: 'repo-a' }], ['42', { repositoryIds: [], extra: 1 }]] as const) {
+        expect((await confirm(id, body)).status).toBe(400);
+      }
+      repositories.confirm.mockRejectedValueOnce(new Error('Seuls les dépôts proposés pour cette tâche peuvent être validés.'));
+      expect((await confirm('42', { repositoryIds: ['autre'] })).status).toBe(409);
     } finally { await new Promise<void>((resolve, reject) => local.close((error) => error ? reject(error) : resolve())); }
   });
 
@@ -462,9 +493,11 @@ describe('Copilot local', () => {
       body: JSON.stringify({ prompt: 'Ne doit pas être transmis' }),
     });
     expect(launched.status).toBe(202);
-    const [id, load, kind] = copilot.start.mock.calls.at(-1)!;
+    const [id, load, kind, setup] = copilot.start.mock.calls.at(-1)!;
     expect([id, kind]).toEqual([96, 'verification']);
     expect(await load()).toEqual(analysisContext);
+    expect(await setup!()).toEqual({ repositories: verificationRepositories, azure: portalAccess });
+    expect(baseRepositories.repositoriesFor).toHaveBeenLastCalledWith(96);
     copilot.get.mockReturnValueOnce(job);
     expect(await (await fetch(`${baseUrl}/api/copilot/workitems/96/verification`)).json()).toEqual({ job });
     expect(copilot.get).toHaveBeenLastCalledWith(96, 'verification');

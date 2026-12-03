@@ -47,7 +47,7 @@ vi.mock('@microsoft/copilot-sdk', () => ({
   RuntimeConnection: { forSpawnedStdio: (options: object) => ({ kind: 'spawned-stdio', ...options }) },
   ToolSet: class {
     private readonly names: string[] = [];
-    addBuiltIn(name: string) { this.names.push(name); return this; }
+    addBuiltIn(name: string | readonly string[]) { this.names.push(...(typeof name === 'string' ? [name] : name)); return this; }
     toArray() { return [...this.names]; }
   },
 }));
@@ -329,11 +329,26 @@ describe('Copilot', () => {
     sdk.session.sendAndWait.mockResolvedValueOnce({ data: { content: JSON.stringify({
       summary: 'Un secret est introuvable.', confirmed: [], denied: ['Secret absent du coffre.'], untestable: [], limitations: 'az non testé ici.',
     }) } });
-    service.start(42, async () => context, 'verification');
+    sdk.session.on.mockImplementation((type, handler) => {
+      if (type === 'tool.execution_start') (handler as () => void)();
+    });
+    service.start(42, async () => context, 'verification', async () => ({
+      repositories: { repositories: [{ id: 'r1', name: 'az-la-demo', project: 'Projet', url: 'https://fstq.visualstudio.com/Projet/_git/r1' }], confirmed: true },
+      azure: { connected: true, env: { AZURE_CONFIG_DIR: 'C:\\demo\\cli' }, account: 'demo@fondsdev.com', subscriptionId: 'sub-id', subscriptionName: 'DEV' },
+    }));
     await vi.waitFor(() => expect(service.get(42, 'verification')?.finishedAt).toBeDefined());
     const options = sdk.createSession.mock.calls[0]![0];
     expect(options.workingDirectory).toBe(FOND_WORKSPACE_ROOT);
+    // Sous Windows le shell intégré est « powershell » : demander « bash » laissait la session sans outil.
     expect(options.tools).toMatchObject({ manageScheduleEnabled: false });
+    expect((options.tools!.availableTools as unknown as { toArray(): string[] }).toArray())
+      .toEqual([process.platform === 'win32' ? 'powershell' : 'bash', 'view', 'grep', 'glob']);
+    expect(sdk.clientOptions.mock.calls[0]![0].runtime).toMatchObject({ env: expect.objectContaining({ AZURE_CONFIG_DIR: 'C:\\demo\\cli' }) });
+    const prompt = sdk.session.sendAndWait.mock.calls[0]![0].prompt;
+    expect(prompt).toContain('"status":"confirmed-by-user"');
+    expect(prompt).toContain('"name":"az-la-demo"');
+    expect(prompt).toContain('"subscriptionId":"sub-id"');
+    expect(prompt).toContain('"text":"filtre optionnel"');
     expect(options.systemMessage).toMatchObject({ content: expect.stringContaining('# Vérification active des accès réels') });
     expect(options.permissions!.onRequest!({ kind: 'write', intention: 'x', fileName: 'x', diff: '', canOfferSessionApproval: false }, { sessionId: 'test' }))
       .toMatchObject({ kind: 'reject' });
@@ -345,6 +360,19 @@ describe('Copilot', () => {
     expect(service.get(42, 'verification')).toMatchObject({
       status: 'completed', verification: { summary: 'Un secret est introuvable.', confirmedCount: 0, deniedCount: 1, untestableCount: 0 },
     });
+    expect(service.get(42, 'verification')?.output).not.toContain('aucune commande n’a réellement été exécutée');
+  });
+
+  it('signale une vérification active terminée sans aucune commande exécutée et masque les secrets rapportés', async () => {
+    sdk.session.sendAndWait.mockResolvedValueOnce({ data: { content: JSON.stringify({
+      summary: 'Rien testé.', confirmed: ['Appel avec Authorization: Bearer abc.def-123 réussi.'], denied: [], untestable: [], limitations: 'Aucune.',
+    }) } });
+    service.start(42, async () => context, 'verification');
+    await vi.waitFor(() => expect(service.get(42, 'verification')?.finishedAt).toBeDefined());
+    const job = service.get(42, 'verification')!;
+    expect(job.output).toContain('aucune commande n’a réellement été exécutée');
+    expect(job.output).not.toContain('abc.def-123');
+    expect(job.log).toContain('Azure CLI : Session Azure du hub non transmise.');
   });
 
   it.each([

@@ -19,12 +19,12 @@ export interface RouteDeps {
   getRepoContext: () => RepoContext;
   sessions: PtySessionManager;
   azureConnection?: Pick<AzureConnection, 'method' | 'status' | 'connectCli' | 'connectPat' | 'disconnect'>;
-  azurePortal?: Pick<AzurePortalConnection, 'status' | 'login' | 'cancel' | 'select' | 'disconnect'>;
+  azurePortal?: Pick<AzurePortalConnection, 'status' | 'login' | 'cancel' | 'select' | 'disconnect' | 'cliAccess'>;
   calendar?: CalendarStore;
   azureAnalysis?: Pick<AzureAnalysis, 'getContext' | 'getImage'>;
   getPullRequestHistory?: typeof getAzurePullRequestHistory;
   getDashboard?: typeof getAzureDashboard;
-  repositoryAssociations?: Pick<RepositoryAssociations, 'get' | 'start' | 'clear'>;
+  repositoryAssociations?: Pick<RepositoryAssociations, 'get' | 'start' | 'clear' | 'confirm' | 'repositoriesFor'>;
   copilot?: Pick<CopilotService, 'connectionStatus' | 'login' | 'cancelLogin' | 'get' | 'start' | 'cancel' | 'clear' | 'associateRepositories'>;
 }
 
@@ -155,6 +155,28 @@ export function createApiRouter(deps: RouteDeps): Router {
         ...repositories.start(latestDashboard, () => loadHistory(), 'retry' in body && body.retry === true),
         azureConnectionRevision,
       });
+    } catch (error) {
+      res.status(409).json({ error: toMessage(error) });
+    }
+  });
+
+  router.post('/azure-devops/repositories/:id/confirmation', async (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    if (!isLocalJsonRequest(req)) {
+      res.status(403).json({ error: 'Requête locale invalide.' });
+      return;
+    }
+    const id = Number(req.params.id);
+    const body: unknown = req.body;
+    const repositoryIds = body && typeof body === 'object' && !Array.isArray(body) && 'repositoryIds' in body ? body.repositoryIds : undefined;
+    if (!/^[1-9]\d*$/.test(req.params.id) || !Number.isSafeInteger(id)
+      || Object.keys(body ?? {}).some((key) => key !== 'repositoryIds')
+      || !(repositoryIds === null || (Array.isArray(repositoryIds) && repositoryIds.length <= 3 && repositoryIds.every((value) => typeof value === 'string')))) {
+      res.status(400).json({ error: 'Validation de dépôt invalide.' });
+      return;
+    }
+    try {
+      res.json({ ...(await repositories.confirm(id, repositoryIds as string[] | null)), azureConnectionRevision });
     } catch (error) {
       res.status(409).json({ error: toMessage(error) });
     }
@@ -340,6 +362,23 @@ export function createApiRouter(deps: RouteDeps): Router {
     }
   });
 
+  router.get('/copilot/estimates', (req, res) => {
+    const raw = typeof req.query.ids === 'string' ? req.query.ids : '';
+    const ids = raw.split(',').map(Number);
+    if (!raw || ids.length > 200 || ids.some((id) => !Number.isSafeInteger(id) || id <= 0)) {
+      res.status(400).json({ error: 'Liste de tâches invalide.' });
+      return;
+    }
+    const estimates: Record<string, { minimum: number; maximum: number }> = {};
+    for (const id of new Set(ids)) {
+      const job = copilot.get(id, 'estimation');
+      if (job?.status === 'completed' && job.estimate?.canEstimate) {
+        estimates[id] = { minimum: job.estimate.totalMinimumHours, maximum: job.estimate.totalMaximumHours };
+      }
+    }
+    res.json({ estimates, azureConnectionRevision });
+  });
+
   router.use('/copilot/workitems/:id', (req, res, next) => {
     if (!/^[1-9]\d*$/.test(req.params.id) || !Number.isSafeInteger(Number(req.params.id))) {
       res.status(400).json({ error: 'Numéro d’élément de travail invalide.' });
@@ -358,7 +397,11 @@ export function createApiRouter(deps: RouteDeps): Router {
     router.post(path, (req, res) => {
       const id = Number(req.params.id);
       try {
-        res.status(202).json({ job: copilot.start(id, async () => (await loadAnalysis(id)).context, kind) });
+        const loadContext = async () => (await loadAnalysis(id)).context;
+        const job = kind === 'verification'
+          ? copilot.start(id, loadContext, kind, async () => ({ repositories: repositories.repositoriesFor(id), azure: await portal.cliAccess() }))
+          : copilot.start(id, loadContext, kind);
+        res.status(202).json({ job });
       } catch (error) {
         res.status(409).json({ error: toMessage(error) });
       }

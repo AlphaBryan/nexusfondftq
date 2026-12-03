@@ -18,6 +18,25 @@ export interface AzurePortalStatus {
   loginFlow?: { status: 'running' } | { status: 'failed'; error: string };
 }
 
+/** Session Azure CLI du hub, réutilisable par un autre processus (ex. vérification active Copilot). */
+export type AzurePortalCliAccess =
+  | { connected: true; env: Record<string, string>; account: string; subscriptionId: string; subscriptionName: string }
+  | { connected: false; reason: string };
+
+const accountSchema = z.object({ id: z.string().uuid(), name: z.string().min(1), user: z.object({ name: z.string().min(1) }) });
+
+function cliEnvironment(directory: string): Record<string, string> {
+  return {
+    AZURE_CONFIG_DIR: join(directory, 'cli'),
+    AZURE_CORE_ENABLE_BROKER_ON_WINDOWS: 'false',
+    AZURE_CORE_LOGIN_EXPERIENCE_V2: 'off',
+    AZURE_CORE_COLLECT_TELEMETRY: 'false',
+    AZURE_EXTENSION_USE_DYNAMIC_INSTALL: 'no',
+    AZURE_LOGGING_ENABLE_LOG_FILE: 'false',
+    AZURE_CORE_NO_COLOR: 'true',
+  };
+}
+
 interface LoginAttempt {
   status: 'running' | 'completed' | 'failed';
   error?: string;
@@ -80,14 +99,7 @@ export class AzurePortalConnection {
     try {
       cancellation.throwIfAborted();
       const child = execa('az', args, {
-        env: {
-          AZURE_CONFIG_DIR: join(this.directory, 'cli'),
-          AZURE_CORE_ENABLE_BROKER_ON_WINDOWS: 'false',
-          AZURE_CORE_LOGIN_EXPERIENCE_V2: 'off',
-          AZURE_CORE_COLLECT_TELEMETRY: 'false',
-          AZURE_EXTENSION_USE_DYNAMIC_INSTALL: 'no',
-          AZURE_LOGGING_ENABLE_LOG_FILE: 'false',
-        },
+        env: cliEnvironment(this.directory),
         windowsHide: true, stdin: 'ignore',
       });
       const interrupted = new Promise<never>((_resolve, reject) => {
@@ -173,6 +185,29 @@ export class AzurePortalConnection {
       await this.verifySubscription(settings.subscriptionId);
     }
     return { connected: true, subscriptions, subscriptionId: settings.subscriptionId };
+  }
+
+  /**
+   * Donne l'environnement Azure CLI de la connexion Azure Portal du hub, avec le
+   * compte et l'abonnement réellement actifs, pour qu'un processus enfant (la
+   * vérification active Copilot) utilise la même session sans `az login`.
+   */
+  async cliAccess(): Promise<AzurePortalCliAccess> {
+    if (this.attempt?.status === 'running') return { connected: false, reason: 'Connexion Azure Portal en cours dans le hub.' };
+    let settings: z.infer<typeof settingsSchema>;
+    try { settings = await this.settings(); }
+    catch (error) { return { connected: false, reason: error instanceof Error ? error.message : 'Configuration Azure Portal illisible.' }; }
+    if (!settings.enabled) return { connected: false, reason: 'Azure Portal n’est pas connecté dans le hub (onglet Connexions).' };
+    try {
+      const output = await this.run(['account', 'show', ...(settings.subscriptionId ? ['--subscription', settings.subscriptionId] : []), '--output', 'json']);
+      const account = accountSchema.parse(JSON.parse(output) as unknown);
+      return {
+        connected: true, env: cliEnvironment(this.directory),
+        account: account.user.name, subscriptionId: account.id, subscriptionName: account.name,
+      };
+    } catch (error) {
+      return { connected: false, reason: error instanceof Error ? error.message : 'Session Azure CLI du hub invalide.' };
+    }
   }
 
   async login(): Promise<AzurePortalStatus> {

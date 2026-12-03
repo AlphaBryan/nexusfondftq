@@ -35,6 +35,8 @@ let manualAzureRequest = null;
 let pullRequestHistory = null;
 let repositoryTracking = null;
 let repositoryIndicators = [];
+let timeIndicators = [];
+let estimateTracking = null;
 let greetingEl = null;
 let analysisRequest = 0;
 let disposeCopilotView = null;
@@ -564,11 +566,33 @@ function renderVerificationSummary(verification) {
       ]))),
     ]),
     h('p', { class: 'muted' }, 'Ces résultats viennent de vrais appels (Azure CLI, API internes, lecture des dépôts) ; les éléments non testables n’ont été ni confirmés ni infirmés.'),
-    h('details', { class: 'copilot-summary-details copilot-verification-details' }, [
-      h('summary', {}, [icon('info', { size: 16 }), 'Détails et preuves']),
-      renderAnalysisHtml(verification.detailsHtml, 'https://fstq.visualstudio.com', []),
-    ]),
+    renderVerificationDetails(verification.detailsHtml),
   ]);
+}
+
+function renderVerificationDetails(html) {
+  const source = renderAnalysisHtml(html, 'https://fstq.visualstudio.com', []);
+  const result = h('div', { class: 'verification-findings' });
+  let point = null;
+  for (const element of Array.from(source.children)) {
+    const tag = element.tagName?.toLowerCase();
+    if (tag === 'h2') {
+      point = null;
+      result.appendChild(element);
+    } else if (tag === 'h3') {
+      point = h('details', { class: 'verification-point' });
+      point.appendChild(h('summary', {}, element.textContent));
+      result.appendChild(point);
+    } else if (point && tag === 'p' && point.children.length === 1) {
+      const text = element.textContent.trim();
+      const sentence = text.match(/^.*?[.!?](?=\s|$)/)?.[0] || text;
+      point.children[0].textContent = sentence;
+      point.appendChild(element);
+    } else {
+      (point || result).appendChild(element);
+    }
+  }
+  return result;
 }
 
 function renderCopilotAction(id, kind) {
@@ -1782,7 +1806,7 @@ function requestRepositoryAssociations(tracking, options = {}) {
       || !data.items || typeof data.items !== 'object' || Array.isArray(data.items)
       || !Array.isArray(data.warnings) || !data.warnings.every((warning) => typeof warning === 'string')
       || !Object.values(data.items).every((item) => Array.isArray(item.matches) && typeof item.reason === 'string'
-        && item.matches.every((match) => ['pr', 'description', 'title', 'copilot'].includes(match.source)
+        && item.matches.every((match) => ['pr', 'description', 'title', 'copilot', 'user'].includes(match.source)
           && typeof match.reason === 'string' && typeof match.repository?.name === 'string'
           && /^https:\/\/fstq\.visualstudio\.com\/[^?#]+\/_git\/[^/?#]+$/.test(match.repository.url)))) {
       throw new Error('Réponse d’association invalide. Réessaie la recherche des dépôts.');
@@ -1839,26 +1863,59 @@ function renderRepositoryProgress() {
   ]);
 }
 
+async function confirmRepositoryAssociation(item, repositoryIds) {
+  const tracking = repositoryTracking;
+  if (!tracking || tracking.confirming?.has(item.id)) return;
+  tracking.confirming ??= new Set();
+  tracking.confirming.add(item.id);
+  tracking.confirmError = null;
+  updateRepositoryIndicators();
+  try {
+    const data = await api(`/api/azure-devops/repositories/${item.id}/confirmation`, { method: 'POST', body: { repositoryIds } });
+    if (tracking !== repositoryTracking || data.azureConnectionRevision !== tracking.revision) return;
+    if (tracking.data && data.items?.[item.id]) tracking.data.items[item.id] = data.items[item.id];
+  } catch (error) {
+    if (tracking === repositoryTracking) tracking.confirmError = { id: item.id, message: error.message };
+  } finally {
+    tracking.confirming.delete(item.id);
+    updateRepositoryIndicators();
+  }
+}
+
 function renderRepositoryCell(item) {
   const cell = h('span', { class: 'c-project repository-links', title: item.project });
-  const labels = { pr: 'Confirmé · PR liée', description: 'Dépôt cité', title: 'Suggéré · titre', copilot: 'Suggéré · Copilot' };
+  const labels = { pr: 'Confirmé · PR liée', description: 'Dépôt cité', title: 'Suggéré · titre', copilot: 'Suggéré · Copilot', user: 'Validé par toi' };
   const update = () => {
     cell.innerHTML = '';
     const tracking = repositoryTracking;
     const association = tracking?.data?.items[item.id];
+    const busy = !!tracking?.confirming?.has(item.id);
+    const action = (label, title, repositoryIds) => h('button', {
+      type: 'button', class: 'work-item-toggle repository-action', title, 'aria-label': title,
+      ...(busy ? { disabled: 'true' } : {}),
+      onclick: () => confirmRepositoryAssociation(item, repositoryIds),
+    }, label);
     if (association?.matches.length) {
+      const suggested = !association.confirmed && association.matches.some((match) => ['title', 'copilot'].includes(match.source));
       for (const match of association.matches) {
         cell.appendChild(h('span', { class: 'repository-match', title: match.reason }, [
           h('a', { href: match.repository.url, target: '_blank', rel: 'noopener noreferrer' }, match.repository.name),
           h('span', { class: 'repository-source' }, labels[match.source]),
+          ...(suggested && ['title', 'copilot'].includes(match.source)
+            ? [action('✓ C’est le bon', `Valider ${match.repository.name} comme dépôt de #${item.id}`, [match.repository.id])]
+            : []),
         ]));
       }
+      if (suggested) cell.appendChild(action('Aucun de ceux-ci', `Aucun dépôt suggéré ne correspond à #${item.id}`, []));
     } else {
       const error = tracking?.error || tracking?.data?.status === 'failed';
       cell.appendChild(h('span', { class: 'repository-source', title: association?.reason || '' },
-        association ? 'À déterminer' : !tracking?.scope.has(item.id) ? 'Hors périmètre'
+        association?.confirmed ? 'Aucun dépôt (validé par toi)'
+          : association ? 'À déterminer' : !tracking?.scope.has(item.id) ? 'Hors périmètre'
           : error ? 'Non analysé' : 'Recherche…'));
     }
+    if (association?.confirmed) cell.appendChild(action('Annuler la validation', `Revenir à la suggestion automatique pour #${item.id}`, null));
+    if (tracking?.confirmError?.id === item.id) cell.appendChild(h('span', { class: 'repository-source error', role: 'alert' }, tracking.confirmError.message));
   };
   repositoryIndicators.push(update);
   update();

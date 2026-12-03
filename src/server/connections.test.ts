@@ -22,6 +22,7 @@ const portal = {
   cancel: vi.fn(async () => undefined),
   select: vi.fn(async (_id: string) => ({ connected: true, subscriptionId: _id, subscriptions: [] })),
   disconnect: vi.fn(async () => ({ connected: false, subscriptionId: null, subscriptions: [] })),
+  cliAccess: vi.fn(async () => ({ connected: false as const, reason: 'Non connecté.' })),
 };
 let server: Server;
 let base: string;

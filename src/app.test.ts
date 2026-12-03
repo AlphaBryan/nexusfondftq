@@ -258,6 +258,35 @@ describe('navigation du tableau de bord', () => {
     expect(find(ui.root, (element) => element.className === 'c-project repository-links')).toBeUndefined();
   });
 
+  it('valide un dépôt suggéré d’un clic, l’enregistre côté serveur et permet d’annuler', async () => {
+    const repository = { id: 'alpha', name: 'depot-fictif', url: 'https://fstq.visualstudio.com/Code/_git/alpha' };
+    const suggested = { reason: 'Titre proche.', matches: [{ repository, source: 'copilot', reason: 'Titre proche.' }] };
+    const confirmed = { reason: 'Titre proche.', confirmed: true, matches: [{ repository, source: 'user', reason: 'Dépôt validé manuellement.' }] };
+    const state = (item: object) => ({
+      status: 'completed', total: 1, processed: 1, copilotCalls: 1, cacheHits: 0, warnings: [], azureConnectionRevision: null, items: { 1: item },
+    });
+    const fetchMock = vi.fn<typeof fetch>(async (input, options) => {
+      if (String(input).endsWith('/confirmation')) {
+        return response(state(JSON.parse(String(options?.body)).repositoryIds === null ? suggested : confirmed));
+      }
+      return response(state(suggested));
+    });
+    const ui = app(fetchMock);
+    ui.state.azure = { ...dashboard, accountKey: 'synthetic', contextParents: [] };
+    ui.renderOverview({ focus: 'workitems', refresh: false });
+    await vi.waitFor(() => expect(namedButton(ui.root, '✓ C’est le bon')).toBeDefined());
+    expect(namedButton(ui.root, 'Aucun de ceux-ci')).toBeDefined();
+    await namedButton(ui.root, '✓ C’est le bon').listeners.click!();
+    const call = fetchMock.mock.calls.find(([input]) => String(input) === '/api/azure-devops/repositories/1/confirmation')!;
+    expect(call[1]?.method).toBe('POST');
+    expect(JSON.parse(String(call[1]?.body))).toEqual({ repositoryIds: ['alpha'] });
+    await vi.waitFor(() => expect(find(ui.root, (element) => element.textContent === 'Validé par toi')).toBeDefined());
+    expect(namedButton(ui.root, '✓ C’est le bon')).toBeUndefined();
+    await namedButton(ui.root, 'Annuler la validation').listeners.click!();
+    expect(JSON.parse(String(fetchMock.mock.calls.at(-1)![1]?.body))).toEqual({ repositoryIds: null });
+    await vi.waitFor(() => expect(namedButton(ui.root, '✓ C’est le bon')).toBeDefined());
+  });
+
   it('affiche les erreurs d’association et propose une reprise sans accepter un lien de dépôt étranger', async () => {
     const ui = app(async () => response({
       status: 'completed', total: 1, processed: 1, copilotCalls: 1, cacheHits: 0, warnings: [], azureConnectionRevision: null,

@@ -21,15 +21,21 @@ const repositorySchema = z.object({ id: z.string(), name: z.string(), project: z
 export type Repository = z.infer<typeof repositorySchema>;
 const matchSchema = z.object({
   repository: repositorySchema,
-  source: z.enum(['pr', 'description', 'title', 'copilot']),
+  source: z.enum(['pr', 'description', 'title', 'copilot', 'user']),
   reason: z.string(),
 });
 export type RepositoryMatch = z.infer<typeof matchSchema>;
 const associationSchema = z.object({
   matches: z.array(matchSchema),
   reason: z.string(),
+  // Validation humaine : `matches` devient la liste retenue par l'utilisateur
+  // (vide = aucun des dépôts suggérés) et `suggestions` garde la proposition
+  // automatique pour pouvoir annuler.
+  confirmed: z.boolean().optional(),
+  suggestions: z.array(matchSchema).optional(),
 });
 type Association = z.infer<typeof associationSchema>;
+const confirmationSchema = z.object({ repositories: z.array(repositorySchema), confirmedAt: z.string() }).strict();
 
 export interface RepositoryContext {
   repositories: Repository[];
@@ -231,6 +237,7 @@ export class RepositoryAssociations {
   private controller: AbortController | null = null;
   private done: Promise<void> = Promise.resolve();
   private key = '';
+  private account: string | undefined;
   private loadedAt = 0;
   private stopped = false;
 
@@ -245,6 +252,68 @@ export class RepositoryAssociations {
 
   get(): RepositoryAssociationState { return structuredClone(this.state); }
 
+  /** Dépôts retenus pour une tâche (validés par l'utilisateur ou suggérés), ou null si inconnue. */
+  repositoriesFor(workItemId: number): { repositories: Repository[]; confirmed: boolean } | null {
+    const association = this.state.items[workItemId];
+    if (!association) return null;
+    return { repositories: association.matches.map((match) => structuredClone(match.repository)), confirmed: association.confirmed === true };
+  }
+
+  /**
+   * Enregistre la validation humaine des dépôts d'une tâche : `repositoryIds`
+   * doit être un sous-ensemble des dépôts proposés (liste vide = aucun ne
+   * convient) ; `null` annule la validation et restaure la proposition.
+   */
+  async confirm(workItemId: number, repositoryIds: string[] | null): Promise<RepositoryAssociationState> {
+    if (this.stopped) throw new Error('Le service d’association est arrêté.');
+    const association = this.state.items[workItemId];
+    if (!association || !this.account) throw new Error('Association inconnue pour cet élément. Actualise les dépôts puis réessaie.');
+    const suggestions = association.suggestions ?? association.matches;
+    const path = this.confirmationPath(this.directory(this.account), workItemId);
+    if (repositoryIds === null) {
+      await rm(path, { force: true });
+      this.state.items[workItemId] = { matches: suggestions, reason: association.reason };
+      return this.get();
+    }
+    if (new Set(repositoryIds).size !== repositoryIds.length) throw new Error('Dépôt en double dans la validation.');
+    const repositories = repositoryIds.map((id) => suggestions.find((match) => match.repository.id === id)?.repository);
+    if (repositories.some((repository) => !repository)) throw new Error('Seuls les dépôts proposés pour cette tâche peuvent être validés.');
+    await mkdir(join(this.directory(this.account), 'confirmed'), { recursive: true, mode: 0o700 });
+    const temporary = `${path}-${randomUUID()}.tmp`;
+    try {
+      await writeFile(temporary, JSON.stringify({ repositories, confirmedAt: new Date(this.options.now?.() ?? Date.now()).toISOString() }), { mode: 0o600 });
+      await rename(temporary, path);
+    } finally { await rm(temporary, { force: true }); }
+    this.state.items[workItemId] = await this.withConfirmation(this.directory(this.account), workItemId, { matches: suggestions, reason: association.reason });
+    return this.get();
+  }
+
+  private directory(account: string): string {
+    return join(this.options.cacheDirectory ?? join(homedir(), '.nexus-fondftq', 'repository-associations'), digest(account));
+  }
+
+  private confirmationPath(directory: string, id: number): string {
+    return join(directory, 'confirmed', `${id}.json`);
+  }
+
+  private async withConfirmation(directory: string, id: number, association: Association): Promise<Association> {
+    let text: string;
+    try { text = await readFile(this.confirmationPath(directory, id), 'utf8'); }
+    catch (error) {
+      if (error && typeof error === 'object' && 'code' in error && error.code === 'ENOENT') return association;
+      throw error;
+    }
+    let json: unknown;
+    try { json = JSON.parse(text); }
+    catch { return association; }
+    const result = confirmationSchema.safeParse(json);
+    if (!result.success) return association;
+    return {
+      matches: result.data.repositories.map((repository) => ({ repository, source: 'user' as const, reason: 'Dépôt validé manuellement.' })),
+      reason: association.reason, confirmed: true, suggestions: association.matches,
+    };
+  }
+
   start(dashboard: AzureDashboard, history: () => Promise<History>, retry = false): RepositoryAssociationState {
     if (this.stopped) throw new Error('Le service d’association est arrêté.');
     const items = repositoryScope(dashboard);
@@ -256,6 +325,7 @@ export class RepositoryAssociations {
     const controller = new AbortController();
     this.controller = controller;
     this.key = key;
+    this.account = dashboard.accountKey;
     this.loadedAt = now;
     const state: RepositoryAssociationState = { status: 'running', total: items.length, processed: 0, copilotCalls: 0, cacheHits: 0, items: {}, warnings: [] };
     this.state = state;
@@ -267,6 +337,7 @@ export class RepositoryAssociations {
     this.controller?.abort(new Error('La connexion Azure DevOps a changé.'));
     await this.done;
     this.key = '';
+    this.account = undefined;
     this.state = { status: 'idle', total: 0, processed: 0, copilotCalls: 0, cacheHits: 0, items: {}, warnings: [] };
   }
 
@@ -306,7 +377,7 @@ export class RepositoryAssociations {
       const context = await (this.options.loadContext ?? loadRepositoryContext)(items, await history(), signal);
       signal.throwIfAborted();
       state.warnings = context.warnings;
-      const directory = join(this.options.cacheDirectory ?? join(homedir(), '.nexus-fondftq', 'repository-associations'), digest(account));
+      const directory = this.directory(account);
       const queue: Array<{ item: RepositoryContext['items'][number]; candidates: Repository[]; examples: RepositoryContext['examples']; fingerprint: string }> = [];
       for (const scoped of items) {
         signal.throwIfAborted();
@@ -321,7 +392,7 @@ export class RepositoryAssociations {
           return [];
         });
         if (matches.length || item.inaccessibleLinkedRepository) {
-          state.items[item.id] = { matches, reason: item.inaccessibleLinkedRepository ? 'Un dépôt lié à cette tâche est inaccessible.' : '' };
+          state.items[item.id] = await this.withConfirmation(directory, item.id, { matches, reason: item.inaccessibleLinkedRepository ? 'Un dépôt lié à cette tâche est inaccessible.' : '' });
           state.processed++;
           continue;
         }
@@ -344,7 +415,7 @@ export class RepositoryAssociations {
         });
         const cached = await this.readCache(directory, item.id, fingerprint);
         if (cached) {
-          state.items[item.id] = cached;
+          state.items[item.id] = await this.withConfirmation(directory, item.id, cached);
           state.cacheHits++;
           state.processed++;
         } else {
@@ -358,7 +429,7 @@ export class RepositoryAssociations {
               matches: [{ repository: top.repo, source: 'title', reason: 'Correspondance nette entre le domaine du titre et le nom du dépôt ; à valider.' }], reason: '',
             } : { matches: [], reason: 'Aucun dépôt candidat suffisamment identifiable dans ce projet.' };
             await this.saveCache(directory, item.id, fingerprint, association);
-            state.items[item.id] = association;
+            state.items[item.id] = await this.withConfirmation(directory, item.id, association);
             state.processed++;
           } else queue.push({ item, candidates, examples, fingerprint });
         }
@@ -400,7 +471,7 @@ export class RepositoryAssociations {
               reason: suggestion.reason,
             };
             await this.saveCache(directory, entry.item.id, entry.fingerprint, association);
-            state.items[entry.item.id] = association;
+            state.items[entry.item.id] = await this.withConfirmation(directory, entry.item.id, association);
             state.processed++;
           }
         }
