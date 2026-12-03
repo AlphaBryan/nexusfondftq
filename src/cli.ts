@@ -77,6 +77,7 @@ async function runServer(cwd: string, shouldOpenBrowser: boolean, port = 6144): 
   const repoContext = await buildRepoContext(cwd, actionsFile.stacks);
   const sessions = new PtySessionManager();
   const copilot = new CopilotService();
+  await copilot.hydrate();
   const azurePortal = new AzurePortalConnection();
   const repositoryAssociations = new RepositoryAssociations((prompt, signal) => copilot.associateRepositories(prompt, signal));
 

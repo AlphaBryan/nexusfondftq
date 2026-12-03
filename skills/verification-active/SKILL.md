@@ -40,8 +40,10 @@ mais ne l'écris jamais en clair dans le rapport final.
 
 **Règle n°4 : ne jamais deviner.** Même principe que `ddsa-preflight` : avant
 d'affirmer qu'une route, un type de donnée ou un nom de ressource existe, lis le
-vrai code source du microservice concerné sous `C:\Codezone\Fond`, ou appelle
-réellement l'API — jamais une supposition.
+vrai code source du microservice concerné sous le dossier racine des dépôts
+(précisé dans les contraintes de cette session, pas forcément `C:\Codezone\Fond` —
+vérifie la valeur réelle plutôt que de supposer ce chemin), ou appelle réellement
+l'API — jamais une supposition.
 
 **Règle n°5 : un gabarit n'est pas une valeur, et une absence de valeur n'est pas
 une absence d'information.** Les analyses donnent rarement les vraies valeurs en
@@ -125,8 +127,9 @@ az keyvault secret show --vault-name <coffre> --name <secret> --query "{name:nam
 Rarement données en clair dans l'analyse : le plus souvent des gabarits
 (`{{nomUtilisateur}}`...) ou aucune valeur, juste une mention du « compte
 applicatif ». Avant de conclure que c'est non testable, fouille le dépôt de la
-solution/du microservice concerné (sous `C:\Codezone\Fond\<nom-du-depot>`), dans cet
-ordre :
+solution/du microservice concerné (sous `<dossier racine des dépôts>\<nom-du-depot>`
+— utilise le vrai dossier racine précisé dans les contraintes de cette session),
+dans cet ordre :
 
 1. Environnement Postman : cherche `**/*.postman_environment.json` (souvent sous
    `Tests/Postman/` ou `Source/Tests/Postman/`) et grep les clés qui correspondent
@@ -211,20 +214,24 @@ que de supposer son type.
 
 ## 6. Lecture des dépôts locaux pour confirmer un contrat d'API
 
-Quand l'analyse ou le contexte cite un microservice/une Logic App interne, déduis
-son nom de dépôt probable (conventions `az-la-...`/`az-af-...`/`az-ms-...` observées
-dans `C:\Codezone\Fond`, à partir du titre de la tâche et des systèmes cités) puis
-vérifie s'il existe réellement : `ls C:\Codezone\Fond\<nom-depot>` (ou équivalent).
+Première action concrète dès que l'analyse cite un microservice/une Logic App
+interne : lance réellement `ls <dossier racine des dépôts>` (le vrai dossier
+précisé dans les contraintes de cette session) pour voir la liste réelle des
+dépôts disponibles — **ne devine jamais un nom de dépôt sans avoir fait ce `ls`
+au moins une fois**. Repère ensuite dans cette liste celui qui correspond
+(conventions `az-la-...`/`az-af-...`/`az-ms-...`, à rapprocher du titre de la
+tâche et des systèmes cités).
 
-- **S'il existe** : lis le contrôleur/DTO réel (`grep`/`cat`) avant d'affirmer la
-  forme exacte d'une route ou d'un type — ne te fie jamais au nom de l'endpoint
-  seul.
-- **S'il n'existe pas localement** (dépôt non cloné sur ce poste) : ne classe pas
-  silencieusement en `untestable`. Dis-le explicitement dans l'élément concerné —
-  précise le nom de dépôt que tu as déduit et dis au développeur de le cloner
-  (`git clone <url Azure DevOps du dépôt>`) avant de pouvoir vérifier quoi que ce
-  soit dans son code. Si plusieurs noms de dépôt sont plausibles et qu'aucun
-  n'existe localement, liste-les tous plutôt que de n'en mentionner qu'un.
+- **S'il existe dans la liste** : lis le contrôleur/DTO réel (`grep`/`cat`) avant
+  d'affirmer la forme exacte d'une route ou d'un type — ne te fie jamais au nom
+  de l'endpoint seul.
+- **S'il n'existe pas dans la liste** (dépôt non cloné sur ce poste) : ne classe
+  pas silencieusement en `untestable`. Dis-le explicitement dans l'élément
+  concerné — précise le nom de dépôt le plus probable (même absent du `ls`) et
+  dis au développeur de le cloner (`git clone <url Azure DevOps du dépôt>`) avant
+  de pouvoir vérifier quoi que ce soit dans son code. Si plusieurs noms sont
+  plausibles et qu'aucun n'apparaît dans le `ls`, liste-les tous plutôt que de
+  n'en mentionner qu'un.
 
 ## 7. Publication d'événements (MS Gestion Événements)
 
@@ -241,8 +248,8 @@ pas un appel :
    erreur) casse silencieusement le routage côté serveur (`MessagingEntityNotFound`)
    même si « le bon » topic existe par ailleurs.
 2. Si un autre dépôt Fonds FTQ publie déjà une action de la même famille avec
-   succès (`grep` sous `C:\Codezone\Fond`), compare aussi avec ce pattern qui
-   fonctionne.
+   succès (`grep` sous le dossier racine des dépôts de cette session), compare
+   aussi avec ce pattern qui fonctionne.
 3. Ne recommande jamais la création d'un nouveau topic Service Bus sur la seule
    base d'un `MessagingEntityNotFound` : une règle de routage par pattern/wildcard
    peut déjà couvrir plusieurs valeurs d'`action` vers un seul topic existant —

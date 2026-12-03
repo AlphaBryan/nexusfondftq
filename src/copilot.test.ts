@@ -1,4 +1,7 @@
 import { existsSync } from 'node:fs';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { CopilotClientOptions, CopilotSession, CreateSessionOptions, GetAuthStatusResponse, MessageOptions } from '@microsoft/copilot-sdk';
 import type { AnalysisContext } from './azure-analysis.js';
@@ -86,6 +89,7 @@ function deferred<T>() {
 }
 
 let service: CopilotService;
+let cacheDirectory: string;
 let finishLogin: (step: LoginStep) => void;
 const loginStep: LoginBegin = {
   flowId: 'flow-demo',
@@ -95,8 +99,11 @@ const loginStep: LoginBegin = {
   },
 };
 
-beforeEach(() => {
+beforeEach(async () => {
   vi.resetAllMocks();
+  // Isole le cache disque des jobs : sans ça, chaque test écrirait de vrais
+  // fichiers dans le ~/.nexus-fondftq réel du poste qui exécute la suite.
+  cacheDirectory = await mkdtemp(join(tmpdir(), 'nexus-copilot-jobs-test-'));
   sdk.start.mockResolvedValue();
   sdk.stop.mockResolvedValue([]);
   sdk.getAuthStatus.mockResolvedValue({ isAuthenticated: true, login: 'demo' });
@@ -109,12 +116,13 @@ beforeEach(() => {
   sdk.session.rpc.accounts.login.begin.mockResolvedValue(loginStep);
   sdk.session.rpc.accounts.login.advance.mockImplementation(() => new Promise((resolve) => { finishLogin = resolve; }));
   sdk.session.rpc.accounts.login.cancel.mockImplementation(async () => { finishLogin({ kind: 'error', message: 'Annulée' }); });
-  service = new CopilotService();
+  service = new CopilotService(undefined, { cacheDirectory });
 });
 
 afterEach(async () => {
   await service.stop();
   vi.restoreAllMocks();
+  await rm(cacheDirectory, { recursive: true, force: true });
 });
 
 describe('Copilot', () => {
@@ -464,5 +472,28 @@ describe('Copilot', () => {
     expect(service.get(42)).toBeNull();
     await service.stop();
     expect(() => service.start(42, async () => context)).toThrow('service Copilot est arrêté');
+  });
+
+  it('persiste un job terminé sur disque et le recharge après un redémarrage du hub', async () => {
+    service.start(42, async () => context);
+    await vi.waitFor(() => expect(service.get(42)?.finishedAt).toBeDefined());
+    const restarted = new CopilotService(undefined, { cacheDirectory });
+    expect(restarted.get(42)).toBeNull();
+    await restarted.hydrate();
+    expect(restarted.get(42)).toMatchObject({ status: 'completed', estimate: { totalMinimumHours: 14 } });
+    await restarted.stop();
+  });
+
+  it('ne persiste jamais un job encore en cours, et n’écrase pas un job déjà en mémoire au rechargement', async () => {
+    const answer = deferred<Awaited<ReturnType<typeof sdk.session.sendAndWait>>>();
+    sdk.session.sendAndWait.mockReturnValueOnce(answer.promise);
+    service.start(43, async () => context);
+    await vi.waitFor(() => expect(sdk.session.sendAndWait).toHaveBeenCalledOnce());
+    const restarted = new CopilotService(undefined, { cacheDirectory });
+    await restarted.hydrate();
+    expect(restarted.get(43)).toBeNull();
+    answer.resolve({ data: { content: estimateOutput } });
+    await vi.waitFor(() => expect(service.get(43)?.finishedAt).toBeDefined());
+    await restarted.stop();
   });
 });
