@@ -6,6 +6,7 @@ import type { RepoContext } from '../context/types.js';
 import type { AnalysisContext } from '../azure-analysis.js';
 import type { CopilotJob, CopilotJobKind, VerificationSetup } from '../copilot.js';
 import type { RepositoryAssociations } from '../repository-associations.js';
+import type { updateAzureEffort } from '../azure-effort.js';
 import { PtySessionManager } from './pty-session-manager.js';
 import { createApiRouter } from './routes.js';
 
@@ -150,6 +151,56 @@ afterAll(() => {
 });
 
 describe('GET /api/state', () => {
+  it('limite les écritures d’effort aux sous-tâches assignées et verrouille le changement de connexion', async () => {
+    let finish!: (value: { revision: number; originalEstimate: number | null; remaining: number | null; completed: number | null }) => void;
+    const pending = new Promise<{ revision: number; originalEstimate: number | null; remaining: number | null; completed: number | null }>((resolve) => { finish = resolve; });
+    const updateEffort = vi.fn<typeof updateAzureEffort>().mockReturnValue(pending);
+    const dashboard = {
+      accountKey: 'synthetic', errors: [], contextParents: [], pullRequests: [],
+      workItems: [
+        { id: 101, title: 'Sous-tâche', state: 'Active', type: 'Task', parentId: 10, project: 'Projet', url: 'https://example.invalid/101', changedDate: '2026-12-01' },
+        { id: 10, title: 'Parent', state: 'Active', type: 'User Story', project: 'Projet', url: 'https://example.invalid/10', changedDate: '2026-12-01' },
+      ],
+    };
+    const localApp = express();
+    localApp.use(express.json());
+    localApp.use('/api', createApiRouter({
+      actionsFile, getRepoContext: () => repoContext, sessions, copilot, azureConnection: connection,
+      getDashboard: async () => dashboard, updateEffort,
+    }));
+    const local = localApp.listen(0, '127.0.0.1');
+    await new Promise<void>((resolve) => local.once('listening', resolve));
+    const address = local.address();
+    if (!address || typeof address === 'string') throw new Error('Port de test indisponible.');
+    const url = `http://127.0.0.1:${address.port}`;
+    const headers = { origin: url, 'content-type': 'application/json' };
+    try {
+      const state = await (await fetch(`${url}/api/state`)).json() as { azureConnectionRevision: string };
+      await fetch(`${url}/api/azure-devops`);
+      const body = { azureConnectionRevision: state.azureConnectionRevision, revision: 5, changes: { remaining: 2 } };
+      const post = (id: number, data: object, origin = url) => fetch(`${url}/api/azure-devops/workitems/${id}/effort`, {
+        method: 'POST', headers: { ...headers, origin }, body: JSON.stringify(data),
+      });
+      expect((await post(101, body, 'https://example.invalid')).status).toBe(403);
+      expect((await post(10, body)).status).toBe(403);
+      expect((await post(102, body)).status).toBe(403);
+      expect((await post(101, { ...body, changes: { remaining: -1 } })).status).toBe(400);
+      expect((await post(101, { ...body, azureConnectionRevision: 'ancien' })).status).toBe(409);
+      expect(updateEffort).not.toHaveBeenCalled();
+      const writing = post(101, body);
+      await vi.waitFor(() => expect(updateEffort).toHaveBeenCalledOnce());
+      const changing = await fetch(`${url}/api/connections/azure-devops`, {
+        method: 'POST', headers, body: JSON.stringify({ method: 'none' }),
+      });
+      expect(changing.status).toBe(409);
+      finish({ revision: 6, originalEstimate: 4, remaining: 2, completed: 1 });
+      expect(await (await writing).json()).toMatchObject({ effort: { revision: 6, remaining: 2 } });
+      expect(updateEffort).toHaveBeenCalledWith(101, 5, { remaining: 2 });
+    } finally {
+      local.close();
+    }
+  });
+
   it('ne lance les associations que sur POST local avec le dashboard serveur, puis les efface au changement de compte', async () => {
     const dashboard = { accountKey: 'synthetic', workItems: [], contextParents: [], pullRequests: [], errors: [] };
     const state = { status: 'running' as const, total: 0, processed: 0, copilotCalls: 0, cacheHits: 0, items: {}, warnings: [] };
@@ -433,6 +484,17 @@ describe('Copilot local', () => {
     expect(copilot.cancelLogin).toHaveBeenCalledOnce();
   });
 
+  it('retourne uniquement les fourchettes Copilot terminées pour les identifiants demandés', async () => {
+    copilot.get.mockImplementationOnce(() => ({
+      ...copilotJob, status: 'completed', estimate: {
+        canEstimate: true, steps: [], totalMinimumHours: 2, totalMaximumHours: 5, detailsHtml: '',
+      },
+    })).mockImplementationOnce(() => copilotJob);
+    const result = await fetch(`${baseUrl}/api/copilot/estimates?ids=93,94`);
+    expect(await result.json()).toMatchObject({ estimates: { 93: { minimum: 2, maximum: 5 } } });
+    expect((await fetch(`${baseUrl}/api/copilot/estimates?ids=93,0`)).status).toBe(400);
+  });
+
   it('valide les identifiants, répond avant l’estimation et utilise le contexte serveur partagé plutôt que le corps client', async () => {
     expect((await fetch(`${baseUrl}/api/copilot/workitems/invalid`)).status).toBe(400);
     await fetch(`${baseUrl}/api/azure-devops/workitems/93/analysis`);
@@ -443,9 +505,10 @@ describe('Copilot local', () => {
     });
     expect(launched.status).toBe(202);
     expect(await launched.json()).toEqual({ job: copilotJob });
-    const [id, load] = copilot.start.mock.calls[0]!;
+    const [id, load, , setup] = copilot.start.mock.calls[0]!;
     expect(id).toBe(93);
     expect(await load()).toEqual(analysisContext);
+    expect(await setup!()).toEqual({ repositories: verificationRepositories, azure: portalAccess });
     expect(analysis.getContext.mock.calls.filter(([id]) => id === 93)).toHaveLength(calls);
     copilot.get.mockReturnValueOnce(copilotJob);
     const progress = await fetch(`${baseUrl}/api/copilot/workitems/93`);
@@ -470,9 +533,10 @@ describe('Copilot local', () => {
       body: JSON.stringify({ prompt: 'Ne doit pas être transmis' }),
     });
     expect(launched.status).toBe(202);
-    const [id, load, kind] = copilot.start.mock.calls.at(-1)!;
+    const [id, load, kind, setup] = copilot.start.mock.calls.at(-1)!;
     expect([id, kind]).toEqual([95, 'validation']);
     expect(await load()).toEqual(analysisContext);
+    expect(await setup!()).toEqual({ repositories: verificationRepositories, azure: portalAccess });
     copilot.get.mockReturnValueOnce(job);
     expect(await (await fetch(`${baseUrl}/api/copilot/workitems/95/validation`)).json()).toEqual({ job });
     expect(copilot.get).toHaveBeenLastCalledWith(95, 'validation');

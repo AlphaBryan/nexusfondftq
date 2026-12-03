@@ -5,10 +5,13 @@ import { AZURE_ORGANIZATION as ORGANIZATION, createAzureClient } from './azure-c
 
 const PAGE_SIZE = 100;
 const PROJECT_CONCURRENCY = 4;
+const EFFORT_CONCURRENCY = 4;
+const EFFORT_FIELDS = ['Microsoft.VSTS.Scheduling.OriginalEstimate', 'Microsoft.VSTS.Scheduling.RemainingWork', 'Microsoft.VSTS.Scheduling.CompletedWork'];
 const collection = <T extends z.ZodTypeAny>(item: T) => z.object({ value: z.array(item) });
 const projectSchema = z.object({ id: z.string(), name: z.string() });
 const workItemSchema = z.object({
   id: z.number(),
+  rev: z.number().int().positive().safe().optional(),
   fields: z.object({
     'System.Title': z.string(),
     'System.State': z.string(),
@@ -16,6 +19,9 @@ const workItemSchema = z.object({
     'System.ChangedDate': z.string(),
     'System.Parent': z.number().optional(),
     'System.TeamProject': z.string().optional(),
+    'Microsoft.VSTS.Scheduling.OriginalEstimate': z.number().finite().nonnegative().nullable().optional(),
+    'Microsoft.VSTS.Scheduling.RemainingWork': z.number().finite().nonnegative().nullable().optional(),
+    'Microsoft.VSTS.Scheduling.CompletedWork': z.number().finite().nonnegative().nullable().optional(),
   }),
 });
 const pullRequestSchema = z.object({
@@ -38,6 +44,7 @@ interface WorkItem {
   url: string;
   changedDate: string;
   parentId?: number;
+  effort?: { revision: number; originalEstimate: number | null; remaining: number | null; completed: number | null; updatedAt?: string | null };
 }
 
 export interface AzureDashboard {
@@ -192,7 +199,8 @@ export async function getAzureDashboard(
             collection(workItemSchema),
             {
               ids: ids.slice(i, i + 200),
-              fields: ['System.Title', 'System.State', 'System.WorkItemType', 'System.ChangedDate', 'System.Parent'],
+              fields: ['System.Title', 'System.State', 'System.WorkItemType', 'System.ChangedDate', 'System.Parent',
+                'Microsoft.VSTS.Scheduling.OriginalEstimate', 'Microsoft.VSTS.Scheduling.RemainingWork', 'Microsoft.VSTS.Scheduling.CompletedWork'],
               errorPolicy: 'Fail',
             },
           );
@@ -205,8 +213,57 @@ export async function getAzureDashboard(
             url: `${ORGANIZATION}/${projectPath}/_workitems/edit/${item.id}`,
             changedDate: item.fields['System.ChangedDate'],
             parentId: item.fields['System.Parent'],
+            ...(item.rev && item.fields['System.WorkItemType'].trim().toLowerCase() === 'task' && item.fields['System.Parent']
+              ? { effort: {
+                revision: item.rev,
+                originalEstimate: item.fields['Microsoft.VSTS.Scheduling.OriginalEstimate'] ?? null,
+                remaining: item.fields['Microsoft.VSTS.Scheduling.RemainingWork'] ?? null,
+                completed: item.fields['Microsoft.VSTS.Scheduling.CompletedWork'] ?? null,
+              } } : {}),
           })));
         }
+        const withHours = items.filter((item) => item.effort && /^(active|actif)$/i.test(item.state.trim())
+          && [item.effort.originalEstimate, item.effort.remaining, item.effort.completed].some((value) => value !== null));
+        let nextEffort = 0;
+        await Promise.all(Array.from({ length: Math.min(EFFORT_CONCURRENCY, withHours.length) }, async () => {
+          while (nextEffort < withHours.length) {
+            const item = withHours[nextEffort++]!;
+            const effort = item.effort!;
+            try {
+              const updateSchema = z.object({
+                rev: z.number().int().positive(),
+                fields: z.record(z.unknown()).optional(),
+              });
+              let latestRevision = 0;
+              let latestDate: string | null = null;
+              let foundSnapshot = false;
+              const seen = new Set<number>();
+              for (let skip = 0; ;) {
+                const params = new URLSearchParams({ 'api-version': '7.1', '$top': String(PAGE_SIZE), '$skip': String(skip) });
+                const page = await call(`/${projectPath}/_apis/wit/workitems/${item.id}/updates?${params}`, collection(updateSchema));
+                if (!page.data.value.length) break;
+                for (const update of page.data.value) {
+                  if (seen.has(update.rev)) throw new Error('Pagination de l’historique invalide');
+                  seen.add(update.rev);
+                  if (update.rev === effort.revision) foundSnapshot = true;
+                  if (update.rev > effort.revision || update.rev <= latestRevision
+                    || !EFFORT_FIELDS.some((field) => Object.hasOwn(update.fields ?? {}, field))) continue;
+                  const changed = z.object({ newValue: z.string().datetime({ offset: true }) }).safeParse(update.fields?.['System.ChangedDate']);
+                  if (!changed.success) throw new Error('Date de modification des heures indisponible');
+                  latestRevision = update.rev;
+                  latestDate = changed.data.newValue;
+                }
+                if (foundSnapshot) break;
+                skip += page.data.value.length;
+              }
+              if (!foundSnapshot || !latestDate) throw new Error('Historique des heures incomplet');
+              effort.updatedAt = latestDate;
+            } catch (error) {
+              effort.updatedAt = null;
+              dashboard.errors.push({ project: project.name, section: 'Historique des heures', message: `#${item.id} : ${message(error)}` });
+            }
+          }
+        }));
         const assignedIds = new Set(items.map((item) => item.id));
         const parentIds = [...new Set(items
           .filter((item) => item.type.trim().toLowerCase() === 'task' && item.parentId && !assignedIds.has(item.parentId))

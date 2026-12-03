@@ -36,7 +36,9 @@ let pullRequestHistory = null;
 let repositoryTracking = null;
 let repositoryIndicators = [];
 let timeIndicators = [];
+let effortIndicators = [];
 let estimateTracking = null;
+const effortDrafts = new Map();
 let greetingEl = null;
 let analysisRequest = 0;
 let disposeCopilotView = null;
@@ -376,8 +378,7 @@ async function openAnalysis(id, returnNav = state.activeNav, refresh = false) {
     disposeCopilotView?.();
     disposeCopilotView = null;
     body.innerHTML = '';
-    body.appendChild(h('p', { class: 'muted' }, 'Lecture seule · Ces actions transmettent le contenu à Copilot uniquement sur ton clic.'));
-    body.appendChild(renderCopilotActions(id));
+    body.appendChild(h('p', { class: 'muted' }, 'La description de la tâche précise le travail demandé ; le wiki et les tâches liées apportent le contexte.'));
     for (const warning of context.warnings) body.appendChild(h('p', { class: 'error', role: 'alert' }, warning));
     const layout = h('div', { class: 'analysis-layout' });
     const sources = h('aside', { class: 'analysis-sources', 'aria-label': 'Sources de l’analyse' }, h('h2', {}, 'Sources'));
@@ -387,7 +388,8 @@ async function openAnalysis(id, returnNav = state.activeNav, refresh = false) {
           href: source.url, target: '_blank', rel: 'noopener noreferrer',
           ...workItemReadHandlers(workItemVersions(findWorkItemGroup(source.id))),
         }, `#${source.id} — ${source.title}`),
-        h('p', { class: 'muted' }, source.via ? `${source.via.relation} depuis #${source.via.from} · contexte associé à vérifier` : 'Tâche consultée'),
+        h('p', { class: 'muted' }, source.id === id ? 'Tâche consultée'
+          : source.via ? `${source.via.relation} depuis #${source.via.from} · contexte associé à vérifier` : 'Contexte associé à vérifier'),
       ]));
     }
     sources.appendChild(h('h2', {}, 'Pages wiki'));
@@ -396,28 +398,55 @@ async function openAnalysis(id, returnNav = state.activeNav, refresh = false) {
       href: wiki.url, target: '_blank', rel: 'noopener noreferrer',
     }, wiki.path.split('/').filter(Boolean).at(-1) || wiki.path)));
     const documents = h('div', { class: 'analysis-documents' });
-    documents.appendChild(h('h2', {}, 'Descriptions des tâches'));
-    for (const source of context.sources) {
-      if (!source.sections.length) {
-        documents.appendChild(h('p', { class: 'muted' }, `#${source.id} : aucune description disponible.`));
-      }
-      for (const section of source.sections) documents.appendChild(h('details', {
-        class: 'analysis-document', ...(source.id === id ? { open: '' } : {}),
+    const currentSource = context.sources.find((source) => source.id === id);
+    const relatedSources = context.sources.filter((source) => source.id !== id);
+    const directWikis = context.wikis.filter((wiki) => wiki.sourceIds.includes(id));
+    const relatedWikis = context.wikis.filter((wiki) => !wiki.sourceIds.includes(id));
+    documents.appendChild(h('h2', {}, `Tâche #${id} · demande`));
+    if (!currentSource) documents.appendChild(h('p', { class: 'error', role: 'alert' }, 'La description de la tâche consultée est indisponible. Vérifie la tâche dans Azure DevOps.'));
+    else if (!currentSource.sections.length) documents.appendChild(h('p', { class: 'muted' }, 'Aucune description disponible pour cette tâche. Confirme le travail demandé avant de te baser sur les éléments liés.'));
+    if (currentSource) {
+      for (const section of currentSource.sections) documents.appendChild(h('details', {
+        class: 'analysis-document', open: '',
       }, [
-        h('summary', {}, `${section.name} · #${source.id}`),
-        renderAnalysisHtml(section.html, source.url, section.images),
+        h('summary', {}, `${section.name} · #${currentSource.id}`),
+        renderAnalysisHtml(section.html, currentSource.url, section.images),
       ]));
     }
-    documents.appendChild(h('h2', {}, 'Analyse wiki'));
-    if (!context.wikis.length) documents.appendChild(h('p', { class: 'muted' }, 'Aucun wiki accessible trouvé dans la tâche ou les liens explorés. Consulte les sources Azure DevOps.'));
-    for (const wiki of context.wikis) documents.appendChild(h('details', { class: 'analysis-document', open: '' }, [
+    const renderWiki = (wiki) => h('details', { class: 'analysis-document' }, [
       h('summary', {}, wiki.path.split('/').filter(Boolean).at(-1) || wiki.path),
-      h('p', { class: 'analysis-provenance muted' }, `Lien trouvé dans ${wiki.sourceIds.map((value) => `#${value}`).join(', ')}`),
+      h('p', { class: 'analysis-provenance muted' }, wiki.sourceIds.length
+        ? `Lien trouvé dans ${wiki.sourceIds.map((value) => `#${value}`).join(', ')}`
+        : 'Tâche source non indiquée.'),
       renderAnalysisHtml(wiki.html, wiki.url, wiki.images),
-    ]));
-    layout.appendChild(sources);
+    ]);
+    documents.appendChild(h('h2', {}, 'Analyse wiki'));
+    if (!directWikis.length) documents.appendChild(h('p', { class: 'muted' }, context.wikis.length
+      ? 'Aucune page wiki liée directement à cette tâche. Les pages trouvées dans les éléments liés sont dans le contexte associé.'
+      : 'Aucun wiki accessible trouvé dans la tâche ou les liens explorés. Consulte les sources Azure DevOps.'));
+    for (const wiki of directWikis) documents.appendChild(renderWiki(wiki));
+    if (relatedSources.length || relatedWikis.length) {
+      const related = h('details', { class: 'analysis-related' }, [
+        h('summary', {}, `Contexte associé · ${relatedSources.length} élément(s) · ${relatedWikis.length} page(s) wiki`),
+        h('p', { class: 'muted' }, 'Les éléments liés et leurs wikis apportent du contexte ; ils ne définissent pas automatiquement le travail demandé.'),
+      ]);
+      for (const source of relatedSources) {
+        related.appendChild(h('h3', {}, `#${source.id} — ${source.title}`));
+        if (source.via) related.appendChild(h('p', { class: 'muted' }, `${source.via.relation} depuis #${source.via.from}`));
+        if (!source.sections.length) related.appendChild(h('p', { class: 'muted' }, `#${source.id} : aucune description disponible.`));
+        for (const section of source.sections) related.appendChild(h('details', { class: 'analysis-document' }, [
+          h('summary', {}, `${section.name} · #${source.id}`),
+          renderAnalysisHtml(section.html, source.url, section.images),
+        ]));
+      }
+      if (relatedWikis.length) related.appendChild(h('h3', {}, 'Pages wiki associées'));
+      for (const wiki of relatedWikis) related.appendChild(renderWiki(wiki));
+      documents.appendChild(related);
+    }
     layout.appendChild(documents);
+    layout.appendChild(sources);
     body.appendChild(layout);
+    body.appendChild(renderCopilotActions(id));
     body.appendChild(h('button', { type: 'button', onclick: () => openAnalysis(id, back, true) }, 'Recharger l’analyse'));
     if (readAccount === notificationAccount) markWorkItemsRead(readVersions, id, context.wikiVersion, context.loadedAt ?? Date.now());
   }
@@ -462,41 +491,106 @@ const COPILOT_KIND_CONFIG = {
     relaunchLabel: 'Relancer l’estimation',
     runningLabel: 'Estimation en cours…',
     cancelNoun: 'l’estimation',
-    description: 'Fourchette en heures de travail, avec les explications à la demande. Le texte et les surlignages sont transmis sur ton clic ; images exclues, aucun accès au code ni aux commandes.',
+    description: 'Estime le travail demandé dans la tâche, en utilisant le wiki comme contexte. Fourchette indicative ; images et code exclus.',
     runningStatus: 'Estimation en arrière-plan… Tu peux changer de page et revenir ici.',
     completedStatus: 'Estimation indicative terminée · À valider par le développeur.',
     idleStatus: 'Aucune estimation lancée. Le résultat restera disponible ici pendant cette session du hub.',
   },
   validation: {
     endpointSuffix: '/validation',
-    heading: 'Relecture de l’analyse',
-    actionLabel: 'Valider l’analyse',
-    relaunchLabel: 'Relancer la validation',
-    runningLabel: 'Validation en cours…',
-    cancelNoun: 'la validation',
-    description: 'Repère les incohérences, cas manquants et points à confirmer avec l’analyste. Le texte et les surlignages sont transmis sur ton clic ; ni le code ni les images ne sont vérifiés. Pour tester réellement les accès et secrets, utilise la Vérification active ci-dessous.',
+    heading: 'Relecture de la tâche',
+    actionLabel: 'Relire la tâche',
+    relaunchLabel: 'Relancer la relecture',
+    runningLabel: 'Relecture en cours…',
+    cancelNoun: 'la relecture',
+    description: 'Compare la demande de la tâche au wiki et relève les incohérences, cas manquants et questions. Relecture documentaire : ni code, ni images, ni accès vérifiés.',
     runningStatus: 'Relecture en arrière-plan… Tu peux changer de page et revenir ici.',
-    completedStatus: 'Relecture documentaire terminée · Les remarques restent à confirmer.',
+    completedStatus: 'Relecture terminée · Les remarques restent à confirmer.',
     idleStatus: 'Aucune validation lancée. Le résultat restera disponible ici pendant cette session du hub.',
   },
   verification: {
     endpointSuffix: '/verification',
-    heading: 'Vérification active',
-    actionLabel: 'Lancer la vérification active',
-    relaunchLabel: 'Relancer la vérification active',
+    heading: 'Vérifications techniques réelles',
+    actionLabel: 'Vérifier les accès et le code',
+    relaunchLabel: 'Relancer les vérifications',
     runningLabel: 'Vérification en cours…',
     cancelNoun: 'la vérification active',
-    description: 'Teste réellement, avec un accès Azure CLI/curl/dépôts en lecture seule, les accès, secrets et permissions mentionnés dans l’analyse — confirme ou infirme chaque élément plutôt que de se fier au texte seul.',
-    runningStatus: 'Vérification active en cours (accès réels : Azure CLI, API, dépôts) — peut prendre jusqu’à 10 minutes. En attendant, tu peux lire l’analyse complète ou la relecture rapide ci-dessus.',
-    completedStatus: 'Vérification active terminée · Résultats réels, limites incluses ci-dessous.',
-    idleStatus: 'Aucune vérification active lancée. Le résultat restera disponible ici pendant cette session du hub.',
+    description: 'Vérifie les accès, secrets, contrats et dépôts pertinents pour la tâche avec Azure CLI et des appels réels. Les opérations non testables et les limites sont indiquées.',
+    runningStatus: 'Vérifications en cours (Azure CLI, API, dépôts) — peut prendre jusqu’à 10 minutes. Tu peux consulter les documents en attendant.',
+    completedStatus: 'Vérifications terminées · Résultats et limites ci-dessous.',
+    idleStatus: 'Aucune vérification technique lancée. Le résultat restera disponible ici pendant cette session du hub.',
   },
 };
 
 function renderCopilotActions(id) {
-  const views = ['validation', 'verification', 'estimation'].map((kind) => renderCopilotAction(id, kind));
-  disposeCopilotView = () => { for (const view of views) view.dispose(); };
-  return h('div', { class: 'copilot-actions' }, views.map((view) => view.panel));
+  let views = [];
+  let changing = false;
+  let disposed = false;
+  const start = h('button', { type: 'button', class: 'primary' }, 'Préparer le développement');
+  const cancel = h('button', { type: 'button' }, 'Annuler la préparation');
+  const overview = h('div', { class: 'preparation-overview', 'aria-live': 'polite' });
+  const status = h('p', { class: 'muted', role: 'status' });
+  const update = () => {
+    if (disposed || views.length !== 3) return;
+    const snapshots = views.map((view) => view.snapshot());
+    const running = snapshots.some((entry) => entry.job?.status === 'running');
+    const loading = snapshots.some((entry) => entry.loading);
+    const busy = changing || snapshots.some((entry) => entry.busy);
+    start.disabled = loading || busy || running;
+    start.setAttribute('aria-busy', String(busy || running));
+    start.textContent = busy ? 'Lancement…' : running ? 'Préparation en cours…'
+      : snapshots.some((entry) => entry.job) ? 'Relancer la préparation' : 'Préparer le développement';
+    cancel.hidden = !running;
+    cancel.disabled = busy;
+    status.textContent = loading ? 'Chargement des résultats…' : running
+      ? 'Préparation en cours. Tu peux quitter cette page et y revenir.' : '';
+    overview.innerHTML = '';
+    for (const entry of snapshots) {
+      const { kind, job, error } = entry;
+      let value = loading && entry.loading ? 'Chargement…' : error ? 'Suivi indisponible'
+        : !job ? 'Non lancé' : job.status === 'running' ? 'En cours…'
+          : job.status === 'failed' ? 'Échec' : job.status === 'cancelled' ? 'Annulé' : 'Terminé';
+      if (!error && job?.status === 'completed') {
+        if (kind === 'estimation' && job.estimate) value = job.estimate.canEstimate
+          ? `${job.estimate.totalMinimumHours.toLocaleString('fr-CA')} – ${job.estimate.totalMaximumHours.toLocaleString('fr-CA')} h`
+          : 'Estimation impossible';
+        if (kind === 'validation' && job.review) value = `${job.review.inconsistencyCount} incohérence(s) · ${job.review.gapCount} cas manquant(s)`;
+        if (kind === 'verification' && job.verification) value = job.log?.some((line) => /^0 appels? d’outil/.test(line))
+          ? 'Aucun appel exécuté' : `${job.verification.confirmedCount} confirmé(s) · ${job.verification.deniedCount} infirmé(s) · ${job.verification.untestableCount} non testable(s)`;
+      }
+      overview.appendChild(h('div', { class: 'preparation-metric' }, [
+        h('span', { class: 'muted' }, kind === 'validation' ? 'Points à clarifier' : kind === 'verification' ? 'Vérifications réelles' : 'Estimation Copilot'),
+        h('strong', {}, value),
+        ...(!error && job?.status === 'completed' && kind !== 'verification' && job.log?.some((line) => /^0 appels? d’outil/.test(line))
+          ? [h('span', { class: 'preparation-warning' }, 'Aucune ressource vérifiée')] : []),
+      ]));
+    }
+  };
+  views = ['validation', 'verification', 'estimation'].map((kind) => renderCopilotAction(id, kind, update));
+  start.addEventListener('click', async () => {
+    if (changing || start.disabled) return;
+    changing = true;
+    update();
+    await Promise.all(views.map((view) => view.change('start')));
+    changing = false;
+    update();
+  });
+  cancel.addEventListener('click', async () => {
+    if (changing || cancel.disabled) return;
+    changing = true;
+    update();
+    await Promise.all(views.filter((view) => view.snapshot().job?.status === 'running').map((view) => view.change('cancel')));
+    changing = false;
+    update();
+  });
+  disposeCopilotView = () => { disposed = true; for (const view of views) view.dispose(); };
+  const panel = h('section', { class: 'copilot-panel preparation-panel', 'aria-labelledby': 'preparation-heading' }, [
+    h('div', { class: 'copilot-heading' }, [h('h2', { id: 'preparation-heading' }, 'Préparation au développement'), h('div', { class: 'row' }, [start, cancel])]),
+    h('p', { class: 'muted' }, 'Un clic lance la relecture, les vérifications et l’estimation avec Copilot. Chaque volet peut consulter les dépôts, Azure CLI et des API en lecture ; la préparation peut prendre jusqu’à 10 minutes.'),
+    status, overview, ...views.map((view) => view.panel),
+  ]);
+  update();
+  return panel;
 }
 
 function renderEstimateSummary(estimate) {
@@ -528,23 +622,19 @@ function renderReviewSummary(review) {
     h('h3', {}, 'Synthèse'),
     h('p', {}, review.summary),
     h('table', { class: 'copilot-summary-table copilot-review-table' }, [
-      h('caption', {}, 'Points relevés dans les documents fournis'),
+      h('caption', {}, 'Points à clarifier'),
       h('thead', {}, h('tr', {}, [
         h('th', { scope: 'col' }, 'Catégorie'), h('th', { scope: 'col' }, 'Nombre'),
       ])),
       h('tbody', {}, [
         ['Incohérences', review.inconsistencyCount.toLocaleString('fr-CA')],
         ['Trous et cas manquants', review.gapCount.toLocaleString('fr-CA')],
-        ['Bugs', 'Non vérifiés'],
       ].map(([label, count]) => h('tr', {}, [
         h('th', { scope: 'row' }, label), h('td', {}, count),
       ]))),
     ]),
-    h('p', { class: 'muted' }, 'Relecture documentaire seulement. Pour tester réellement les accès, secrets et permissions, utilise la Vérification active ci-dessous. Aucun point relevé ici ne signifie pas que l’analyse est sans erreur.'),
-    h('details', { class: 'copilot-summary-details copilot-review-details' }, [
-      h('summary', {}, [icon('info', { size: 16 }), 'Détails et points à confirmer']),
-      renderAnalysisHtml(review.detailsHtml, 'https://fstq.visualstudio.com', []),
-    ]),
+    h('p', { class: 'muted' }, 'Les remarques restent à confirmer. Aucun point relevé ne garantit l’absence d’erreur.'),
+    renderFindingDetails(review.detailsHtml),
   ]);
 }
 
@@ -553,7 +643,7 @@ function renderVerificationSummary(verification) {
     h('h3', {}, 'Synthèse'),
     h('p', {}, verification.summary),
     h('table', { class: 'copilot-summary-table copilot-verification-table' }, [
-      h('caption', {}, 'Résultats testés réellement (Azure CLI, API internes, dépôts)'),
+      h('caption', {}, 'Résultats et limites des vérifications'),
       h('thead', {}, h('tr', {}, [
         h('th', { scope: 'col' }, 'Catégorie'), h('th', { scope: 'col' }, 'Nombre'),
       ])),
@@ -565,15 +655,19 @@ function renderVerificationSummary(verification) {
         h('th', { scope: 'row' }, label), h('td', {}, count),
       ]))),
     ]),
-    h('p', { class: 'muted' }, 'Ces résultats viennent de vrais appels (Azure CLI, API internes, lecture des dépôts) ; les éléments non testables n’ont été ni confirmés ni infirmés.'),
-    renderVerificationDetails(verification.detailsHtml),
+    h('p', { class: 'muted' }, 'Les éléments non testables n’ont été ni confirmés ni infirmés. Consulte les preuves et limites ci-dessous.'),
+    renderFindingDetails(verification.detailsHtml),
   ]);
 }
 
-function renderVerificationDetails(html) {
-  const source = renderAnalysisHtml(html, 'https://fstq.visualstudio.com', []);
+function renderFindingDetails(html) {
+  return renderFindings(renderAnalysisHtml(html, 'https://fstq.visualstudio.com', []));
+}
+
+function renderFindings(source) {
   const result = h('div', { class: 'verification-findings' });
   let point = null;
+  let hasSummary = false;
   for (const element of Array.from(source.children)) {
     const tag = element.tagName?.toLowerCase();
     if (tag === 'h2') {
@@ -581,13 +675,15 @@ function renderVerificationDetails(html) {
       result.appendChild(element);
     } else if (tag === 'h3') {
       point = h('details', { class: 'verification-point' });
+      hasSummary = false;
       point.appendChild(h('summary', {}, element.textContent));
       result.appendChild(point);
-    } else if (point && tag === 'p' && point.children.length === 1) {
+    } else if (point && tag === 'p' && !hasSummary) {
       const text = element.textContent.trim();
       const sentence = text.match(/^.*?[.!?](?=\s|$)/)?.[0] || text;
       point.children[0].textContent = sentence;
-      point.appendChild(element);
+      hasSummary = true;
+      if (text !== sentence) point.appendChild(element);
     } else {
       (point || result).appendChild(element);
     }
@@ -595,7 +691,7 @@ function renderVerificationDetails(html) {
   return result;
 }
 
-function renderCopilotAction(id, kind) {
+function renderCopilotAction(id, kind, onChange) {
   const config = COPILOT_KIND_CONFIG[kind];
   const endpoint = `/api/copilot/workitems/${id}${config.endpointSuffix}`;
   let disposed = false;
@@ -609,6 +705,7 @@ function renderCopilotAction(id, kind) {
   let term = null;
   let fit = null;
   let transcript = '';
+  let trackingError = '';
   const status = h('p', { class: 'muted', role: 'status', 'aria-live': 'polite' }, `Vérification des résultats · ${config.heading}…`);
   const output = h('div', { class: 'copilot-result' });
   const start = h('button', { type: 'button', class: 'icon-button refresh-button' }, [icon('refresh', { size: 15 }), config.actionLabel]);
@@ -617,12 +714,8 @@ function renderCopilotAction(id, kind) {
   start.disabled = true;
   const retry = h('button', { type: 'button', onclick: () => refresh() }, 'Réessayer le suivi');
   retry.hidden = true;
-  const panel = h('section', { class: 'copilot-panel', 'aria-labelledby': `copilot-${kind}-heading` }, [
-    h('div', { class: 'copilot-heading' }, [
-      h('h2', { id: `copilot-${kind}-heading` }, config.heading),
-      h('div', { class: 'row' }, [start, cancel]),
-    ]),
-    h('p', { class: 'muted' }, config.description),
+  const panel = h('details', { class: 'preparation-detail' }, [
+    h('summary', {}, kind === 'validation' ? 'Points à clarifier' : config.heading),
     status, output, retry,
   ]);
   if (showCopilotTerminal()) {
@@ -670,7 +763,10 @@ function renderCopilotAction(id, kind) {
       const currentOutput = `${job.status}:${job.output}`;
       if (currentOutput !== lastOutput) {
         output.innerHTML = '';
-        if (kind === 'estimation' && job.status === 'completed' && job.estimate) output.appendChild(renderEstimateSummary(job.estimate));
+        if (kind === 'estimation' && job.status === 'completed' && job.estimate) {
+          estimateTracking = null;
+          output.appendChild(renderEstimateSummary(job.estimate));
+        }
         else if (kind === 'validation' && job.status === 'completed' && job.review) output.appendChild(renderReviewSummary(job.review));
         else if (kind === 'verification' && job.status === 'completed' && job.verification) output.appendChild(renderVerificationSummary(job.verification));
         else if (job.status === 'completed' && job.html) output.appendChild(renderAnalysisHtml(job.html, 'https://fstq.visualstudio.com', []));
@@ -688,14 +784,17 @@ function renderCopilotAction(id, kind) {
     }
     if (running && polling === null) polling = window.setInterval(() => { if (!pending) refresh(); }, 1000);
     if (!running) stopPolling();
+    onChange();
   }
   function showError(error) {
     if (disposed) return;
     status.className = 'error';
     status.setAttribute('role', 'alert');
     status.textContent = error.message;
+    trackingError = error.message;
     retry.hidden = false;
     stopPolling();
+    onChange();
   }
   async function refresh() {
     if (disposed || pending) return;
@@ -706,10 +805,11 @@ function renderCopilotAction(id, kind) {
       if (disposed || request !== revision) return;
       job = data.job;
       loading = false;
+      trackingError = '';
       retry.hidden = true;
       update();
     } catch (error) {
-      if (request === revision) showError(error);
+      if (request === revision) { loading = false; showError(error); }
     } finally {
       pending = false;
     }
@@ -721,11 +821,13 @@ function renderCopilotAction(id, kind) {
     stopPolling();
     update();
     status.textContent = action === 'cancel' ? `Annulation de ${config.cancelNoun}…` : 'Lancement de Copilot…';
+    if (action === 'start') { trackingError = ''; onChange(); }
     try {
       const data = await api(`${endpoint}${action === 'cancel' ? '/cancel' : ''}`, { method: 'POST', body: {} });
       if (disposed) return;
       job = data.job;
       loading = false;
+      trackingError = '';
       retry.hidden = true;
       busy = false;
       update();
@@ -746,7 +848,7 @@ function renderCopilotAction(id, kind) {
     }
   };
   void refresh();
-  return { panel, dispose };
+  return { panel, dispose, change, snapshot: () => ({ kind, job, loading, busy, error: trackingError }) };
 }
 
 // ---------- calendrier ----------
@@ -1092,6 +1194,33 @@ function itemFlag(iso) {
   return 'quiet';
 }
 
+function effortAlerts(group) {
+  const alerts = group.children.flatMap(effortAlerts);
+  const item = group.item;
+  if (group.contextOnly || (item.type ?? '').trim().toLowerCase() !== 'task' || !item.parentId
+    || !/^(active|actif)$/i.test((item.state ?? '').trim())) return alerts;
+  const effort = item.effort;
+  if (!effort) return [...alerts, { id: item.id, reason: 'unknown' }];
+  if ([effort.originalEstimate, effort.remaining, effort.completed].every((value) => value === null)) {
+    return [...alerts, { id: item.id, reason: 'missing' }];
+  }
+  const updated = typeof effort.updatedAt === 'string' ? Date.parse(effort.updatedAt) : NaN;
+  if (!Number.isFinite(updated) || updated > Date.now()) return [...alerts, { id: item.id, reason: 'unknown' }];
+  if (Date.now() - updated > 20 * 60 * 60 * 1000) return [...alerts, { id: item.id, reason: 'stale' }];
+  return alerts;
+}
+
+function effortAlertText(alerts) {
+  const missing = alerts.filter((alert) => alert.reason === 'missing').length;
+  const stale = alerts.filter((alert) => alert.reason === 'stale').length;
+  const unknown = alerts.filter((alert) => alert.reason === 'unknown').length;
+  return [
+    missing ? `${missing} sans heures` : '',
+    stale ? `${stale} sans mise à jour des heures depuis plus de 20 h` : '',
+    unknown ? `${unknown} avec suivi des heures indisponible` : '',
+  ].filter(Boolean).join(' · ');
+}
+
 function strip({ clipFlag, href, cells }) {
   const clip = h('div', { class: clipFlag ? `clip ${clipFlag}` : 'clip' });
   const body = h('div', { class: 'strip-body' }, cells);
@@ -1168,17 +1297,25 @@ function renderPullRequestReviewCopy(pr) {
   return h('div', { class: 'pr-review-copy' }, [copy, feedback, manual]);
 }
 
-function renderRackRow(item, contextOnly = false, toggle = null, group = { item, children: [] }, showRepositories = false) {
+function renderRackRow(item, contextOnly = false, toggle = null, group = { item, children: [] }, showRepositories = false, isSubtask = false) {
   const flag = itemFlag(item.changedDate);
   const title = `${item.title}${contextOnly ? ' (parent)' : ''}`;
   const versions = workItemVersions(group);
   const titleLabel = h('span', { class: 'work-item-title-label' }, title);
-  const titleLink = item.url
-    ? h('a', {
-      class: 'work-item-title-link', href: item.url, target: '_blank', rel: 'noopener noreferrer',
-      ...workItemReadHandlers(versions),
+  const titleLink = !isSubtask
+    ? h('button', {
+      type: 'button', class: 'work-item-title-link', 'aria-label': `Analyse de #${item.id} : ${title}`,
+      onclick: () => openAnalysis(item.id),
+      onpointerenter: () => { prefetchAnalysis(item.id); },
+      onfocus: () => { prefetchAnalysis(item.id); },
     }, titleLabel)
     : titleLabel;
+  const idLink = item.url
+    ? h('a', {
+      href: item.url, target: '_blank', rel: 'noopener noreferrer', 'aria-label': `Ouvrir #${item.id} dans Azure DevOps`,
+      ...workItemReadHandlers(versions),
+    }, `#${item.id}`)
+    : document.createTextNode(`#${item.id}`);
   const indicator = h('span', { class: 'work-item-unread', role: 'img' });
   notificationIndicators.push(() => {
     const reason = workItemNotice(versions);
@@ -1186,31 +1323,266 @@ function renderRackRow(item, contextOnly = false, toggle = null, group = { item,
     indicator.setAttribute('aria-label', reason);
     indicator.setAttribute('title', reason);
   });
-  const titleContent = [titleLink, ...(toggle ? [toggle] : []), h('button', {
-    type: 'button', class: 'work-item-toggle', 'aria-label': `Analyse de #${item.id}`,
-    onclick: () => openAnalysis(item.id),
-    onpointerenter: () => { prefetchAnalysis(item.id); },
-    onfocus: () => { prefetchAnalysis(item.id); },
-  }, 'Analyse')];
+  const effortIndicator = h('span', { class: 'effort-alert', role: 'img' });
+  effortIndicators.push(() => {
+    const alerts = effortAlerts(group);
+    effortIndicator.hidden = !alerts.length;
+    const actionable = alerts.filter((alert) => alert.reason !== 'unknown');
+    effortIndicator.textContent = alerts.length > 1 ? `${alerts.length} sous-tâches à vérifier`
+      : actionable[0]?.reason === 'missing' ? 'Heures manquantes'
+      : actionable[0]?.reason === 'stale' ? 'Heures à actualiser' : 'Suivi indisponible';
+    effortIndicator.setAttribute('title', effortAlertText(alerts));
+    effortIndicator.setAttribute('aria-label', effortAlertText(alerts));
+    effortIndicator.className = alerts.some((alert) => alert.reason !== 'unknown') ? 'effort-alert' : 'effort-alert unknown';
+  });
+  const titleContent = [titleLink, ...(toggle ? [toggle] : []), effortIndicator];
   return strip({
     clipFlag: flag === 'quiet' ? null : flag,
     href: null,
     cells: [
-      h('span', { class: 'c-id' }, [document.createTextNode(`#${item.id}`), indicator]),
+      h('span', { class: 'c-id' }, [idLink, indicator]),
       h('span', { class: 'c-title' }, titleContent),
       showRepositories ? renderRepositoryCell(item) : h('span', { class: 'c-project' }, item.project),
       h('span', { class: 'c-state' }, item.state),
+      ...(showRepositories ? renderTimeCells(group, isSubtask) : []),
       h('span', { class: 'c-when' }, relativeTime(item.changedDate)),
     ],
   });
 }
 
-function renderWorkItemGroup(node, showRepositories = false) {
+function timeKey(id) {
+  const account = state.azure?.accountKey;
+  return account ? `nexus-fondftq:work-time:${encodeURIComponent(account)}:${id}` : null;
+}
+
+function readWorkTime(id) {
+  const key = timeKey(id);
+  if (!key) throw new Error('Connecte Azure DevOps pour enregistrer les heures.');
+  const raw = localStorage.getItem(key);
+  if (!raw) return { estimated: null, spent: null };
+  const value = JSON.parse(raw);
+  if (!value || ['estimated', 'spent'].some((field) => value[field] !== null && (typeof value[field] !== 'number' || !Number.isFinite(value[field]) || value[field] < 0))) {
+    throw new Error('Les heures enregistrées sont invalides.');
+  }
+  return value;
+}
+
+function workTimeTotals(node, isSubtask = false) {
+  const own = isSubtask ? { estimated: null, spent: null } : readWorkTime(node.item.id);
+  const effort = isSubtask ? node.item.effort : null;
+  const children = node.children.map((child) => workTimeTotals(child, true));
+  const hasChildEstimate = children.some((child) => child.hasEstimate);
+  const ai = estimateTracking?.estimates[node.item.id];
+  const ownEstimate = effort?.originalEstimate != null ? { minimum: effort.originalEstimate, maximum: effort.originalEstimate, source: 'Azure DevOps' }
+    : !isSubtask && own.estimated !== null ? { minimum: own.estimated, maximum: own.estimated, source: 'local antérieur' }
+    : ai ? { ...ai, source: 'Copilot' } : null;
+  const childEstimates = children.filter((child) => child.hasEstimate);
+  const estimates = [...childEstimates, ...(ownEstimate && (ownEstimate.source !== 'Copilot' || !hasChildEstimate) ? [ownEstimate] : [])];
+  const ownSpent = isSubtask ? effort?.completed ?? null : own.spent;
+  const ownRemaining = isSubtask ? effort?.remaining ?? null : null;
+  return {
+    ownEstimate,
+    childrenEstimate: childEstimates.length ? {
+      minimum: childEstimates.reduce((sum, entry) => sum + entry.minimum, 0),
+      maximum: childEstimates.reduce((sum, entry) => sum + entry.maximum, 0),
+      source: [...new Set(childEstimates.map((entry) => entry.source))].join(' + '),
+    } : null,
+    hasEstimate: estimates.length > 0,
+    minimum: estimates.reduce((sum, entry) => sum + entry.minimum, 0),
+    maximum: estimates.reduce((sum, entry) => sum + entry.maximum, 0),
+    source: [...new Set(estimates.map((entry) => entry.source))].join(' + '),
+    hasSpent: ownSpent !== null || children.some((child) => child.hasSpent),
+    spent: (ownSpent ?? 0) + children.reduce((sum, child) => sum + child.spent, 0),
+    hasRemaining: ownRemaining !== null || children.some((child) => child.hasRemaining),
+    remaining: (ownRemaining ?? 0) + children.reduce((sum, child) => sum + child.remaining, 0),
+    hasLocalSpent: (!isSubtask && own.spent !== null) || children.some((child) => child.hasLocalSpent),
+    incomplete: (isSubtask && !effort) || children.some((child) => child.incomplete),
+  };
+}
+
+function renderTimeCells(group, isSubtask = false) {
+  const estimate = h('span', { class: 'c-estimate time-value' });
+  const childrenEstimate = h('span', { class: 'c-subtask-estimate time-value' });
+  const remaining = h('span', { class: 'c-remaining time-value' });
+  const spent = h('span', { class: 'c-spent time-value' });
+  const error = h('p', { class: 'error', role: 'alert' });
+  const saved = h('span', { class: 'repository-source', role: 'status' });
+  const effort = group.item.effort;
+  const draftKey = `${state.azure?.accountKey}:${group.item.id}`;
+  let draft = isSubtask ? effortDrafts.get(draftKey) : null;
+  let baseline = draft?.baseline ?? (effort ? { ...effort } : null);
+  const estimatedInput = h('input', { type: 'text', inputmode: 'decimal', id: `estimate-${group.item.id}`, oninput: rememberDraft });
+  const remainingInput = h('input', { type: 'text', inputmode: 'decimal', id: `remaining-${group.item.id}`, oninput: rememberDraft });
+  const spentInput = h('input', { type: 'text', inputmode: 'decimal', id: `spent-${group.item.id}`, oninput: rememberDraft });
+  function rememberDraft() {
+    if (!baseline) return;
+    draft = { baseline, estimated: estimatedInput.value, remaining: remainingInput.value, spent: spentInput.value };
+    effortDrafts.set(draftKey, draft);
+  }
+  let legacy = null;
+  try {
+    legacy = readWorkTime(group.item.id);
+    estimatedInput.value = draft?.estimated ?? (effort?.originalEstimate == null ? '' : String(effort.originalEstimate));
+    remainingInput.value = draft?.remaining ?? (effort?.remaining == null ? '' : String(effort.remaining));
+    spentInput.value = draft?.spent ?? (effort?.completed == null ? '' : String(effort.completed));
+  } catch (problem) {
+    error.textContent = `Anciennes heures locales indisponibles : ${problem.message}`;
+  }
+  const save = h('button', { type: 'submit' }, 'Enregistrer');
+  save.disabled = !effort || baseline?.revision !== effort.revision;
+  if (effort && baseline?.revision !== effort.revision) error.textContent = 'La sous-tâche a changé dans Azure. Recharge les valeurs avant de sauvegarder.';
+  let saving = false;
+  const editor = h('details', { class: 'time-editor', ...(draft ? { open: '' } : {}) }, [
+    h('summary', {}, 'Modifier les heures Azure'),
+    h('form', { onsubmit: async (event) => {
+      event.preventDefault();
+      if (saving || !effort || !baseline || baseline.revision !== effort.revision) return;
+      try {
+        const parse = (input) => {
+          const text = input.value.trim().replace(',', '.');
+          if (!text) return null;
+          if (!/^\d+(?:\.\d+)?$/.test(text) || !Number.isFinite(Number(text))) throw new Error('Entre un nombre positif ou zéro, ou laisse le champ vide.');
+          return Number(text);
+        };
+        const values = { originalEstimate: parse(estimatedInput), remaining: parse(remainingInput), completed: parse(spentInput) };
+        const changes = Object.fromEntries(Object.entries(values).filter(([key, value]) => value !== baseline[key]));
+        if (!Object.keys(changes).length) {
+          error.textContent = 'Aucune modification à enregistrer.';
+          return;
+        }
+        saving = true;
+        save.disabled = true;
+        for (const input of [estimatedInput, remainingInput, spentInput]) input.disabled = true;
+        error.textContent = '';
+        saved.textContent = '';
+        const revision = state.azureConnectionRevision;
+        const result = await api(`/api/azure-devops/workitems/${group.item.id}/effort`, {
+          method: 'POST', body: { azureConnectionRevision: revision, revision: baseline.revision, changes },
+        });
+        if (result.azureConnectionRevision !== revision || state.azureConnectionRevision !== revision
+          || !result.effort || !Number.isSafeInteger(result.effort.revision) || result.effort.revision <= 0
+          || !['originalEstimate', 'remaining', 'completed'].every((key) => result.effort[key] === null || (typeof result.effort[key] === 'number' && Number.isFinite(result.effort[key]) && result.effort[key] >= 0))) {
+          throw new Error('Réponse Azure invalide ou connexion modifiée. Actualise pour vérifier les valeurs.');
+        }
+        Object.assign(effort, result.effort);
+        effort.updatedAt = result.effort.updatedAt ?? null;
+        effortDrafts.delete(draftKey);
+        draft = null;
+        baseline = { ...result.effort };
+        const currentItem = state.azure?.workItems?.find((item) => item.id === group.item.id);
+        if (currentItem && (!currentItem.effort || currentItem.effort.revision <= effort.revision)) currentItem.effort = effort;
+        if (state.azure) saveAzureCache(state.azure);
+        error.textContent = '';
+        for (const update of timeIndicators) update();
+        for (const update of effortIndicators) update();
+        editor.open = false;
+        saved.textContent = 'Enregistré dans Azure DevOps.';
+      } catch (problem) {
+        error.textContent = `Enregistrement impossible : ${problem.message}`;
+      } finally {
+        saving = false;
+        save.disabled = !effort || baseline?.revision !== effort.revision;
+        for (const input of [estimatedInput, remainingInput, spentInput]) input.disabled = !effort;
+      }
+    } }, [
+      h('label', { for: `estimate-${group.item.id}` }, 'Original Estimate (h)'),
+      estimatedInput,
+      h('label', { for: `remaining-${group.item.id}` }, 'Remaining (h)'),
+      remainingInput,
+      h('label', { for: `spent-${group.item.id}` }, 'Completed (h)'),
+      spentInput,
+      h('p', { class: 'muted' }, 'Ces valeurs seront enregistrées dans Azure DevOps. Un champ vide efface sa valeur.'),
+      save,
+    ]),
+    ...(effort ? [h('button', { type: 'button', onclick: () => {
+      if (saving) return;
+      effortDrafts.delete(draftKey);
+      draft = null;
+      baseline = { ...effort };
+      estimatedInput.value = effort.originalEstimate == null ? '' : String(effort.originalEstimate);
+      remainingInput.value = effort.remaining == null ? '' : String(effort.remaining);
+      spentInput.value = effort.completed == null ? '' : String(effort.completed);
+      save.disabled = false;
+      error.textContent = '';
+      saved.textContent = '';
+    } }, 'Recharger les valeurs affichées')] : []),
+    ...(!effort ? [h('p', { class: 'error' }, 'Heures Azure indisponibles. Actualise les tâches avant de modifier.')] : []),
+    ...(isSubtask && legacy && (legacy.estimated !== null || legacy.spent !== null) ? [
+      h('p', { class: 'muted' }, `Anciennes heures locales : estimation ${legacy.estimated ?? '—'} h, temps réel ${legacy.spent ?? '—'} h. Elles ne sont pas envoyées automatiquement.`),
+      h('button', { type: 'button', onclick: () => {
+        if (saving) return;
+        if (legacy.estimated !== null) estimatedInput.value = String(legacy.estimated);
+        if (legacy.spent !== null) spentInput.value = String(legacy.spent);
+        rememberDraft();
+      } }, 'Copier les anciennes heures dans le formulaire'),
+    ] : []),
+    error,
+  ]);
+  if (!effort) for (const input of [estimatedInput, remainingInput, spentInput]) input.disabled = true;
+  timeIndicators.push(() => {
+    try {
+      const total = workTimeTotals(group, isSubtask);
+      const format = (number) => number.toLocaleString('fr-CA', { maximumFractionDigits: 20 });
+      const range = (value) => `${format(value.minimum)}${value.minimum === value.maximum ? '' : ` – ${format(value.maximum)}`} h`;
+      const own = total.ownEstimate;
+      const unavailable = isSubtask && !group.item.effort;
+      estimate.textContent = own ? range(own) : unavailable ? 'Indisponible' : estimateTracking?.loading ? 'Chargement…' : estimateTracking?.error ? 'Indisponible' : '—';
+      estimate.appendChild(h('small', {
+        class: !own && !unavailable && !estimateTracking?.loading && !estimateTracking?.error ? 'estimate-missing' : '',
+      }, own ? own.source === 'Copilot' ? 'Estimé par Copilot' : own.source === 'Azure DevOps' ? 'Original Estimate · Azure' : 'Estimation locale antérieure' : unavailable ? 'Heures Azure indisponibles' : estimateTracking?.loading || estimateTracking?.error ? '' : 'Non estimé'));
+      childrenEstimate.textContent = total.childrenEstimate ? range(total.childrenEstimate) : total.incomplete ? 'Indisponible' : '—';
+      childrenEstimate.appendChild(h('small', {}, total.childrenEstimate ? `Sous-tâches : ${total.childrenEstimate.source} · valeurs disponibles` : group.children.length ? total.incomplete ? 'Données Azure incomplètes' : 'Sous-tâches non estimées' : 'Sans sous-tâche'));
+      remaining.textContent = total.hasRemaining ? `${format(total.remaining)} h` : total.incomplete ? 'Indisponible' : '—';
+      remaining.appendChild(h('small', {}, total.incomplete ? 'Remaining · données incomplètes' : group.children.length ? 'Remaining · total Azure' : 'Remaining · Azure'));
+      spent.textContent = total.hasSpent ? `${format(total.spent)} h` : total.incomplete ? 'Indisponible' : '—';
+      spent.appendChild(h('small', {}, total.incomplete ? 'Completed · données incomplètes' : total.hasLocalSpent ? 'Completed Azure + temps local antérieur' : group.children.length ? 'Completed · total Azure' : 'Completed · Azure'));
+    } catch (problem) {
+      estimate.textContent = 'Indisponible';
+      childrenEstimate.textContent = 'Indisponible';
+      remaining.textContent = 'Indisponible';
+      spent.textContent = 'Indisponible';
+      error.textContent = `Heures indisponibles : ${problem.message}`;
+    }
+  });
+  return [h('span', { class: 'c-time-estimate' }, [estimate, ...(isSubtask ? [editor, saved] : [error])]), childrenEstimate, remaining, spent];
+}
+
+function refreshEstimates(groups) {
+  const ids = [];
+  const collect = (node) => { ids.push(node.item.id); node.children.forEach(collect); };
+  groups.forEach(collect);
+  const account = state.azure?.accountKey;
+  if (!account || !ids.length) return;
+  const key = `${account}:${state.azureConnectionRevision}:${ids.join(',')}`;
+  if (estimateTracking?.key === key) return;
+  const tracking = { key, estimates: {}, error: '', loading: true };
+  estimateTracking = tracking;
+  Promise.all(Array.from({ length: Math.ceil(ids.length / 200) }, (_, index) =>
+    api(`/api/copilot/estimates?ids=${ids.slice(index * 200, (index + 1) * 200).join(',')}`)))
+    .then((results) => {
+      if (estimateTracking !== tracking) return;
+      for (const result of results) {
+        if (result.azureConnectionRevision !== state.azureConnectionRevision || !result.estimates || typeof result.estimates !== 'object') {
+          throw new Error('Réponse d’estimation invalide ou connexion modifiée.');
+        }
+        Object.assign(tracking.estimates, result.estimates);
+      }
+    })
+    .catch((problem) => { if (estimateTracking === tracking) tracking.error = `Estimations Copilot indisponibles : ${problem.message}`; })
+    .finally(() => {
+      if (estimateTracking === tracking) {
+        tracking.loading = false;
+        for (const update of timeIndicators) update();
+      }
+    });
+}
+
+function renderWorkItemGroup(node, showRepositories = false, isSubtask = false) {
   const rowClass = `work-item-row${node.item.url ? ' is-link' : ''}${showRepositories ? ' has-repositories' : ''}`;
-  if (!node.children.length) return h('div', { class: rowClass }, renderRackRow(node.item, node.contextOnly, null, node, showRepositories));
+  if (!node.children.length) return h('div', { class: rowClass }, renderRackRow(node.item, node.contextOnly, null, node, showRepositories, isSubtask));
 
   const expanded = state.expandedWorkItems.has(node.item.id);
-  const children = h('div', { class: 'work-item-children' }, node.children.map((child) => renderWorkItemGroup(child, showRepositories)));
+  const children = h('div', { class: 'work-item-children' }, node.children.map((child) => renderWorkItemGroup(child, showRepositories, true)));
   children.hidden = !expanded;
   const toggle = h('button', {
     type: 'button',
@@ -1225,7 +1597,7 @@ function renderWorkItemGroup(node, showRepositories = false) {
     },
   }, `Sous-tâches (${node.children.length})`);
   return h('div', { class: 'work-item-group' }, [
-    h('div', { class: rowClass }, [renderRackRow(node.item, node.contextOnly, toggle, node, showRepositories)]),
+    h('div', { class: rowClass }, [renderRackRow(node.item, node.contextOnly, toggle, node, showRepositories, isSubtask)]),
     children,
   ]);
 }
@@ -1235,7 +1607,10 @@ const AZURE_CACHE_KEY = 'copilot-hub:azure-dashboard';
 function isCachedDashboard(data) {
   const isWorkItem = (item) => item && typeof item.id === 'number'
     && ['title', 'state', 'project', 'url', 'changedDate'].every((field) => typeof item[field] === 'string')
-    && (item.type === undefined || typeof item.type === 'string');
+    && (item.type === undefined || typeof item.type === 'string')
+    && (item.effort === undefined || (item.effort && Number.isSafeInteger(item.effort.revision) && item.effort.revision > 0
+      && ['originalEstimate', 'remaining', 'completed'].every((field) => item.effort[field] === null
+        || (typeof item.effort[field] === 'number' && Number.isFinite(item.effort[field]) && item.effort[field] >= 0))));
   const isPullRequest = (pr) => pr && typeof pr.id === 'number' && typeof pr.commentCount === 'number'
     && ['title', 'project', 'repository', 'url'].every((field) => typeof pr[field] === 'string');
   const isError = (err) => err && ['project', 'section', 'message'].every((field) => typeof err[field] === 'string');
@@ -1543,6 +1918,7 @@ function refreshManually(focus) {
 function renderOverview({ focus, refresh = true } = {}) {
   notificationIndicators = [];
   repositoryIndicators = [];
+  effortIndicators = [];
   if (refresh && !azureRequest && (!state.azureLoadedAt || Date.now() - state.azureLoadedAt >= AZURE_REFRESH_INTERVAL)) {
     refreshAzure();
   }
@@ -1589,6 +1965,25 @@ function renderOverview({ focus, refresh = true } = {}) {
     h('div', { class: 'tile' }, [h('div', { class: 'n' }, String(fresh)), h('div', { class: 'l' }, 'Mis à jour récemment')]),
   ]);
   content.appendChild(tiles);
+
+  if (!focus) {
+    const bannerText = h('span', {});
+    const banner = h('div', { class: 'effort-banner', role: 'status' }, [
+      h('strong', {}, 'Suivi des heures'),
+      bannerText,
+      h('button', { type: 'button', onclick: () => {
+        state.workItemFilter = 'all';
+        navigate('workitems');
+      } }, 'Voir les tâches'),
+    ]);
+    effortIndicators.push(() => {
+      const alerts = groups.flatMap(effortAlerts);
+      banner.hidden = !alerts.length;
+      bannerText.textContent = `${effortAlertText(alerts)} parmi les sous-tâches actives assignées.`;
+      banner.className = alerts.some((alert) => alert.reason !== 'unknown') ? 'effort-banner' : 'effort-banner unknown';
+    });
+    content.appendChild(banner);
+  }
 
   const sections = h('div', { class: 'sections' });
 
@@ -1668,16 +2063,18 @@ function renderOverview({ focus, refresh = true } = {}) {
   }
 
   content.appendChild(sections);
+  for (const update of effortIndicators) update();
   renderShell(focus ?? 'overview', content, true);
 }
 
-function buildRackBody(rows, dateLabel = '', projectLabel = 'Projet') {
+function buildRackBody(rows, dateLabel = '', projectLabel = 'Projet', showTimes = false) {
   const rack = h('div', { class: 'rack' }, [
     h('div', { class: 'rack-head' }, [
       h('span', { class: 'c-id' }, 'ID'),
       h('span', { class: 'c-title' }, 'Titre'),
       h('span', { class: 'c-project' }, projectLabel),
       h('span', { class: 'c-state' }, 'État'),
+      ...(showTimes ? [h('span', { class: 'c-time-estimate' }, 'Estimation'), h('span', { class: 'c-subtask-estimate' }, 'Estimé sous-tâches'), h('span', { class: 'c-remaining' }, 'Restant'), h('span', { class: 'c-spent' }, 'Complété')] : []),
       h('span', { class: 'c-when' }, dateLabel),
     ]),
   ]);
@@ -1698,11 +2095,20 @@ function wrapRack(title, rows, projectLabel = 'Projet') {
 
 function renderWorkItemsSection(groups, focus) {
   const showRepositories = focus === 'workitems';
-  const wrap = h('div', { class: showRepositories ? 'work-items-repositories' : '' });
+  timeIndicators = [];
+  const wrap = h('div', { class: showRepositories ? 'work-items-repositories' : 'work-items-overview' });
   wrap.appendChild(h('h2', {}, 'Éléments de travail'));
   if (showRepositories) {
     wrap.appendChild(renderRepositoryProgress());
     if (typeof state.azure?.accountKey === 'string') refreshRepositoryAssociations();
+    refreshEstimates(groups);
+    const timeStatus = h('p', { class: 'error', role: 'status' });
+    timeStatus.hidden = true;
+    timeIndicators.push(() => {
+      timeStatus.textContent = estimateTracking?.error || '';
+      timeStatus.hidden = !estimateTracking?.error;
+    });
+    wrap.appendChild(timeStatus);
   }
 
   const states = Array.from(new Set(groups.map((group) => group.item.state))).sort();
@@ -1743,7 +2149,8 @@ function renderWorkItemsSection(groups, focus) {
   const predicate = state[filterKey] === MY_COURT_FILTER ? isInMyCourt
     : state[filterKey] === ANALYST_FILTER ? isTestableByAnalyst
     : state[filterKey] === 'all' ? () => true : (i) => i.state === state[filterKey];
-  wrap.appendChild(buildRackBody(grouped(predicate).map((group) => renderWorkItemGroup(group, showRepositories)), '', showRepositories ? 'Dépôts concernés' : 'Projet'));
+  wrap.appendChild(buildRackBody(grouped(predicate).map((group) => renderWorkItemGroup(group, showRepositories)), '', showRepositories ? 'Dépôts concernés' : 'Projet', showRepositories));
+  if (showRepositories) for (const update of timeIndicators) update();
   return wrap;
 }
 
@@ -1835,15 +2242,15 @@ function renderRepositoryProgress() {
   const retry = h('button', { type: 'button', onclick: () => refreshRepositoryAssociations(true) }, 'Réessayer l’association');
   retry.hidden = true;
   const warnings = h('details', { class: 'repository-warnings' });
+  const container = h('div', { class: 'repository-progress' }, [progress, retry, warnings]);
   const update = () => {
     const tracking = repositoryTracking;
     const data = tracking?.data;
-    const error = tracking?.error || data?.error;
+    const error = tracking?.error || data?.error || (data?.status === 'failed' ? 'L’association des dépôts a échoué.' : '');
+    const loading = !!tracking && (!!tracking.request || !data || data.status === 'running' || data.status === 'idle');
     progress.className = error ? 'error' : 'muted';
-    const counters = data ? `${data.processed}/${data.total} éléments · ${data.copilotCalls} appel${data.copilotCalls > 1 ? 's' : ''} Copilot · ${data.cacheHits} en cache` : '';
-    progress.textContent = error ? `${error}${counters ? ` · ${counters}` : ''}`
-      : data?.status === 'completed' ? `Association terminée · ${counters}`
-      : `Recherche des dépôts en arrière-plan${counters ? ` · ${counters}` : '…'}`;
+    progress.textContent = error || (data ? `Recherche des dépôts · ${data.processed}/${data.total}` : 'Recherche des dépôts…');
+    progress.hidden = !error && !loading;
     retry.hidden = !error;
     retry.disabled = !!tracking?.request;
     retry.setAttribute('aria-busy', String(!!tracking?.request));
@@ -1854,13 +2261,11 @@ function renderRepositoryProgress() {
       warnings.appendChild(h('summary', {}, `${data.warnings.length} point${data.warnings.length > 1 ? 's' : ''} à vérifier`));
       for (const warning of data.warnings) warnings.appendChild(h('p', { class: 'muted' }, warning));
     }
+    container.hidden = progress.hidden && retry.hidden && warnings.hidden;
   };
   repositoryIndicators.push(update);
   update();
-  return h('div', { class: 'repository-progress' }, [
-    h('p', { class: 'muted' }, 'Association automatique : Dans ma cour d’abord, puis Testable par l’analyste. Les cas incertains transmettent à Copilot les titres, extraits descriptifs et exemples de PR liés. Aucun code ni image ; résultats conservés en cache.'),
-    progress, retry, warnings,
-  ]);
+  return container;
 }
 
 async function confirmRepositoryAssociation(item, repositoryIds) {
@@ -1899,7 +2304,10 @@ function renderRepositoryCell(item) {
       const suggested = !association.confirmed && association.matches.some((match) => ['title', 'copilot'].includes(match.source));
       for (const match of association.matches) {
         cell.appendChild(h('span', { class: 'repository-match', title: match.reason }, [
-          h('a', { href: match.repository.url, target: '_blank', rel: 'noopener noreferrer' }, match.repository.name),
+          h('a', {
+            href: match.repository.url, target: '_blank', rel: 'noopener noreferrer',
+            'aria-label': `Ouvrir le dépôt ${match.repository.name} dans Azure DevOps (nouvel onglet)`,
+          }, match.repository.name),
           h('span', { class: 'repository-source' }, labels[match.source]),
           ...(suggested && ['title', 'copilot'].includes(match.source)
             ? [action('✓ C’est le bon', `Valider ${match.repository.name} comme dépôt de #${item.id}`, [match.repository.id])]

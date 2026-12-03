@@ -190,11 +190,18 @@ describe('Azure DevOps dashboard', () => {
       if (path.endsWith('/projects')) return json({ value: [{ id: 'p1', name: 'Projet 1' }] });
       if (path.endsWith('/wiql')) return json({ workItems: [1, 2, 3, 4].map((id) => ({ id })) });
       if (path.endsWith('/pullrequests')) return json({ value: [] });
+      if (path.endsWith('/1/updates')) return json({ value: [
+        { rev: 7, fields: { 'System.ChangedDate': { newValue: '2026-11-20T00:00:00Z' },
+          'Microsoft.VSTS.Scheduling.RemainingWork': { newValue: 0 } } },
+      ] });
       if (path.endsWith('/workitemsbatch')) {
         const body = JSON.parse(String(init?.body)) as { ids: number[]; fields: string[]; errorPolicy: string };
         calls.push(body);
         if (body.errorPolicy === 'Fail') return json({ value: [
-          { id: 1, fields: fields('Sous-tâche', 'Task', 10) },
+          { id: 1, rev: 7, fields: { ...fields('Sous-tâche', 'Task', 10),
+            'Microsoft.VSTS.Scheduling.OriginalEstimate': 4,
+            'Microsoft.VSTS.Scheduling.RemainingWork': 0,
+            'Microsoft.VSTS.Scheduling.CompletedWork': 2 } },
           { id: 2, fields: fields('Autre sous-tâche', 'Task', 10) },
           { id: 3, fields: fields('Story', 'User Story', 99) },
           { id: 4, fields: fields('Parent inaccessible', 'Task', 11) },
@@ -210,6 +217,8 @@ describe('Azure DevOps dashboard', () => {
     expect(calls[1]?.errorPolicy).toBe('Omit');
     expect(result.workItems).toHaveLength(4);
     expect(result.workItems[0]?.parentId).toBe(10);
+    expect(result.workItems[0]?.effort).toEqual({ revision: 7, originalEstimate: 4, remaining: 0, completed: 2, updatedAt: '2026-11-20T00:00:00Z' });
+    expect(calls[0]?.fields).toContain('Microsoft.VSTS.Scheduling.RemainingWork');
     expect(result.contextParents).toHaveLength(1);
     expect(result.contextParents[0]).toMatchObject({
       id: 10,
@@ -217,6 +226,49 @@ describe('Azure DevOps dashboard', () => {
       url: 'https://fstq.visualstudio.com/Autre%20projet/_workitems/edit/10',
     });
     expect(result.errors).toEqual([{ project: 'Projet 1', section: 'Parents des tâches', message: 'Parents inaccessibles ou incomplets : 11' }]);
+  });
+
+  it('retrouve la dernière modification des heures dans les pages d’historique, sans confondre avec une autre modification', async () => {
+      const calls: string[] = [];
+      const fetchMock: typeof fetch = async (input, init) => {
+        const url = new URL(String(input));
+        const path = url.pathname;
+        if (path.endsWith('/connectionData')) return json({ authenticatedUser: { id: userId } });
+        if (path.endsWith('/projects')) return json({ value: [{ id: 'p', name: 'Projet' }] });
+        if (path.endsWith('/wiql')) return json({ workItems: [1, 2, 3].map((id) => ({ id })) });
+        if (path.endsWith('/pullrequests')) return json({ value: [] });
+        if (path.endsWith('/workitemsbatch')) {
+          const body = JSON.parse(String(init?.body)) as { errorPolicy: string };
+          if (body.errorPolicy === 'Omit') return json({ value: [{ id: 9, fields: {
+            'System.Title': 'Parent', 'System.State': 'Active', 'System.WorkItemType': 'User Story',
+            'System.ChangedDate': '2026-12-02T00:00:00Z', 'System.TeamProject': 'Projet',
+          } }] });
+          return json({ value: [1, 2, 3].map((id) => ({ id, rev: 3, fields: {
+            'System.Title': `Sous-tâche ${id}`, 'System.State': 'Active', 'System.WorkItemType': 'Task',
+            'System.ChangedDate': '2026-12-02T00:00:00Z', 'System.Parent': 9,
+            ...(id !== 3 ? { 'Microsoft.VSTS.Scheduling.CompletedWork': 0 } : {}),
+          } })) });
+        }
+        if (path.endsWith('/updates')) {
+          calls.push(`${path}:${url.searchParams.get('$skip')}`);
+          if (path.includes('/2/')) return new Response(null, { status: 403 });
+          if (url.searchParams.get('$skip') === '0') return json({ value: [
+            { rev: 1, fields: { 'System.ChangedDate': { newValue: '2026-11-29T00:00:00Z' },
+              'Microsoft.VSTS.Scheduling.CompletedWork': { newValue: 0 } } },
+            { rev: 2, fields: { 'System.ChangedDate': { newValue: '2026-12-01T00:00:00Z' },
+              'Microsoft.VSTS.Scheduling.RemainingWork': { newValue: 3 } } },
+          ] });
+          return json({ value: [{ rev: 3, fields: { 'System.ChangedDate': { newValue: '2026-12-02T00:00:00Z' }, 'System.Title': { newValue: 'Autre titre' } } }] });
+        }
+        throw new Error(`Unexpected request: ${path}`);
+      };
+      const result = await getAzureDashboard(async () => 'Bearer test', fetchMock);
+      expect(result.workItems[0]?.effort?.updatedAt).toBe('2026-12-01T00:00:00Z');
+      expect(result.workItems[1]?.effort?.updatedAt).toBeNull();
+      expect(result.workItems[2]?.effort?.updatedAt).toBeUndefined();
+      expect(calls).toContain('/p/_apis/wit/workitems/1/updates:2');
+      expect(calls.some((path) => path.includes('/3/'))).toBe(false);
+      expect(result.errors).toContainEqual({ project: 'Projet', section: 'Historique des heures', message: '#2 : Azure DevOps : erreur HTTP 403' });
   });
 
   it('conserve les tâches assignées si le chargement de leurs parents échoue', async () => {

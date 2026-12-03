@@ -445,8 +445,13 @@ p {
 .work-item-row .c-title {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
+  white-space: normal;
   gap: 8px;
   overflow: visible;
+}
+.has-repositories .strip-body {
+  align-items: flex-start;
 }
 .repository-progress {
   margin-bottom: 20px;
@@ -463,7 +468,20 @@ p {
 }
 .work-items-repositories .rack-head .c-project,
 .work-item-row .repository-links {
-  width: 220px;
+  width: 185px;
+}
+.work-items-repositories .c-state {
+  width: 105px;
+}
+.work-items-repositories .c-when {
+  display: none;
+}
+.work-items-repositories .work-item-row .c-title {
+  flex-wrap: wrap;
+  white-space: normal;
+}
+.work-items-repositories .work-item-title-link {
+  flex: 0 1 100%;
 }
 .work-item-row .repository-links {
   display: flex;
@@ -473,6 +491,130 @@ p {
   overflow: visible;
   overflow-wrap: anywhere;
 }
+.work-items-repositories .c-time-estimate {
+  width: 140px;
+  flex: none;
+  padding-right: 10px;
+}
+.work-items-repositories .c-subtask-estimate {
+  width: 150px;
+  flex: none;
+  padding-right: 10px;
+}
+.work-items-repositories .c-spent {
+  width: 105px;
+  flex: none;
+  padding-right: 10px;
+}
+.work-items-repositories .c-remaining {
+  width: 100px;
+  flex: none;
+  padding-right: 10px;
+}
+.time-value {
+  display: block;
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+.time-value small {
+  display: block;
+  color: var(--text-dim);
+  font-family: var(--font-sans);
+}
+.estimate-missing::before {
+  content: '';
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  margin-right: 5px;
+  border-radius: 50%;
+  background: var(--amber);
+}
+.effort-alert {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 5px;
+  color: var(--amber);
+  font-size: var(--text-xs);
+  white-space: normal;
+  flex: 0 1 auto;
+}
+.effort-alert::before {
+  content: '';
+  width: 7px;
+  height: 7px;
+  flex: none;
+  border-radius: 50%;
+  background: currentColor;
+}
+.effort-alert.unknown {
+  color: var(--text-dim);
+}
+.effort-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 14px;
+  margin: 18px 0;
+  padding: 12px 14px;
+  border: 1px solid var(--amber);
+  border-radius: 6px;
+  font-size: var(--text-sm);
+}
+.effort-banner[hidden], .effort-alert[hidden] {
+  display: none;
+}
+.effort-banner strong {
+  color: var(--amber);
+}
+.effort-banner button {
+  margin-left: auto;
+}
+.effort-banner.unknown {
+  border-color: var(--border-soft);
+}
+.effort-banner.unknown strong {
+  color: var(--text-dim);
+}
+.time-editor {
+  position: relative;
+  z-index: 1;
+  font-size: var(--text-xs);
+}
+.time-editor summary {
+  cursor: pointer;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  white-space: normal;
+}
+.time-editor form {
+  display: grid;
+  gap: 6px;
+  padding: 10px 0;
+}
+.time-editor input {
+  width: 100%;
+}
+.verification-findings {
+  max-width: 75ch;
+}
+.verification-findings h2 {
+  margin: 24px 0 10px;
+  font-size: var(--text-lg);
+}
+.verification-point {
+  border-bottom: 1px solid var(--border-soft);
+  padding: 12px 0;
+}
+.verification-point summary {
+  cursor: pointer;
+  font-weight: 600;
+  line-height: 1.5;
+}
+.verification-point > :not(summary) {
+  color: var(--text-dim);
+  line-height: 1.6;
+}
 .repository-match {
   display: flex;
   flex-direction: column;
@@ -480,6 +622,7 @@ p {
 }
 .repository-match a {
   color: var(--text);
+  text-decoration: underline;
   text-underline-offset: 3px;
 }
 .repository-match a:hover {
@@ -513,10 +656,20 @@ p {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.work-item-title-link::after {
-  content: '';
-  position: absolute;
-  inset: 0;
+button.work-item-title-link {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--interactive);
+  font: inherit;
+  text-align: left;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.work-item-row .c-id a {
+  color: var(--text-dim);
+  text-decoration: underline;
+  text-underline-offset: 3px;
 }
 .work-item-toggle {
   position: relative;
@@ -534,6 +687,8 @@ p {
   margin: 24px 0;
   align-items: start;
 }
+.analysis-documents { grid-column: 2; grid-row: 1; }
+.analysis-sources { grid-column: 1; grid-row: 1; }
 .analysis-source {
   margin-bottom: 18px;
 }
@@ -547,6 +702,19 @@ p {
 .analysis-sources h2:not(:first-child),
 .analysis-documents > h2:not(:first-child) {
   margin-top: 24px;
+}
+.analysis-related {
+  margin-top: 24px;
+  border-top: 1px solid var(--border);
+  padding-top: 16px;
+}
+.analysis-related > summary {
+  cursor: pointer;
+  font-weight: 700;
+}
+.analysis-related h3 {
+  margin: 20px 0 8px;
+  overflow-wrap: anywhere;
 }
 .analysis-document {
   border: 1px solid var(--border);
@@ -628,6 +796,16 @@ p {
   .analysis-layout {
     grid-template-columns: minmax(0, 1fr);
     gap: 12px;
+  }
+  .analysis-documents,
+  .analysis-sources { grid-column: auto; grid-row: auto; }
+}
+@media (max-width: 1100px) {
+  .work-items-overview .rack-head .c-project,
+  .work-items-overview .work-item-row .c-project,
+  .work-items-overview .rack-head .c-when,
+  .work-items-overview .work-item-row .c-when {
+    display: none;
   }
 }
 .c-id {
@@ -1129,6 +1307,34 @@ pre.command {
   font-weight: 700;
 }
 
+.preparation-overview {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 190px), 1fr));
+  gap: 12px;
+  margin: 16px 0;
+}
+
+.preparation-metric {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
+
+.preparation-warning { font-size: 0.875rem; }
+
+.preparation-detail {
+  border-top: 1px solid var(--border);
+  padding: 12px 0;
+}
+
+.preparation-detail > summary {
+  cursor: pointer;
+  font-weight: 600;
+}
+
 .copilot-heading .row,
 .copilot-connection .row {
   flex-wrap: wrap;
@@ -1307,10 +1513,43 @@ pre.command {
   }
   .has-repositories .c-title,
   .has-repositories .repository-links,
-  .has-repositories .c-state {
+  .has-repositories .c-state,
+  .has-repositories .c-time-estimate,
+  .has-repositories .c-subtask-estimate,
+  .has-repositories .c-remaining,
+  .has-repositories .c-spent {
     grid-column: 2;
     width: auto;
     padding-right: 0;
+  }
+
+  @media (min-width: 1001px) and (max-width: 1250px) {
+    .work-items-repositories .rack-head {
+      display: none;
+    }
+    .has-repositories .strip-body {
+      display: grid;
+      grid-template-columns: 52px minmax(0, 1fr);
+      gap: 10px 12px;
+    }
+    .has-repositories .c-id {
+      grid-column: 1;
+      width: auto;
+    }
+    .has-repositories .c-title,
+    .has-repositories .repository-links,
+    .has-repositories .c-state,
+    .has-repositories .c-time-estimate,
+    .has-repositories .c-subtask-estimate,
+    .has-repositories .c-remaining,
+    .has-repositories .c-spent {
+      grid-column: 2;
+      width: auto;
+      padding-right: 0;
+    }
+    .has-repositories .c-when {
+      display: none;
+    }
   }
   .has-repositories .c-when {
     display: none;

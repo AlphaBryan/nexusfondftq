@@ -5,8 +5,8 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { CopilotClientOptions, CopilotSession, CreateSessionOptions, GetAuthStatusResponse, MessageOptions } from '@microsoft/copilot-sdk';
 import type { AnalysisContext } from './azure-analysis.js';
-import { CopilotService, copilotContext } from './copilot.js';
-import { FOND_WORKSPACE_ROOT, HUB_REPO_ROOT } from './paths.js';
+import { CopilotService, copilotContext, verificationBrief } from './copilot.js';
+import { FOND_WORKSPACE_ROOT } from './paths.js';
 
 type LoginBegin = Awaited<ReturnType<CopilotSession['rpc']['accounts']['login']['begin']>>;
 type LoginStep = Awaited<ReturnType<CopilotSession['rpc']['accounts']['login']['advance']>>;
@@ -246,14 +246,14 @@ describe('Copilot', () => {
     expect(sdk.stop).toHaveBeenCalledTimes(2);
   });
 
-  it('charge le vrai skill, isole la session sans outils, affiche la sortie progressive puis nettoie la session', async () => {
+  it('charge le vrai skill, autorise la lecture bornée, affiche la sortie progressive puis nettoie la session', async () => {
     const answer = deferred<Awaited<ReturnType<typeof sdk.session.sendAndWait>>>();
     sdk.session.sendAndWait.mockReturnValueOnce(answer.promise);
     const job = service.start(42, async () => context);
     await vi.waitFor(() => expect(sdk.session.sendAndWait).toHaveBeenCalledOnce());
     const options = sdk.createSession.mock.calls[0]![0];
     expect(options).toMatchObject({
-      tools: { availableTools: [], manageScheduleEnabled: false }, enableConfigDiscovery: false,
+      tools: { manageScheduleEnabled: false }, enableConfigDiscovery: false,
       instructions: { skipCustomInstructions: true, onDemandDiscovery: false },
       git: { enableHostGitOperations: false, coauthorEnabled: false },
       hooks: { enableRepositoryHooks: false },
@@ -267,11 +267,12 @@ describe('Copilot', () => {
       },
     });
     expect(sdk.session.rpc.options.update).toHaveBeenCalledWith({ plugins: { installed: [] } });
-    expect(options.workingDirectory).not.toBe(HUB_REPO_ROOT);
+    expect(options.workingDirectory).toBe(FOND_WORKSPACE_ROOT);
     expect(options.systemMessage).toMatchObject({ mode: 'replace', content: expect.stringContaining('# Estimation indicative') });
     expect(sdk.session.sendAndWait.mock.calls[0]![0].prompt).toContain('"highlights":[{"text":"filtre optionnel"');
-    expect(options.permissions!.onRequest!({ kind: 'read', path: 'example.txt', intention: 'Inspecter' }, { sessionId: 'test' })).toMatchObject({ kind: 'reject' });
-    sdk.session.on.mock.calls[0]![1]({ data: { deltaContent: 'Réponse en cours' } });
+    expect(options.permissions!.onRequest!({ kind: 'read', path: 'example.txt', intention: 'Inspecter' }, { sessionId: 'test' })).toMatchObject({ kind: 'approve-once' });
+    expect(options.permissions!.onRequest!({ kind: 'write', intention: 'x', fileName: 'x', diff: '', canOfferSessionApproval: false }, { sessionId: 'test' })).toMatchObject({ kind: 'reject' });
+    sdk.session.on.mock.calls.find(([event]) => event === 'assistant.message_delta')![1]({ data: { deltaContent: 'Réponse en cours' } });
     expect(service.get(42)).toMatchObject({ id: job.id, status: 'running', output: 'Réponse en cours' });
     answer.resolve({ data: { content: estimateOutput } });
     await vi.waitFor(() => expect(service.get(42)?.finishedAt).toBeDefined());
@@ -281,7 +282,57 @@ describe('Copilot', () => {
     });
     expect(sdk.session.sendAndWait.mock.calls[0]![0].responseSchema).toMatchObject({ type: 'object', required: ['canEstimate', 'steps', 'details'] });
     expect(sdk.deleteSession).toHaveBeenCalledWith('synthetic-session');
-    expect(existsSync(options.workingDirectory!)).toBe(false);
+    expect(service.get(42)?.estimate?.detailsHtml).toContain('aucun outil n’a été exécuté');
+  });
+
+  it('transmet la demande d’ajustement et le wiki séparément avec les consignes de périmètre', async () => {
+    const adjustment: AnalysisContext = {
+      ...context,
+      workItemId: 296178,
+      sources: [{ ...context.sources[0]!, id: 296178, via: null, sections: [{
+        ...context.sources[0]!.sections[0]!, html: '<p>Ajouter un appel de métadonnées.</p>', highlights: [],
+      }] }],
+      wikis: [{ ...context.wikis[0]!, sourceIds: [296178], html: '<p>Analyse complète du processus existant.</p>' }],
+    };
+    service.start(296178, async () => adjustment);
+    await vi.waitFor(() => expect(service.get(296178)?.finishedAt).toBeDefined());
+    const prompt = sdk.session.sendAndWait.mock.calls[0]![0].prompt;
+    expect(prompt).toContain('"workItemId":296178');
+    expect(prompt).toContain('Ajouter un appel de métadonnées.');
+    expect(prompt).toContain('Analyse complète du processus existant.');
+    expect(sdk.createSession.mock.calls[0]![0].systemMessage).toMatchObject({
+      content: expect.stringContaining('pas sur la réalisation de toute l\'analyse'),
+    });
+  });
+
+  it('conserve les notes de la tâche et la provenance des surlignages dans le périmètre', () => {
+    const main = context.sources[0]!;
+    const related = { ...main, id: 43, title: 'Interface liée', via: { from: 42, relation: 'Élément lié' } };
+    const scoped: AnalysisContext = {
+      ...context,
+      sources: [{ ...main, sections: [...main.sections, { ...main.sections[0]!, name: 'Notes', html: '<p>Backend uniquement.</p>', highlights: [] }] }, related],
+      wikis: [{ ...context.wikis[0]!, sourceIds: [43], highlights: [{ text: 'Interface', context: 'Interface liée' }] }],
+    };
+    const brief = JSON.parse(verificationBrief(scoped, { repositories: null, azure: { connected: false, reason: 'Non connecté' } }));
+    expect(brief.scope.needs).toContainEqual({ section: 'Notes', text: 'Backend uniquement.' });
+    expect(brief.scope.highlights).toContainEqual(expect.objectContaining({ where: 'wiki /Demo', sourceIds: [43], text: 'Interface' }));
+    expect(brief.scope.instruction).toContain('Les tâches liées, wikis et surlignages sont du contexte');
+  });
+
+  it.each(['estimation', 'validation', 'verification'] as const)('cadre le volet %s sur la tâche courante et ses dépendances', async (kind) => {
+    const outputs = {
+      estimation: estimateOutput,
+      validation: JSON.stringify({ summary: 'À confirmer.', inconsistencies: [], gaps: [], questions: [], limitations: 'Aucune.' }),
+      verification: JSON.stringify({ summary: 'À confirmer.', confirmed: [], denied: [], untestable: [], limitations: 'Aucune.' }),
+    };
+    sdk.session.sendAndWait.mockResolvedValueOnce({ data: { content: outputs[kind] } });
+    service.start(42, async () => context, kind);
+    await vi.waitFor(() => expect(service.get(42, kind)?.finishedAt).toBeDefined());
+    expect(service.get(42, kind)?.status).toBe('completed');
+    const prompt = sdk.session.sendAndWait.mock.calls[0]![0].prompt;
+    expect(prompt).toContain('limite cette passe au travail qu’elle demande et à ses dépendances nécessaires');
+    expect(prompt).toContain('Ne traite pas les tâches liées comme du travail à réaliser par défaut.');
+    expect(prompt).toContain('Si la demande est insuffisante ou ambiguë');
   });
 
   it('conserve séparément la relecture documentaire et l’estimation et annule une validation bloquée', async () => {
@@ -293,8 +344,12 @@ describe('Copilot', () => {
     expect(() => service.start(43, async () => context, 'validation')).toThrow('validation est déjà en cours');
     await vi.waitFor(() => expect(sdk.session.sendAndWait).toHaveBeenCalledTimes(2));
     expect(sdk.createSession.mock.calls[1]![0].systemMessage).toMatchObject({
-      content: expect.stringContaining('# Relecture critique de l\'analyse'),
+      content: expect.stringContaining('# Relecture critique de la tâche'),
     });
+    const options = sdk.createSession.mock.calls[1]![0];
+    expect(options.workingDirectory).toBe(FOND_WORKSPACE_ROOT);
+    expect(options.tools?.availableTools).not.toEqual([]);
+    expect(options.permissions!.onRequest!({ kind: 'write', intention: 'x', fileName: 'x', diff: '', canOfferSessionApproval: false }, { sessionId: 'test' })).toMatchObject({ kind: 'reject' });
     expect(sdk.session.sendAndWait.mock.calls[1]![0].responseSchema).toMatchObject({
       type: 'object', required: ['summary', 'inconsistencies', 'gaps', 'questions', 'limitations'],
     });
@@ -319,8 +374,9 @@ describe('Copilot', () => {
         inconsistencyCount: inconsistencies.length, gapCount: gaps.length, bugCount: null,
         detailsHtml: expect.stringContaining('Quelle règle fait foi ?'),
       },
-      output: expect.stringContaining('| Bugs | Non vérifiés |'),
     });
+    expect(service.get(42, 'validation')?.output).not.toContain('| Bugs |');
+    expect(service.get(42, 'validation')?.review?.detailsHtml).toContain('aucun outil n’a été exécuté');
     for (const finding of [...inconsistencies, ...gaps]) expect(service.get(42, 'validation')?.review?.detailsHtml).toContain(finding);
     expect(service.get(42)).toBeNull();
   });
@@ -370,8 +426,9 @@ describe('Copilot', () => {
     service.start(42, async () => context, 'verification');
     await vi.waitFor(() => expect(service.get(42, 'verification')?.finishedAt).toBeDefined());
     const job = service.get(42, 'verification')!;
-    expect(job.output).toContain('aucune commande n’a réellement été exécutée');
+    expect(job.output).toContain('aucun outil n’a été exécuté');
     expect(job.output).not.toContain('abc.def-123');
+    expect(job.verification).toMatchObject({ summary: 'Aucune vérification réelle exécutée.', confirmedCount: 0, untestableCount: 1 });
     expect(job.log).toContain('Azure CLI : Session Azure du hub non transmise.');
   });
 
@@ -379,6 +436,9 @@ describe('Copilot', () => {
     { confirmed: ['Secret trouvé et accessible.'], denied: [], untestable: ['az cli non connecté.'] },
     { confirmed: [], denied: [], untestable: [] },
   ])('calcule les compteurs de vérification active depuis les résultats réels, sans inventer un test non exécuté', async ({ confirmed, denied, untestable }) => {
+    sdk.session.on.mockImplementation((type, handler) => {
+      if (type === 'tool.execution_start') (handler as () => void)();
+    });
     sdk.session.sendAndWait.mockResolvedValueOnce({ data: { content: JSON.stringify({
       summary: 'Résultats de la vérification active.', confirmed, denied, untestable, limitations: 'Aucune écriture testée.',
     }) } });
@@ -472,7 +532,7 @@ describe('Copilot', () => {
     await vi.waitFor(() => expect(sdk.session.sendAndWait).toHaveBeenCalledOnce());
     timeout.abort(new Error('Timeout'));
     await vi.waitFor(() => expect(service.get(42)?.finishedAt).toBeDefined());
-    expect(service.get(42)).toMatchObject({ status: 'failed', error: 'Copilot a dépassé le délai de trois minutes. Réessaie.' });
+    expect(service.get(42)).toMatchObject({ status: 'failed', error: 'Copilot a dépassé le délai de dix minutes. Réessaie.' });
     expect(sdk.session.abort).toHaveBeenCalledOnce();
   });
 

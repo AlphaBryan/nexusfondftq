@@ -1,5 +1,6 @@
 import { Router, type Response } from 'express';
 import { createHash, randomUUID } from 'node:crypto';
+import { z } from 'zod';
 import { buildLocalCommand } from '../actions/build-command.js';
 import { resolveAction } from '../actions/resolve.js';
 import { getAzureDashboard, getAzurePullRequestHistory, type AzureDashboard } from '../azure-devops.js';
@@ -7,6 +8,7 @@ import { azureConnection, type AzureConnection } from '../azure-connection.js';
 import { AzurePortalConnection } from '../azure-portal.js';
 import { CalendarError, CalendarStore } from '../calendar.js';
 import { AzureAnalysis, type AnalysisContext } from '../azure-analysis.js';
+import { AzureEffortError, effortChangesSchema, updateAzureEffort } from '../azure-effort.js';
 import { CopilotService } from '../copilot.js';
 import { RepositoryAssociations } from '../repository-associations.js';
 import { isLocalJsonRequest } from './local-origin.js';
@@ -24,6 +26,7 @@ export interface RouteDeps {
   azureAnalysis?: Pick<AzureAnalysis, 'getContext' | 'getImage'>;
   getPullRequestHistory?: typeof getAzurePullRequestHistory;
   getDashboard?: typeof getAzureDashboard;
+  updateEffort?: typeof updateAzureEffort;
   repositoryAssociations?: Pick<RepositoryAssociations, 'get' | 'start' | 'clear' | 'confirm' | 'repositoriesFor'>;
   copilot?: Pick<CopilotService, 'connectionStatus' | 'login' | 'cancelLogin' | 'get' | 'start' | 'cancel' | 'clear' | 'associateRepositories'>;
 }
@@ -53,6 +56,8 @@ export function createApiRouter(deps: RouteDeps): Router {
   const repositories = deps.repositoryAssociations ?? new RepositoryAssociations((prompt, signal) => copilot.associateRepositories(prompt, signal));
   let azureConnectionRevision = randomUUID();
   let latestDashboard: AzureDashboard | null = null;
+  let effortWrites = 0;
+  let changingConnection = false;
   let historyCache: { data: Awaited<ReturnType<typeof getAzurePullRequestHistory>>; loadedAt: number } | null = null;
   let historyRequest: Promise<Awaited<ReturnType<typeof getAzurePullRequestHistory>>> | null = null;
   const analysisCache = new Map<number, { context: AnalysisContext; loadedAt: number }>();
@@ -198,6 +203,46 @@ export function createApiRouter(deps: RouteDeps): Router {
     }
   });
 
+  router.post('/azure-devops/workitems/:id/effort', async (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    if (!isLocalJsonRequest(req)) {
+      res.status(403).json({ error: 'Requête locale invalide.' });
+      return;
+    }
+    const id = Number(req.params.id);
+    const body = z.object({
+      azureConnectionRevision: z.string().min(1),
+      revision: z.number().int().positive().safe(),
+      changes: effortChangesSchema,
+    }).strict().safeParse(req.body as unknown);
+    if (!/^[1-9]\d*$/.test(req.params.id) || !Number.isSafeInteger(id) || !body.success) {
+      res.status(400).json({ error: 'Modification des heures invalide.' });
+      return;
+    }
+    if (changingConnection || body.data.azureConnectionRevision !== azureConnectionRevision) {
+      res.status(409).json({ error: 'La connexion Azure DevOps a changé. Actualise avant de réessayer.' });
+      return;
+    }
+    const item = latestDashboard?.workItems.find((entry) => entry.id === id);
+    if (!item || item.type.trim().toLowerCase() !== 'task' || !item.parentId) {
+      res.status(403).json({ error: 'Seules les sous-tâches assignées chargées dans le tableau de bord peuvent être modifiées.' });
+      return;
+    }
+    effortWrites++;
+    try {
+      const effort = await (deps.updateEffort ?? updateAzureEffort)(id, body.data.revision, body.data.changes);
+      if (latestDashboard) {
+        const current = latestDashboard.workItems.find((entry) => entry.id === id);
+        if (current) current.effort = effort;
+      }
+      res.json({ effort, azureConnectionRevision });
+    } catch (error) {
+      res.status(error instanceof AzureEffortError ? error.status : 502).json({ error: toMessage(error) });
+    } finally {
+      effortWrites--;
+    }
+  });
+
   router.get('/azure-devops/workitems/:id/analysis', async (req, res) => {
     res.set('Cache-Control', 'no-store');
     const id = Number(req.params.id);
@@ -287,6 +332,11 @@ export function createApiRouter(deps: RouteDeps): Router {
       res.status(400).json({ error: 'Méthode de connexion invalide.' });
       return;
     }
+    if (changingConnection || effortWrites) {
+      res.status(409).json({ error: 'Une modification Azure DevOps est en cours. Réessaie après sa fin.' });
+      return;
+    }
+    changingConnection = true;
     try {
       if (body.method === 'cli') {
         await connection.connectCli();
@@ -309,6 +359,8 @@ export function createApiRouter(deps: RouteDeps): Router {
       res.json({ method: body.method, connected: body.method !== 'none', azureConnectionRevision });
     } catch (error) {
       res.status(502).json({ error: toMessage(error) });
+    } finally {
+      changingConnection = false;
     }
   });
 
@@ -365,7 +417,7 @@ export function createApiRouter(deps: RouteDeps): Router {
   router.get('/copilot/estimates', (req, res) => {
     const raw = typeof req.query.ids === 'string' ? req.query.ids : '';
     const ids = raw.split(',').map(Number);
-    if (!raw || ids.length > 200 || ids.some((id) => !Number.isSafeInteger(id) || id <= 0)) {
+    if (!/^[1-9]\d*(,[1-9]\d*)*$/.test(raw) || ids.length > 200 || ids.some((id) => !Number.isSafeInteger(id))) {
       res.status(400).json({ error: 'Liste de tâches invalide.' });
       return;
     }
@@ -398,9 +450,7 @@ export function createApiRouter(deps: RouteDeps): Router {
       const id = Number(req.params.id);
       try {
         const loadContext = async () => (await loadAnalysis(id)).context;
-        const job = kind === 'verification'
-          ? copilot.start(id, loadContext, kind, async () => ({ repositories: repositories.repositoriesFor(id), azure: await portal.cliAccess() }))
-          : copilot.start(id, loadContext, kind);
+        const job = copilot.start(id, loadContext, kind, async () => ({ repositories: repositories.repositoriesFor(id), azure: await portal.cliAccess() }));
         res.status(202).json({ job });
       } catch (error) {
         res.status(409).json({ error: toMessage(error) });
