@@ -14,7 +14,7 @@ type LoginStep = Awaited<ReturnType<CopilotSession['rpc']['accounts']['login']['
 const sdk = vi.hoisted(() => {
   const session = {
     sessionId: 'synthetic-session',
-    on: vi.fn<(type: string, handler: (event: { data: { deltaContent: string } }) => void) => void>(),
+    on: vi.fn<(type: string, handler: (event: { data: { deltaContent: string; toolName?: string } }) => void) => void>(),
     sendAndWait: vi.fn<(options: MessageOptions, timeout: number) => Promise<{ data: { content: string } } | undefined>>(),
     abort: vi.fn<() => Promise<void>>(),
     disconnect: vi.fn<() => Promise<void>>(),
@@ -282,7 +282,7 @@ describe('Copilot', () => {
     });
     expect(sdk.session.sendAndWait.mock.calls[0]![0].responseSchema).toMatchObject({ type: 'object', required: ['canEstimate', 'steps', 'details'] });
     expect(sdk.deleteSession).toHaveBeenCalledWith('synthetic-session');
-    expect(service.get(42)?.estimate?.detailsHtml).toContain('aucun outil n’a été exécuté');
+    expect(service.get(42)?.estimate?.detailsHtml).toContain('aucun outil appelé par Copilot pour cette étape');
   });
 
   it('transmet la demande d’ajustement et le wiki séparément avec les consignes de périmètre', async () => {
@@ -376,7 +376,7 @@ describe('Copilot', () => {
       },
     });
     expect(service.get(42, 'validation')?.output).not.toContain('| Bugs |');
-    expect(service.get(42, 'validation')?.review?.detailsHtml).toContain('aucun outil n’a été exécuté');
+    expect(service.get(42, 'validation')?.review?.detailsHtml).toContain('aucun outil appelé par Copilot pour cette étape');
     for (const finding of [...inconsistencies, ...gaps]) expect(service.get(42, 'validation')?.review?.detailsHtml).toContain(finding);
     expect(service.get(42)).toBeNull();
   });
@@ -386,7 +386,7 @@ describe('Copilot', () => {
       summary: 'Un secret est introuvable.', confirmed: [], denied: ['Secret absent du coffre.'], untestable: [], limitations: 'az non testé ici.',
     }) } });
     sdk.session.on.mockImplementation((type, handler) => {
-      if (type === 'tool.execution_start') (handler as () => void)();
+      if (type === 'tool.execution_start') handler({ data: { deltaContent: '', toolName: 'view' } });
     });
     service.start(42, async () => context, 'verification', async () => ({
       repositories: { repositories: [{ id: 'r1', name: 'az-la-demo', project: 'Projet', url: 'https://fstq.visualstudio.com/Projet/_git/r1' }], confirmed: true },
@@ -426,7 +426,7 @@ describe('Copilot', () => {
     service.start(42, async () => context, 'verification');
     await vi.waitFor(() => expect(service.get(42, 'verification')?.finishedAt).toBeDefined());
     const job = service.get(42, 'verification')!;
-    expect(job.output).toContain('aucun outil n’a été exécuté');
+    expect(job.output).toContain('aucun outil appelé par Copilot pour cette étape');
     expect(job.output).not.toContain('abc.def-123');
     expect(job.verification).toMatchObject({ summary: 'Aucune vérification réelle exécutée.', confirmedCount: 0, untestableCount: 1 });
     expect(job.log).toContain('Azure CLI : Session Azure du hub non transmise.');
@@ -437,7 +437,7 @@ describe('Copilot', () => {
     { confirmed: [], denied: [], untestable: [] },
   ])('calcule les compteurs de vérification active depuis les résultats réels, sans inventer un test non exécuté', async ({ confirmed, denied, untestable }) => {
     sdk.session.on.mockImplementation((type, handler) => {
-      if (type === 'tool.execution_start') (handler as () => void)();
+      if (type === 'tool.execution_start') handler({ data: { deltaContent: '', toolName: 'view' } });
     });
     sdk.session.sendAndWait.mockResolvedValueOnce({ data: { content: JSON.stringify({
       summary: 'Résultats de la vérification active.', confirmed, denied, untestable, limitations: 'Aucune écriture testée.',
@@ -472,6 +472,40 @@ describe('Copilot', () => {
       status: 'failed', error: expect.stringContaining('Réponse de relecture invalide'),
     });
     expect(service.get(42, 'validation')?.review).toBeUndefined();
+    expect(sdk.session.sendAndWait).toHaveBeenCalledTimes(2);
+  });
+
+  it('demande une correction si la synthèse de relecture est vide et conserve les remarques corrigées', async () => {
+    const result = { summary: '', inconsistencies: ['Une divergence.'], gaps: ['Un cas absent.'], questions: [], limitations: 'À confirmer.' };
+    sdk.session.sendAndWait
+      .mockResolvedValueOnce({ data: { content: JSON.stringify(result) } })
+      .mockResolvedValueOnce({ data: { content: JSON.stringify({ ...result, summary: 'Deux points à clarifier.' }) } });
+    service.start(42, async () => context, 'validation');
+    await vi.waitFor(() => expect(service.get(42, 'validation')?.finishedAt).toBeDefined());
+    const job = service.get(42, 'validation');
+    expect(job).toMatchObject({
+      status: 'completed', review: { summary: 'Deux points à clarifier.', inconsistencyCount: 1, gapCount: 1 },
+    });
+    expect(job?.log).toContain('Réponse de relecture invalide : la synthèse est vide. Une correction est demandée à Copilot.');
+    expect(sdk.session.sendAndWait).toHaveBeenCalledTimes(2);
+    expect(sdk.session.sendAndWait.mock.calls[1]![0].prompt).toContain('summary et limitations doivent être des textes non vides');
+  });
+
+  it('indique la progression des appels sans exposer leurs arguments', async () => {
+    const pending = deferred<{ data: { content: string } }>();
+    let startTool: (() => void) | undefined;
+    sdk.session.on.mockImplementation((type, handler) => {
+      if (type === 'tool.execution_start') startTool = () => handler({ data: { deltaContent: '', toolName: 'view' } });
+    });
+    sdk.session.sendAndWait.mockReturnValueOnce(pending.promise);
+    service.start(42, async () => context, 'verification');
+    await vi.waitFor(() => expect(startTool).toBeDefined());
+    expect(service.get(42, 'verification')?.progress).toContain('aucun appel d’outil');
+    startTool!();
+    expect(service.get(42, 'verification')?.progress).toBe('Dernier appel : lecture d’un fichier · 1 appel lancé.');
+    pending.resolve({ data: { content: JSON.stringify({ summary: 'Vérifié.', confirmed: [], denied: [], untestable: [], limitations: 'Limité.' }) } });
+    await vi.waitFor(() => expect(service.get(42, 'verification')?.finishedAt).toBeDefined());
+    expect(service.get(42, 'verification')?.progress).toBeUndefined();
   });
 
   it.each([
@@ -480,11 +514,55 @@ describe('Copilot', () => {
     estimateOutput.replace('"minimumHours":8', '"minimumHours":-1'),
     estimateOutput.replace('"maximumHours":14', '"maximumHours":1'),
   ])('refuse une estimation incohérente sans afficher un total de remplacement', async (output) => {
-    sdk.session.sendAndWait.mockResolvedValueOnce({ data: { content: output } });
+    sdk.session.sendAndWait.mockResolvedValue({ data: { content: output } });
     service.start(42, async () => context);
     await vi.waitFor(() => expect(service.get(42)?.finishedAt).toBeDefined());
-    expect(service.get(42)).toMatchObject({ status: 'failed', error: expect.stringContaining('Réponse d’estimation invalide') });
+    expect(service.get(42)).toMatchObject({ status: 'failed', error: expect.stringContaining('La correction automatique a échoué') });
     expect(service.get(42)?.estimate).toBeUndefined();
+    expect(sdk.session.sendAndWait).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([
+    '',
+    JSON.stringify({ canEstimate: false, steps: [], details: '' }),
+  ])('corrige une réponse d’estimation vide sans élargir le périmètre', async (output) => {
+    sdk.session.sendAndWait
+      .mockResolvedValueOnce({ data: { content: output } })
+      .mockResolvedValueOnce({ data: { content: estimateOutput } });
+    service.start(295438, async () => ({ ...context, workItemId: 295438 }));
+    await vi.waitFor(() => expect(service.get(295438)?.finishedAt).toBeDefined());
+    expect(service.get(295438)).toMatchObject({
+      status: 'completed', estimate: { canEstimate: true, totalMinimumHours: 14, totalMaximumHours: 26 },
+    });
+    expect(sdk.session.sendAndWait).toHaveBeenCalledTimes(2);
+    const correction = sdk.session.sendAndWait.mock.calls[1]![0].prompt;
+    expect(correction).toContain('uniquement le travail demandé par la tâche courante');
+    expect(correction).toContain('explique précisément ce qui manque');
+  });
+
+  it('conserve une impossibilité d’estimer expliquée après correction, sans inventer des heures', async () => {
+    sdk.session.sendAndWait
+      .mockResolvedValueOnce({ data: { content: JSON.stringify({ canEstimate: false, steps: [], details: '' }) } })
+      .mockResolvedValueOnce({ data: { content: JSON.stringify({
+        canEstimate: false, steps: [], details: 'Le périmètre de la modification est à préciser avec l’analyste.',
+      }) } });
+    service.start(295438, async () => ({ ...context, workItemId: 295438 }));
+    await vi.waitFor(() => expect(service.get(295438)?.finishedAt).toBeDefined());
+    expect(service.get(295438)).toMatchObject({
+      status: 'completed', estimate: { canEstimate: false, steps: [], totalMinimumHours: 0, totalMaximumHours: 0 },
+      output: expect.stringContaining('Le périmètre de la modification est à préciser'),
+    });
+  });
+
+  it('explique l’absence de détails si la correction de l’estimation reste vide', async () => {
+    sdk.session.sendAndWait.mockResolvedValue({ data: { content: JSON.stringify({ canEstimate: false, steps: [], details: '' }) } });
+    service.start(295438, async () => ({ ...context, workItemId: 295438 }));
+    await vi.waitFor(() => expect(service.get(295438)?.finishedAt).toBeDefined());
+    expect(service.get(295438)).toMatchObject({
+      status: 'failed', error: expect.stringContaining('Copilot n’a pas fourni d’explications. La correction automatique a échoué'),
+    });
+    expect(service.get(295438)?.estimate).toBeUndefined();
+    expect(sdk.session.sendAndWait).toHaveBeenCalledTimes(2);
   });
 
   it('signale un contexte insuffisant sans inventer des heures', async () => {
@@ -497,6 +575,7 @@ describe('Copilot', () => {
       status: 'completed', estimate: { canEstimate: false, steps: [] },
       output: expect.stringContaining('Estimation indisponible'),
     });
+    expect(sdk.session.sendAndWait).toHaveBeenCalledTimes(1);
   });
 
   it('refuse de charger les données Azure ou de lancer une estimation sans connexion Copilot', async () => {
@@ -541,10 +620,10 @@ describe('Copilot', () => {
     const first = service.start(42, async () => context);
     await vi.waitFor(() => expect(service.get(42)?.finishedAt).toBeDefined());
     expect(service.get(42)).toMatchObject({ status: 'failed', error: 'Quota épuisé' });
-    sdk.session.sendAndWait.mockResolvedValueOnce(undefined);
+    sdk.session.sendAndWait.mockResolvedValueOnce(undefined).mockResolvedValueOnce(undefined);
     expect(service.start(42, async () => context).id).not.toBe(first.id);
     await vi.waitFor(() => expect(service.get(42)?.finishedAt).toBeDefined());
-    expect(service.get(42)).toMatchObject({ status: 'failed', error: expect.stringContaining('sans fournir d’estimation') });
+    expect(service.get(42)).toMatchObject({ status: 'failed', error: expect.stringContaining('Copilot n’a fourni aucune réponse') });
   });
 
   it('oublie les résultats lors d’un changement Azure et empêche un ancien contexte de lancer le modèle', async () => {

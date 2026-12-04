@@ -298,6 +298,13 @@ p {
   color: var(--text-dim);
   margin-top: 3px;
 }
+.analysis-page .page-header > div {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.analysis-page .page-header > button {
+  flex-shrink: 0;
+}
 
 /* ---------- KPI tiles ---------- */
 
@@ -642,6 +649,46 @@ p {
   opacity: 0.5;
   cursor: progress;
 }
+.analysis-repository-option {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.65rem;
+  margin: 0.75rem 0;
+}
+.analysis-repository-option span {
+  display: flex;
+  flex-direction: column;
+  gap: 0.2rem;
+}
+.implementation-dialog {
+  width: min(36rem, calc(100vw - 2rem));
+  max-height: calc(100vh - 2rem);
+  overflow: auto;
+  background: var(--raised);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 1.5rem;
+}
+.implementation-dialog::backdrop { background: rgb(0 0 0 / 65%); }
+.implementation-dialog fieldset { border: 0; padding: 0; margin: 1.25rem 0; }
+.implementation-dialog legend { font-weight: 600; margin-bottom: 0.5rem; }
+.implementation-choice { display: flex; align-items: baseline; gap: 0.5rem; margin: 0.5rem 0; }
+.implementation-image { display: flex; flex-direction: column; gap: 0.5rem; }
+.implementation-content { display: grid; gap: 1rem; margin-top: 1rem; }
+.implementation-content[hidden] { display: none; }
+.implementation-content > button { justify-self: start; }
+.implementation-location, .implementation-question, .implementation-message {
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 1rem;
+}
+.implementation-transcript { display: grid; gap: 0.75rem; }
+.implementation-message h3, .implementation-question h3 { margin-top: 0; }
+.implementation-text, .implementation-tests pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+.implementation-content textarea { width: 100%; }
+.implementation-question button { margin: 0.5rem 0.5rem 0 0; }
+.implementation-tests pre { max-height: 20rem; overflow: auto; }
 .has-repositories .work-item-title-label {
   white-space: normal;
   overflow-wrap: anywhere;
@@ -1477,6 +1524,9 @@ pre.command {
 }
 
 @media (max-width: 600px) {
+  .analysis-page .page-header {
+    flex-direction: column;
+  }
   .work-item-row .c-title {
     flex-wrap: wrap;
   }

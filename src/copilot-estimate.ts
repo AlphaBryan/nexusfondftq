@@ -45,18 +45,25 @@ export interface CopilotEstimate {
   detailsHtml: string;
 }
 
+export class CopilotEstimateResponseError extends Error {}
+
 export function parseCopilotEstimate(output: string) {
   let json: unknown;
   try { json = JSON.parse(output); }
-  catch (error) { throw new Error('Réponse d’estimation invalide : format JSON attendu.', { cause: error }); }
+  catch (error) { throw new CopilotEstimateResponseError('Réponse d’estimation invalide : format JSON attendu.', { cause: error }); }
   const parsed = schema.safeParse(json);
-  if (!parsed.success) throw new Error('Réponse d’estimation invalide : les étapes, fourchettes et explications doivent être cohérentes.');
+  if (!parsed.success) {
+    const emptyDetails = parsed.error.issues.some((issue) => issue.path.length === 1 && issue.path[0] === 'details' && issue.code === 'too_small');
+    throw new CopilotEstimateResponseError(emptyDetails
+      ? 'Réponse d’estimation invalide : Copilot n’a pas fourni d’explications.'
+      : 'Réponse d’estimation invalide : les étapes, fourchettes et explications doivent être cohérentes.');
+  }
   const estimate = parsed.data;
   const steps = labels.flatMap((label) => estimate.steps.filter((step) => step.label === label));
   const totalMinimumHours = steps.reduce((sum, step) => sum + step.minimumHours, 0);
   const totalMaximumHours = steps.reduce((sum, step) => sum + step.maximumHours, 0);
   if (!Number.isFinite(totalMinimumHours) || !Number.isFinite(totalMaximumHours)) {
-    throw new Error('Réponse d’estimation invalide : total d’heures trop élevé.');
+    throw new CopilotEstimateResponseError('Réponse d’estimation invalide : total d’heures trop élevé.');
   }
   return { ...estimate, steps, totalMinimumHours, totalMaximumHours };
 }

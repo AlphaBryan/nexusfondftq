@@ -6,6 +6,7 @@ import type { RepoContext } from '../context/types.js';
 import type { AnalysisContext } from '../azure-analysis.js';
 import type { CopilotJob, CopilotJobKind, VerificationSetup } from '../copilot.js';
 import type { RepositoryAssociations } from '../repository-associations.js';
+import type { ImplementationJob, ImplementationService } from '../implementation.js';
 import type { updateAzureEffort } from '../azure-effort.js';
 import { PtySessionManager } from './pty-session-manager.js';
 import { createApiRouter } from './routes.js';
@@ -151,6 +152,52 @@ afterAll(() => {
 });
 
 describe('GET /api/state', () => {
+  it('protège le parcours d’implémentation et vérifie le dépôt confirmé avant l’approbation', async () => {
+    let confirmed = false;
+    let selected = verificationRepositories.repositories[0]!;
+    const repositories = { ...baseRepositories, repositoriesFor: vi.fn(() => ({ repositories: [selected], confirmed })) };
+    const job: ImplementationJob = {
+      workItemId: 1, mode: 'plan', phase: 'approval', repository: selected,
+      progress: 'Plan', messages: [], tests: [], inspectedFiles: ['demo.txt'], toolFailures: [],
+    };
+    const implementation = {
+      get: vi.fn<ImplementationService['get']>(() => job),
+      start: vi.fn<ImplementationService['start']>(() => job),
+      approve: vi.fn<ImplementationService['approve']>(() => ({ ...job, phase: 'implementing' })),
+      answer: vi.fn<ImplementationService['answer']>(),
+      chat: vi.fn<ImplementationService['chat']>(),
+      close: vi.fn<ImplementationService['close']>(async () => undefined),
+      clear: vi.fn<ImplementationService['clear']>(async () => undefined),
+    };
+    const app = express();
+    app.use(express.json());
+    app.use('/api', createApiRouter({ actionsFile, getRepoContext: () => repoContext, sessions, azureAnalysis: analysis,
+      azureConnection: connection, copilot, repositoryAssociations: repositories, implementation }));
+    const local = app.listen(0, '127.0.0.1');
+    await new Promise<void>((resolve) => local.once('listening', resolve));
+    const address = local.address();
+    const url = `http://127.0.0.1:${typeof address === 'object' && address ? address.port : 0}`;
+    try {
+      const state = await (await fetch(`${url}/api/state`)).json() as { azureConnectionRevision: string };
+      const post = (path: string, body: object, origin = url) => fetch(`${url}${path}`, {
+        method: 'POST', headers: { Origin: origin, 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+      });
+      const start = { azureConnectionRevision: state.azureConnectionRevision, mode: 'plan', image: '' };
+      expect((await post('/api/copilot/workitems/1/implementation', start, 'https://example.invalid')).status).toBe(403);
+      expect((await post('/api/copilot/workitems/1/implementation', start)).status).toBe(409);
+      confirmed = true;
+      expect((await post('/api/copilot/workitems/1/implementation', { ...start, azureConnectionRevision: 'ancien' })).status).toBe(409);
+      expect((await post('/api/copilot/workitems/1/implementation', start)).status).toBe(202);
+      expect(implementation.start).toHaveBeenCalledOnce();
+      selected = { ...selected, id: 'autre' };
+      expect((await post('/api/copilot/workitems/1/implementation/approve', { azureConnectionRevision: state.azureConnectionRevision })).status).toBe(409);
+      expect(implementation.approve).not.toHaveBeenCalled();
+      selected = job.repository;
+      expect((await post('/api/copilot/workitems/1/implementation/approve', { azureConnectionRevision: state.azureConnectionRevision })).status).toBe(200);
+      expect(implementation.approve).toHaveBeenCalledWith(1);
+    } finally { local.close(); }
+  });
+
   it('limite les écritures d’effort aux sous-tâches assignées et verrouille le changement de connexion', async () => {
     let finish!: (value: { revision: number; originalEstimate: number | null; remaining: number | null; completed: number | null }) => void;
     const pending = new Promise<{ revision: number; originalEstimate: number | null; remaining: number | null; completed: number | null }>((resolve) => { finish = resolve; });

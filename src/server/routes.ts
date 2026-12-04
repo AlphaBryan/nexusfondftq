@@ -10,6 +10,7 @@ import { CalendarError, CalendarStore } from '../calendar.js';
 import { AzureAnalysis, type AnalysisContext } from '../azure-analysis.js';
 import { AzureEffortError, effortChangesSchema, updateAzureEffort } from '../azure-effort.js';
 import { CopilotService } from '../copilot.js';
+import { ImplementationService } from '../implementation.js';
 import { RepositoryAssociations } from '../repository-associations.js';
 import { isLocalJsonRequest } from './local-origin.js';
 import type { ActionsFile, FormValues, ResolvedAction } from '../actions/types.js';
@@ -29,6 +30,7 @@ export interface RouteDeps {
   updateEffort?: typeof updateAzureEffort;
   repositoryAssociations?: Pick<RepositoryAssociations, 'get' | 'start' | 'clear' | 'confirm' | 'repositoriesFor'>;
   copilot?: Pick<CopilotService, 'connectionStatus' | 'login' | 'cancelLogin' | 'get' | 'start' | 'cancel' | 'clear' | 'associateRepositories'>;
+  implementation?: Pick<ImplementationService, 'get' | 'start' | 'approve' | 'answer' | 'chat' | 'close' | 'clear'>;
 }
 
 function toMessage(error: unknown): string {
@@ -53,6 +55,7 @@ export function createApiRouter(deps: RouteDeps): Router {
   const calendar = deps.calendar ?? new CalendarStore();
   const analysis = deps.azureAnalysis ?? new AzureAnalysis();
   const copilot = deps.copilot ?? new CopilotService();
+  const implementation = deps.implementation ?? new ImplementationService();
   const repositories = deps.repositoryAssociations ?? new RepositoryAssociations((prompt, signal) => copilot.associateRepositories(prompt, signal));
   let azureConnectionRevision = randomUUID();
   let latestDashboard: AzureDashboard | null = null;
@@ -328,7 +331,9 @@ export function createApiRouter(deps: RouteDeps): Router {
       return;
     }
     const body: unknown = req.body;
-    if (!body || typeof body !== 'object' || !('method' in body)) {
+    if (!body || typeof body !== 'object' || !('method' in body)
+      || !['cli', 'pat', 'none'].includes(String(body.method))
+      || (body.method === 'pat' && (!('token' in body) || typeof body.token !== 'string'))) {
       res.status(400).json({ error: 'Méthode de connexion invalide.' });
       return;
     }
@@ -338,6 +343,7 @@ export function createApiRouter(deps: RouteDeps): Router {
     }
     changingConnection = true;
     try {
+      await implementation.clear();
       if (body.method === 'cli') {
         await connection.connectCli();
       } else if (body.method === 'pat' && 'token' in body && typeof body.token === 'string') {
@@ -437,6 +443,69 @@ export function createApiRouter(deps: RouteDeps): Router {
       return;
     }
     next();
+  });
+
+  router.get('/copilot/workitems/:id/implementation', (req, res) => {
+    res.json({ job: implementation.get(Number(req.params.id)), azureConnectionRevision });
+  });
+
+  router.post('/copilot/workitems/:id/implementation', async (req, res) => {
+    const body = z.object({
+      azureConnectionRevision: z.string().min(1), mode: z.enum(['plan', 'bug']), image: z.string().max(256),
+    }).strict().safeParse(req.body as unknown);
+    if (!body.success) { res.status(400).json({ error: 'Options d’implémentation invalides.' }); return; }
+    if (changingConnection || body.data.azureConnectionRevision !== azureConnectionRevision) {
+      res.status(409).json({ error: 'La connexion Azure DevOps a changé. Actualise les tâches.' }); return;
+    }
+    const id = Number(req.params.id);
+    const association = repositories.repositoriesFor(id);
+    if (!association?.confirmed || association.repositories.length !== 1) {
+      res.status(409).json({ error: 'Confirme exactement un dépôt pour cette implémentation.' }); return;
+    }
+    try {
+      const context = (await loadAnalysis(id)).context;
+      if (changingConnection || body.data.azureConnectionRevision !== azureConnectionRevision) {
+        throw new Error('La connexion Azure DevOps a changé. Actualise les tâches.');
+      }
+      const current = repositories.repositoriesFor(id);
+      if (!current?.confirmed || current.repositories.length !== 1 || current.repositories[0]!.id !== association.repositories[0]!.id) {
+        throw new Error('La validation du dépôt a changé. Vérifie-la avant de continuer.');
+      }
+      const preparation = (['validation', 'verification', 'estimation'] as const)
+        .map((kind) => copilot.get(id, kind)).filter((job): job is NonNullable<typeof job> => job !== null);
+      res.status(202).json({ job: implementation.start(id, body.data.mode, current.repositories[0]!, context, preparation, body.data.image), azureConnectionRevision });
+    } catch (error) { res.status(409).json({ error: toMessage(error) }); }
+  });
+
+  router.post('/copilot/workitems/:id/implementation/:action', async (req, res) => {
+    const id = Number(req.params.id);
+    const body = z.object({
+      azureConnectionRevision: z.string().min(1), questionId: z.string().optional(), answer: z.string().optional(),
+      prompt: z.string().optional(), apply: z.boolean().optional(),
+    }).strict().safeParse(req.body as unknown);
+    if (!body.success) { res.status(400).json({ error: 'Action d’implémentation invalide.' }); return; }
+    if (changingConnection || body.data.azureConnectionRevision !== azureConnectionRevision) {
+      res.status(409).json({ error: 'La connexion Azure DevOps a changé. Actualise les tâches.' }); return;
+    }
+    try {
+      let job;
+      if (req.params.action === 'close') {
+        await implementation.close(id);
+        job = null;
+      } else if (req.params.action === 'approve') {
+        const association = repositories.repositoriesFor(id);
+        const existing = implementation.get(id);
+        if (!association?.confirmed || association.repositories.length !== 1 || association.repositories[0]!.id !== existing?.repository.id) {
+          throw new Error('Le dépôt confirmé a changé. Ferme le parcours et recommence.');
+        }
+        job = implementation.approve(id);
+      } else if (req.params.action === 'answer' && body.data.questionId && body.data.answer !== undefined) {
+        job = implementation.answer(id, body.data.questionId, body.data.answer);
+      } else if (req.params.action === 'chat' && body.data.prompt !== undefined && body.data.apply !== undefined) {
+        job = implementation.chat(id, body.data.prompt, body.data.apply);
+      } else { res.status(400).json({ error: 'Action d’implémentation inconnue ou incomplète.' }); return; }
+      res.json({ job, azureConnectionRevision });
+    } catch (error) { res.status(409).json({ error: toMessage(error) }); }
   });
 
   const KIND_PATH_SUFFIXES = { estimation: '', validation: '/validation', verification: '/verification' } as const;

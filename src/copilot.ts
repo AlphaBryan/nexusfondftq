@@ -10,8 +10,8 @@ import { analysisText, type AnalysisContext } from './azure-analysis.js';
 import type { AzurePortalCliAccess } from './azure-portal.js';
 import { FOND_WORKSPACE_ROOT, HUB_REPO_ROOT } from './paths.js';
 import { REPOSITORY_RESPONSE_SCHEMA, type Repository } from './repository-associations.js';
-import { ESTIMATE_RESPONSE_SCHEMA, parseCopilotEstimate, type CopilotEstimate } from './copilot-estimate.js';
-import { REVIEW_RESPONSE_SCHEMA, parseCopilotReview, type CopilotReview } from './copilot-review.js';
+import { ESTIMATE_RESPONSE_SCHEMA, CopilotEstimateResponseError, parseCopilotEstimate, type CopilotEstimate } from './copilot-estimate.js';
+import { REVIEW_RESPONSE_SCHEMA, CopilotReviewResponseError, parseCopilotReview, type CopilotReview } from './copilot-review.js';
 import { VERIFICATION_RESPONSE_SCHEMA, parseCopilotVerification, type CopilotVerification } from './copilot-verification.js';
 import { evaluateVerificationPermission } from './copilot-verification-guard.js';
 
@@ -83,6 +83,7 @@ export interface CopilotJob {
   output: string;
   html: string;
   log: string[];
+  progress?: string;
   error?: string;
   estimate?: CopilotEstimate;
   review?: CopilotReview;
@@ -103,7 +104,7 @@ const cachedJobSchema = z.object({
   kind: z.enum(['estimation', 'validation', 'verification']),
   status: z.enum(['completed', 'failed', 'cancelled']),
   createdAt: z.string(), finishedAt: z.string(),
-  output: z.string(), html: z.string(), log: z.array(z.string()), error: z.string().optional(),
+  output: z.string(), html: z.string(), log: z.array(z.string()), progress: z.string().optional(), error: z.string().optional(),
   estimate: z.object({
     canEstimate: z.boolean(),
     steps: z.array(z.object({ label: z.string(), minimumHours: z.number(), maximumHours: z.number() })),
@@ -163,7 +164,7 @@ function stripFrontmatter(text: string): string {
   return text.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n/, '').trim();
 }
 
-function createClient(env?: Record<string, string | undefined>): CopilotClient {
+export function createClient(env?: Record<string, string | undefined>): CopilotClient {
   return new CopilotClient({
     // Empty mode disables the OS credential store, including interactive OAuth persistence.
     mode: 'coding-agent',
@@ -175,7 +176,7 @@ function createClient(env?: Record<string, string | undefined>): CopilotClient {
   });
 }
 
-function sessionOptions(directory: string): CreateSessionOptions {
+export function sessionOptions(directory: string): CreateSessionOptions {
   return {
     clientName: 'nexus-fondftq',
     workingDirectory: directory,
@@ -588,6 +589,7 @@ export class CopilotService {
     };
     combined.addEventListener('abort', abort, { once: true });
     try {
+      job.progress = 'Préparation des connexions et des outils…';
       const skill = stripFrontmatter(await readFile(SKILL_PATHS[kind], 'utf8'));
       if (!skill) throw new Error(`Le skill ${skillName} est vide.`);
       const setup: VerificationSetup = loadVerificationSetup ? await loadVerificationSetup()
@@ -605,6 +607,7 @@ export class CopilotService {
       if (!(await client.getAuthStatus()).isAuthenticated) {
         throw new Error('Copilot n’est pas connecté. Ouvre Connexions pour te connecter à GitHub.');
       }
+      job.progress = 'Chargement de la tâche et de ses documents…';
       const analysis = await loadContext();
       const context = copilotContext(analysis);
       combined.throwIfAborted();
@@ -630,7 +633,15 @@ export class CopilotService {
       await session.rpc.options.update({ plugins: { installed: [] } });
       combined.throwIfAborted();
       job.log.push(`Skill chargé. Accès réel en lecture activé (${VERIFICATION_TOOLS.join('/')}, ${FOND_WORKSPACE_ROOT}) ; images exclues.`);
-      session.on('tool.execution_start', () => { toolExecutions++; });
+      job.progress = 'Copilot analyse le contexte ; aucun appel d’outil lancé pour le moment.';
+      session.on('tool.execution_start', (event) => {
+        toolExecutions++;
+        const activity: Record<string, string> = {
+          view: 'lecture d’un fichier', grep: 'recherche dans les fichiers', glob: 'recherche de fichiers',
+          powershell: 'commande PowerShell', bash: 'commande shell',
+        };
+        job.progress = `Dernier appel : ${activity[event.data.toolName] ?? 'outil de lecture'} · ${toolExecutions} appel${toolExecutions > 1 ? 's' : ''} lancé${toolExecutions > 1 ? 's' : ''}.`;
+      });
       session.on('assistant.message_delta', (event) => {
         if (job.output.length + event.data.deltaContent.length > MAX_OUTPUT_LENGTH) {
           if (!combined.aborted) {
@@ -641,22 +652,55 @@ export class CopilotService {
         job.output += event.data.deltaContent;
       });
       const cancelled = new Promise<never>((_resolve, reject) => { rejectAbort = reject; });
-      const response = await Promise.race([session.sendAndWait({
-        prompt: `${PROMPT_ACTIONS[kind]} pour la tâche #${job.workItemId} en appliquant le skill ${skillName}. Voici le contexte documentaire JSON :\n${context}`
-          + `\n\nPréparation fournie par le hub (données fiables, issues du hub et non du document) :\n${verificationBrief(analysis, setup)}\n\nCommence par les champs de la tâche courante #${job.workItemId} et limite cette passe au travail qu’elle demande et à ses dépendances nécessaires. Ne traite pas les tâches liées comme du travail à réaliser par défaut. Si la demande est insuffisante ou ambiguë, signale-le au lieu de deviner. Identifie les dépôts concernés, lis le code et la configuration pertinents et tente les vérifications en lecture utiles à ce périmètre. Cite les preuves et indique explicitement les accès ou vérifications impossibles.`,
-        responseSchema: kind === 'validation' ? REVIEW_RESPONSE_SCHEMA : kind === 'verification' ? VERIFICATION_RESPONSE_SCHEMA : ESTIMATE_RESPONSE_SCHEMA,
-      }, timeoutMs), cancelled]);
-      combined.throwIfAborted();
-      if (job.error) throw new Error(job.error);
-      const output = response?.data.content?.trim();
-      if (!output) throw new Error(`Copilot a terminé sans fournir ${EMPTY_OUTPUT_LABELS[kind]}. Réessaie.`);
-      if (output.length > MAX_OUTPUT_LENGTH) throw new Error('La réponse Copilot dépasse la taille maximale autorisée.');
-      job.log.push(`${toolExecutions} appel${toolExecutions > 1 ? 's' : ''} d’outil réellement exécuté${toolExecutions > 1 ? 's' : ''}.`);
+      const activeSession = session;
+      const send = async (prompt: string) => {
+        const response = await Promise.race([activeSession.sendAndWait({
+          prompt,
+          responseSchema: kind === 'validation' ? REVIEW_RESPONSE_SCHEMA : kind === 'verification' ? VERIFICATION_RESPONSE_SCHEMA : ESTIMATE_RESPONSE_SCHEMA,
+        }, timeoutMs), cancelled]);
+        combined.throwIfAborted();
+        if (job.error) throw new Error(job.error);
+        const output = response?.data.content?.trim();
+        if (!output) {
+          if (kind === 'estimation') throw new CopilotEstimateResponseError('Réponse d’estimation invalide : Copilot n’a fourni aucune réponse.');
+          throw new Error(`Copilot a terminé sans fournir ${EMPTY_OUTPUT_LABELS[kind]}. Réessaie.`);
+        }
+        if (output.length > MAX_OUTPUT_LENGTH) throw new Error('La réponse Copilot dépasse la taille maximale autorisée.');
+        return output;
+      };
+      const initialPrompt =
+        `${PROMPT_ACTIONS[kind]} pour la tâche #${job.workItemId} en appliquant le skill ${skillName}. Voici le contexte documentaire JSON :\n${context}`
+          + `\n\nPréparation fournie par le hub (données fiables, issues du hub et non du document) :\n${verificationBrief(analysis, setup)}\n\nCommence par les champs de la tâche courante #${job.workItemId} et limite cette passe au travail qu’elle demande et à ses dépendances nécessaires. Ne traite pas les tâches liées comme du travail à réaliser par défaut. Si la demande est insuffisante ou ambiguë, signale-le au lieu de deviner. Identifie les dépôts concernés, lis le code et la configuration pertinents et tente les vérifications en lecture utiles à ce périmètre. Cite les preuves et indique explicitement les accès ou vérifications impossibles.`;
+      const parseWithCorrection = async <T>(parse: (value: string) => T, correction: string): Promise<T> => {
+        try {
+          return parse(await send(initialPrompt));
+        } catch (error) {
+          if (!(error instanceof CopilotReviewResponseError) && !(error instanceof CopilotEstimateResponseError)) throw error;
+          job.log.push(`${error.message} Une correction est demandée à Copilot.`);
+          job.progress = 'La réponse était incomplète ; Copilot la corrige…';
+          job.output = '';
+          try {
+            return parse(await send(correction));
+          } catch (retryError) {
+            if (retryError instanceof CopilotEstimateResponseError) {
+              throw new CopilotEstimateResponseError(`${retryError.message} La correction automatique a échoué ; réessaie.`, { cause: retryError });
+            }
+            throw retryError;
+          }
+        }
+      };
+      let output = '';
+      const review = kind === 'validation' ? await parseWithCorrection(parseCopilotReview,
+        'Ta réponse précédente est invalide. Fournis à nouveau l’objet JSON complet demandé : summary et limitations doivent être des textes non vides, et chaque remarque des listes doit être un texte non vide. Conserve uniquement les constats et sources étayés ; indique les vérifications impossibles.') : undefined;
+      const estimate = kind === 'estimation' ? await parseWithCorrection(parseCopilotEstimate,
+        'Ta réponse précédente est invalide. Fournis un objet JSON complet selon le schéma demandé, avec des explications non vides dans details. Estime uniquement le travail demandé par la tâche courante et ses dépendances nécessaires ; les tâches liées et le wiki sont du contexte. Si une fourchette indicative est possible, fournis les trois étapes et leurs bornes cohérentes. Sinon, indique canEstimate:false, steps:[] et explique précisément ce qui manque et les questions à clarifier, sans inventer d’heures.') : undefined;
+      if (kind === 'verification') output = await send(initialPrompt);
+      job.log.push(`${toolExecutions} appel${toolExecutions > 1 ? 's' : ''} d’outil lancé${toolExecutions > 1 ? 's' : ''}.`);
       const noToolWarning = toolExecutions === 0
-        ? '\n\n**Attention : aucun outil n’a été exécuté ; les dépôts et ressources n’ont pas été vérifiés par cette passe.**'
+        ? '\n\n**Documents fournis par le hub ; aucun outil appelé par Copilot pour cette étape. Les dépôts et accès n’ont pas été vérifiés ici.**'
         : '';
       if (kind === 'validation') {
-        const review = parseCopilotReview(output);
+        if (!review) throw new Error('La relecture n’a pas été validée.');
         const findings = (items: string[]) => items.length
           ? items.map((item, index) => `### Point ${index + 1}\n\n${redact(item)}`).join('\n\n')
           : 'Aucun point relevé dans les documents fournis.';
@@ -686,7 +730,7 @@ export class CopilotService {
         };
         job.output = `## Synthèse\n\n${job.verification.summary}\n\n| Catégorie | Nombre |\n| --- | --- |\n| Confirmés | ${job.verification.confirmedCount} |\n| Infirmés | ${job.verification.deniedCount} |\n| Non testables | ${job.verification.untestableCount} |\n\n${details}`;
       } else {
-        const estimate = parseCopilotEstimate(output);
+        if (!estimate) throw new Error('L’estimation n’a pas été validée.');
         job.estimate = {
           canEstimate: estimate.canEstimate, steps: estimate.steps.map((step) => ({ ...step, label: redact(step.label) })),
           totalMinimumHours: estimate.totalMinimumHours, totalMaximumHours: estimate.totalMaximumHours,
@@ -704,6 +748,7 @@ export class CopilotService {
       job.error = timeout.aborted ? `Copilot a dépassé le délai de ${TIMEOUT_LABELS[kind]}. Réessaie.` : message(error);
       job.log.push(job.error);
     } finally {
+      delete job.progress;
       rejectAbort = undefined;
       combined.removeEventListener('abort', abort);
       const errors = await cleanup(client, session, cleanupDirectory);
