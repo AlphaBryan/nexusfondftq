@@ -103,6 +103,7 @@ const copilot = {
   get: vi.fn<(_id: number, _kind?: CopilotJobKind) => CopilotJob | null>(() => null),
   start: vi.fn((_id: number, _load: () => Promise<AnalysisContext>, _kind?: CopilotJobKind, _setup?: () => Promise<VerificationSetup>) => copilotJob),
   cancel: vi.fn(async (_id: number, _kind?: CopilotJobKind) => ({ ...copilotJob, status: 'cancelled' as const })),
+  answerPermission: vi.fn((_id: number, _kind: CopilotJobKind, _request: string, _allowed: boolean) => copilotJob),
   clear: vi.fn(async () => {}),
   associateRepositories: vi.fn(async (_prompt: string, _signal: AbortSignal) => '{"items":[]}'),
 };
@@ -182,13 +183,14 @@ describe('GET /api/state', () => {
       const post = (path: string, body: object, origin = url) => fetch(`${url}${path}`, {
         method: 'POST', headers: { Origin: origin, 'Content-Type': 'application/json' }, body: JSON.stringify(body),
       });
-      const start = { azureConnectionRevision: state.azureConnectionRevision, mode: 'plan', image: '' };
+      const start = { azureConnectionRevision: state.azureConnectionRevision, mode: 'plan', image: '', baseBranch: 'origin/projet/tr-manage' };
       expect((await post('/api/copilot/workitems/1/implementation', start, 'https://example.invalid')).status).toBe(403);
       expect((await post('/api/copilot/workitems/1/implementation', start)).status).toBe(409);
       confirmed = true;
       expect((await post('/api/copilot/workitems/1/implementation', { ...start, azureConnectionRevision: 'ancien' })).status).toBe(409);
       expect((await post('/api/copilot/workitems/1/implementation', start)).status).toBe(202);
       expect(implementation.start).toHaveBeenCalledOnce();
+      expect(implementation.start.mock.calls[0]![6]).toBe('origin/projet/tr-manage');
       selected = { ...selected, id: 'autre' };
       expect((await post('/api/copilot/workitems/1/implementation/approve', { azureConnectionRevision: state.azureConnectionRevision })).status).toBe(409);
       expect(implementation.approve).not.toHaveBeenCalled();
@@ -579,6 +581,7 @@ describe('Copilot local', () => {
       method: 'POST', headers: { Origin: baseUrl, 'Content-Type': 'application/json' },
       body: JSON.stringify({ prompt: 'Ne doit pas être transmis' }),
     });
+
     expect(launched.status).toBe(202);
     const [id, load, kind, setup] = copilot.start.mock.calls.at(-1)!;
     expect([id, kind]).toEqual([95, 'validation']);
@@ -594,6 +597,19 @@ describe('Copilot local', () => {
     expect(cancelled.status).toBe(200);
     expect(copilot.cancel).toHaveBeenLastCalledWith(95, 'validation');
     expect((await fetch(`${baseUrl}/api/copilot/workitems/invalid/validation`)).status).toBe(400);
+  });
+
+  it('transmet uniquement une réponse de permission valide au volet correspondant', async () => {
+    const url = `${baseUrl}/api/copilot/workitems/95/validation/permission`;
+    const post = (body: object, origin = baseUrl) => fetch(url, {
+      method: 'POST', headers: { Origin: origin, 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+    });
+    expect((await post({ id: 'demande', allowed: true }, 'https://example.invalid')).status).toBe(403);
+    expect((await post({ id: 'demande', allowed: 'true' })).status).toBe(400);
+    expect((await post({ id: 'demande', allowed: false })).status).toBe(200);
+    expect(copilot.answerPermission).toHaveBeenLastCalledWith(95, 'validation', 'demande', false);
+    copilot.answerPermission.mockImplementationOnce(() => { throw new Error('Demande périmée'); });
+    expect((await post({ id: 'demande', allowed: true })).status).toBe(409);
   });
 
   it('lance, retrouve et annule la vérification active indépendamment avec le contexte documentaire serveur', async () => {

@@ -84,6 +84,19 @@ export interface ImplementationRepository {
   dirty: boolean;
 }
 
+export async function resolveImplementationRevision(repository: ImplementationRepository, branch: string): Promise<string> {
+  const ref = branch.trim();
+  if (ref !== 'HEAD' && (!/^[A-Za-z0-9._/-]+$/.test(ref) || ref.startsWith('-'))) {
+    throw new Error('Branche invalide : utilise HEAD, une branche locale ou origin/nom.');
+  }
+  const resolvedRef = ref === 'HEAD' || ref.startsWith('refs/') || ref.startsWith('origin/') ? ref : `refs/heads/${ref}`;
+  if (resolvedRef.startsWith('refs/') && !/^refs\/(?:heads|remotes)\//.test(resolvedRef)) throw new Error('Référence Git non autorisée.');
+  const result = await git(repository.path, ['rev-parse', '--verify', '--end-of-options', `${resolvedRef}^{commit}`]);
+  const head = result.stdout.trim();
+  if (!/^[0-9a-f]{40,64}$/i.test(head)) throw new Error('Révision Git invalide.');
+  return head;
+}
+
 export async function inspectImplementationRepository(workspaceRoot: string, repository: Repository): Promise<ImplementationRepository> {
   if (!repository.name || repository.name === '.' || repository.name === '..'
     || basename(repository.name) !== repository.name || /[\\/:]/.test(repository.name)) {
@@ -147,8 +160,6 @@ export async function worktreeDiff(root: string): Promise<string> {
   const paths = changed.stdout.split('\0').filter((name) => {
     try { safePath(name); return true; } catch { return false; }
   });
-  if (paths.length > 100) throw new Error('Trop de fichiers modifiés pour la revue automatique.');
-  let diff = '';
   for (const path of paths) {
     try {
       const target = await worktreePath(root, path, false);
@@ -156,9 +167,25 @@ export async function worktreeDiff(root: string): Promise<string> {
     } catch (error) {
       if (!(error && typeof error === 'object' && 'code' in error && error.code === 'ENOENT')) throw error;
     }
-    const result = await gitWithoutFilters(root, ['diff', '--no-ext-diff', '--no-textconv', '--no-color', '--', path]);
+  }
+  const batches: string[][] = [];
+  let batch: string[] = [];
+  let length = 0;
+  for (const path of paths) {
+    const literal = `:(literal)${path}`;
+    if (batch.length && (batch.length >= 20 || length + literal.length > 8000)) {
+      batches.push(batch);
+      batch = [];
+      length = 0;
+    }
+    batch.push(literal);
+    length += literal.length + 1;
+  }
+  if (batch.length) batches.push(batch);
+  let diff = '';
+  for (const paths of batches) {
+    const result = await gitWithoutFilters(root, ['diff', '--no-ext-diff', '--no-textconv', '--no-color', '--', ...paths]);
     diff += result.stdout;
-    if (diff.length > 200_000) throw new Error('Diff trop volumineux pour la revue automatique.');
   }
   return diff;
 }
@@ -166,9 +193,10 @@ export async function worktreeDiff(root: string): Promise<string> {
 export async function createImplementationWorktree(
   workspaceRoot: string, repository: Repository, expectedHead: string, workItemId: number,
   worktreesRoot = join(homedir(), '.nexus-fondftq', 'implementation-worktrees'),
+  baseBranch = 'HEAD',
 ): Promise<{ path: string; branch: string }> {
   const checked = await inspectImplementationRepository(workspaceRoot, repository);
-  if (checked.head !== expectedHead) throw new Error('La révision du dépôt a changé depuis l’analyse. Relance la préparation.');
+  if (await resolveImplementationRevision(checked, baseBranch) !== expectedHead) throw new Error('La révision du dépôt a changé depuis l’analyse. Relance la préparation.');
   await mkdir(worktreesRoot, { recursive: true, mode: 0o700 });
   const directory = await mkdtemp(join(worktreesRoot, `${workItemId}-`));
   const hooks = join(directory, 'empty-hooks');

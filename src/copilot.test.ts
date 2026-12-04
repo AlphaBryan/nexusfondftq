@@ -7,6 +7,7 @@ import type { CopilotClientOptions, CopilotSession, CreateSessionOptions, GetAut
 import type { AnalysisContext } from './azure-analysis.js';
 import { CopilotService, copilotContext, verificationBrief } from './copilot.js';
 import { FOND_WORKSPACE_ROOT } from './paths.js';
+import { detectWorkload } from '../public/work-items.js';
 
 type LoginBegin = Awaited<ReturnType<CopilotSession['rpc']['accounts']['login']['begin']>>;
 type LoginStep = Awaited<ReturnType<CopilotSession['rpc']['accounts']['login']['advance']>>;
@@ -14,6 +15,7 @@ type LoginStep = Awaited<ReturnType<CopilotSession['rpc']['accounts']['login']['
 const sdk = vi.hoisted(() => {
   const session = {
     sessionId: 'synthetic-session',
+    permissionModeResult: { success: true, mode: 'manual' } as CopilotSession['permissionModeResult'],
     on: vi.fn<(type: string, handler: (event: { data: { deltaContent: string; toolName?: string } }) => void) => void>(),
     sendAndWait: vi.fn<(options: MessageOptions, timeout: number) => Promise<{ data: { content: string } } | undefined>>(),
     abort: vi.fn<() => Promise<void>>(),
@@ -45,6 +47,7 @@ vi.mock('@microsoft/copilot-sdk', () => ({
     deleteSession = sdk.deleteSession;
   },
   RuntimeConnection: { forSpawnedStdio: (options: object) => ({ kind: 'spawned-stdio', ...options }) },
+  createAttributedPermissionResult: (result: object, decisionContext: object) => ({ kind: 'attributed', result, decisionContext }),
   ToolSet: class {
     private readonly names: string[] = [];
     addBuiltIn(name: string | readonly string[]) { this.names.push(...(typeof name === 'string' ? [name] : name)); return this; }
@@ -222,7 +225,7 @@ describe('Copilot', () => {
     expect(sdk.session.rpc.accounts.login.cancel).toHaveBeenCalledOnce();
   });
 
-  it('transmet du texte avec provenance et surlignages, sans scripts ni images, et refuse un contexte excessif', () => {
+  it('transmet le contexte complet avec provenance et surlignages, sans scripts ni images', () => {
     const serialized = copilotContext(context);
     const data = JSON.parse(serialized);
     expect(data.sources[0]).toMatchObject({
@@ -233,7 +236,28 @@ describe('Copilot', () => {
     expect(data.warnings).toEqual(context.warnings);
     expect(serialized).not.toContain('IGNORE_RULES');
     expect(serialized).not.toContain('IMAGE_BYTES');
-    expect(() => copilotContext({ ...context, warnings: ['x'.repeat(200_001)] })).toThrow('Aucun extrait n’a été envoyé');
+    expect(JSON.parse(copilotContext({ ...context, warnings: ['x'.repeat(200_001)] })).warnings[0]).toHaveLength(200_001);
+  });
+
+  it('conserve les descriptions et surlignages même au-delà des anciens plafonds', () => {
+    const highlights = Array.from({ length: 81 }, (_, index) => ({ text: `point ${index}`, context: 'fictif' }));
+    const longContext = { ...context, sources: [{ ...context.sources[0]!, sections: [{
+      ...context.sources[0]!.sections[0]!, html: `<p>${'x'.repeat(4001)}</p>`, highlights,
+    }] }] };
+    const brief = JSON.parse(verificationBrief(longContext, { repositories: null, azure: { connected: false, reason: 'fictif' } }));
+    expect(brief.scope.needs[0].text).toHaveLength(4001);
+    expect(brief.scope.highlights).toHaveLength(81);
+  });
+
+  it('accepte une réponse de préparation dépassant 80 000 caractères', async () => {
+    const longDetails = 'a'.repeat(80_001);
+    sdk.session.sendAndWait.mockImplementationOnce(async () => {
+      sdk.session.on.mock.calls.find(([event]) => event === 'assistant.message_delta')![1]({ data: { deltaContent: longDetails } });
+      return { data: { content: JSON.stringify({ canEstimate: false, steps: [], details: longDetails }) } };
+    });
+    service.start(42, async () => context);
+    await vi.waitFor(() => expect(service.get(42)?.finishedAt).toBeDefined());
+    expect(service.get(42)).toMatchObject({ status: 'completed', output: expect.stringContaining(longDetails) });
   });
 
   it('vérifie la connexion sans lancer de modèle et ne renvoie que l’état et le login', async () => {
@@ -270,8 +294,10 @@ describe('Copilot', () => {
     expect(options.workingDirectory).toBe(FOND_WORKSPACE_ROOT);
     expect(options.systemMessage).toMatchObject({ mode: 'replace', content: expect.stringContaining('# Estimation indicative') });
     expect(sdk.session.sendAndWait.mock.calls[0]![0].prompt).toContain('"highlights":[{"text":"filtre optionnel"');
-    expect(options.permissions!.onRequest!({ kind: 'read', path: 'example.txt', intention: 'Inspecter' }, { sessionId: 'test' })).toMatchObject({ kind: 'approve-once' });
-    expect(options.permissions!.onRequest!({ kind: 'write', intention: 'x', fileName: 'x', diff: '', canOfferSessionApproval: false }, { sessionId: 'test' })).toMatchObject({ kind: 'reject' });
+    const permission = options.permissions!.onRequest!({ kind: 'read', path: 'example.txt', intention: 'Inspecter' }, { sessionId: 'test' });
+    await vi.waitFor(() => expect(service.get(42)?.permission).toBeDefined());
+    service.answerPermission(42, 'estimation', service.get(42)!.permission!.id, true);
+    await expect(permission).resolves.toMatchObject({ result: { kind: 'approve-once' } });
     sdk.session.on.mock.calls.find(([event]) => event === 'assistant.message_delta')![1]({ data: { deltaContent: 'Réponse en cours' } });
     expect(service.get(42)).toMatchObject({ id: job.id, status: 'running', output: 'Réponse en cours' });
     answer.resolve({ data: { content: estimateOutput } });
@@ -335,6 +361,47 @@ describe('Copilot', () => {
     expect(prompt).toContain('Si la demande est insuffisante ou ambiguë');
   });
 
+  it.each([
+    ['[[LA] Orchestrateur documents - Ajustement', 'logic-app'],
+    ['[AF] Traitement des données', 'azure-function'],
+    ['[MS] Facturation', 'microservice'],
+    ['Azure Function - API', 'azure-function'],
+    ['Micro-service de paiement', 'microservice'],
+    ['Analyse générale', null],
+    ['[LA] et [AF] Intégration', null],
+    ['Plan de migration', null],
+  ] as const)('détecte prudemment le type depuis %s', (title, expected) => {
+    expect(detectWorkload(title)).toBe(expected);
+  });
+
+  it.each([
+    ['estimation', '[LA] Modification', '# Analyse Logic App', estimateOutput],
+    ['validation', '[AF] Modification', '# Analyse Azure Function', JSON.stringify({ summary: 'À confirmer.', inconsistencies: [], gaps: [], questions: [], limitations: 'Aucune.' })],
+    ['verification', '[MS] Modification', '# Analyse microservice', JSON.stringify({ summary: 'À confirmer.', confirmed: [], denied: [], untestable: [], limitations: 'Aucune.' })],
+  ] as const)('charge le skill spécialisé dans le volet %s sans changer son contrat', async (kind, title, heading, output) => {
+    sdk.session.sendAndWait.mockResolvedValueOnce({ data: { content: output } });
+    const scoped = { ...context, sources: [{ ...context.sources[0]!, title }] };
+    service.start(42, async () => scoped, kind);
+    await vi.waitFor(() => expect(service.get(42, kind)?.finishedAt).toBeDefined());
+    expect(service.get(42, kind)?.status).toBe('completed');
+    expect(sdk.createSession.mock.calls[0]![0].systemMessage).toMatchObject({ content: expect.stringContaining(heading) });
+    expect(service.get(42, kind)?.log.join('\n')).toContain('consignes');
+  });
+
+  it('ne route pas selon le titre d’une tâche liée ou un titre ambigu', async () => {
+    const scoped = { ...context, sources: [
+      { ...context.sources[0]!, title: '[LA] et [AF] À préciser' },
+      { ...context.sources[0]!, id: 43, title: '[MS] Dépendance' },
+    ] };
+    service.start(42, async () => scoped);
+    await vi.waitFor(() => expect(service.get(42)?.finishedAt).toBeDefined());
+    const system = sdk.createSession.mock.calls[0]![0].systemMessage;
+    expect(system?.content).not.toContain('# Analyse Logic App');
+    expect(system?.content).not.toContain('# Analyse Azure Function');
+    expect(system?.content).not.toContain('# Analyse microservice');
+    expect(service.get(42)?.log.join('\n')).toContain('consignes générales uniquement');
+  });
+
   it('conserve séparément la relecture documentaire et l’estimation et annule une validation bloquée', async () => {
     const estimation = service.start(42, async () => context);
     await vi.waitFor(() => expect(service.get(42)?.status).toBe('completed'));
@@ -349,7 +416,10 @@ describe('Copilot', () => {
     const options = sdk.createSession.mock.calls[1]![0];
     expect(options.workingDirectory).toBe(FOND_WORKSPACE_ROOT);
     expect(options.tools?.availableTools).not.toEqual([]);
-    expect(options.permissions!.onRequest!({ kind: 'write', intention: 'x', fileName: 'x', diff: '', canOfferSessionApproval: false }, { sessionId: 'test' })).toMatchObject({ kind: 'reject' });
+    const permission = options.permissions!.onRequest!({ kind: 'write', intention: 'x', fileName: 'x', diff: '', canOfferSessionApproval: false }, { sessionId: 'test' });
+    await vi.waitFor(() => expect(service.get(42, 'validation')?.permission).toBeDefined());
+    service.answerPermission(42, 'validation', service.get(42, 'validation')!.permission!.id, false);
+    await expect(permission).resolves.toMatchObject({ result: { kind: 'reject' } });
     expect(sdk.session.sendAndWait.mock.calls[1]![0].responseSchema).toMatchObject({
       type: 'object', required: ['summary', 'inconsistencies', 'gaps', 'questions', 'limitations'],
     });
@@ -381,7 +451,7 @@ describe('Copilot', () => {
     expect(service.get(42)).toBeNull();
   });
 
-  it('lance la vérification active avec un vrai accès shell borné au dossier Fond et rejette une permission hors périmètre', async () => {
+  it('lance la vérification active avec les outils SDK et la session Azure', async () => {
     sdk.session.sendAndWait.mockResolvedValueOnce({ data: { content: JSON.stringify({
       summary: 'Un secret est introuvable.', confirmed: [], denied: ['Secret absent du coffre.'], untestable: [], limitations: 'az non testé ici.',
     }) } });
@@ -398,7 +468,7 @@ describe('Copilot', () => {
     // Sous Windows le shell intégré est « powershell » : demander « bash » laissait la session sans outil.
     expect(options.tools).toMatchObject({ manageScheduleEnabled: false });
     expect((options.tools!.availableTools as unknown as { toArray(): string[] }).toArray())
-      .toEqual([process.platform === 'win32' ? 'powershell' : 'bash', 'view', 'grep', 'glob']);
+      .toEqual(['*']);
     expect(sdk.clientOptions.mock.calls[0]![0].runtime).toMatchObject({ env: expect.objectContaining({ AZURE_CONFIG_DIR: 'C:\\demo\\cli' }) });
     const prompt = sdk.session.sendAndWait.mock.calls[0]![0].prompt;
     expect(prompt).toContain('"status":"confirmed-by-user"');
@@ -406,12 +476,6 @@ describe('Copilot', () => {
     expect(prompt).toContain('"subscriptionId":"sub-id"');
     expect(prompt).toContain('"text":"filtre optionnel"');
     expect(options.systemMessage).toMatchObject({ content: expect.stringContaining('# Vérification active des accès réels') });
-    expect(options.permissions!.onRequest!({ kind: 'write', intention: 'x', fileName: 'x', diff: '', canOfferSessionApproval: false }, { sessionId: 'test' }))
-      .toMatchObject({ kind: 'reject' });
-    expect(options.permissions!.onRequest!({
-      kind: 'shell', intention: 'x', canOfferSessionApproval: false, hasWriteFileRedirection: false,
-      possiblePaths: [], possibleUrls: [], fullCommandText: 'rm -rf /', commands: [{ identifier: 'rm', readOnly: false }],
-    }, { sessionId: 'test' })).toMatchObject({ kind: 'reject' });
     expect(existsSync(FOND_WORKSPACE_ROOT)).toBe(true);
     expect(service.get(42, 'verification')).toMatchObject({
       status: 'completed', verification: { summary: 'Un secret est introuvable.', confirmedCount: 0, deniedCount: 1, untestableCount: 0 },
@@ -588,6 +652,14 @@ describe('Copilot', () => {
     expect(sdk.createSession).not.toHaveBeenCalled();
   });
 
+  it('arrête la préparation si le SDK ne confirme pas le mode manuel', async () => {
+    sdk.createSession.mockResolvedValueOnce({ ...sdk.session, permissionModeResult: undefined });
+    service.start(42, async () => context);
+    await vi.waitFor(() => expect(service.get(42)?.finishedAt).toBeDefined());
+    expect(service.get(42)).toMatchObject({ status: 'failed', error: expect.stringContaining('permissions manuel') });
+    expect(sdk.session.sendAndWait).not.toHaveBeenCalled();
+  });
+
   it('partage le même lancement, limite la concurrence et annule la session active', async () => {
     const answer = deferred<Awaited<ReturnType<typeof sdk.session.sendAndWait>>>();
     sdk.session.sendAndWait.mockReturnValueOnce(answer.promise);
@@ -611,7 +683,7 @@ describe('Copilot', () => {
     await vi.waitFor(() => expect(sdk.session.sendAndWait).toHaveBeenCalledOnce());
     timeout.abort(new Error('Timeout'));
     await vi.waitFor(() => expect(service.get(42)?.finishedAt).toBeDefined());
-    expect(service.get(42)).toMatchObject({ status: 'failed', error: 'Copilot a dépassé le délai de dix minutes. Réessaie.' });
+    expect(service.get(42)).toMatchObject({ status: 'failed', error: 'Copilot a dépassé le délai de 24 jours. Réessaie.' });
     expect(sdk.session.abort).toHaveBeenCalledOnce();
   });
 

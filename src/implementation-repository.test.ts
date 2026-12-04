@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { execa } from 'execa';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { createImplementationWorktree, inspectImplementationRepository, listSnapshot, readSnapshot, readWorktreeFile, worktreeDiff, writeWorktreeFile } from './implementation-repository.js';
+import { createImplementationWorktree, inspectImplementationRepository, listSnapshot, readSnapshot, readWorktreeFile, resolveImplementationRevision, worktreeDiff, writeWorktreeFile } from './implementation-repository.js';
 
 const repository = { id: 'synthetic-id', name: 'synthetic-repo', project: 'Projet', url: 'https://fstq.visualstudio.com/Projet/_git/synthetic-id' };
 let fixture: string;
@@ -31,6 +31,34 @@ beforeEach(async () => {
 afterEach(async () => { await rm(fixture, { recursive: true, force: true }); });
 
 describe('dépôt d’implémentation', () => {
+  it('prépare une revue avec plus de cent fichiers et un diff de plus de 200 000 caractères', async () => {
+    const names = Array.from({ length: 101 }, (_, index) => `f${index}.txt`);
+    await Promise.all(names.map((name) => writeFile(join(repo, name), 'avant\n')));
+    await git('add', ...names);
+    await git('-c', 'commit.gpgsign=false', '-c', 'core.hooksPath=', 'commit', '-m', 'fixture revue');
+    const inspected = await inspectImplementationRepository(fixture, repository);
+    const tree = await createImplementationWorktree(fixture, repository, inspected.head, 1, join(fixture, 'worktrees'));
+    await Promise.all(names.map((name) => writeFile(join(tree.path, name), `${'x'.repeat(2100)}\n`)));
+    const diff = await worktreeDiff(tree.path);
+    expect(diff.length).toBeGreaterThan(200_000);
+    expect(diff).toContain('b/f0.txt');
+    expect(diff).toContain('b/f100.txt');
+  }, 120_000);
+
+  it('utilise une branche distante locale comme base sans changer le clone', async () => {
+    const first = (await git('rev-parse', 'HEAD')).stdout;
+    await git('update-ref', 'refs/remotes/origin/projet/tr-manage', first);
+    await writeFile(join(repo, 'example.txt'), 'nouvelle révision\n');
+    await git('add', 'example.txt');
+    await git('-c', 'commit.gpgsign=false', '-c', 'core.hooksPath=', 'commit', '-m', 'autre révision');
+    const inspected = await inspectImplementationRepository(fixture, repository);
+    expect(await resolveImplementationRevision(inspected, 'origin/projet/tr-manage')).toBe(first);
+    const tree = await createImplementationWorktree(fixture, repository, first, 9, join(fixture, 'worktrees'), 'origin/projet/tr-manage');
+    expect((await readWorktreeFile(tree.path, 'example.txt')).replace(/\r\n/g, '\n')).toBe('original\n');
+    expect(await readFile(join(repo, 'example.txt'), 'utf8')).toBe('nouvelle révision\n');
+    await expect(resolveImplementationRevision(inspected, '--help')).rejects.toThrow('Branche invalide');
+  }, 60_000);
+
   it('lit la révision confirmée et refuse les chemins sensibles', async () => {
     const inspected = await inspectImplementationRepository(fixture, repository);
     await writeFile(join(repo, 'example.txt'), 'travail local\n');

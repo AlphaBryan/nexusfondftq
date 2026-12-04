@@ -1,6 +1,8 @@
 import { Terminal } from '/vendor/xterm/xterm.mjs';
 import { FitAddon } from '/vendor/xterm-addon-fit/addon-fit.mjs';
-import { groupWorkItems, isInMyCourt, isTestableByAnalyst } from '/work-items.js';
+import { detectWorkload, groupWorkItems, isInMyCourt, isTestableByAnalyst } from '/work-items.js';
+
+const WORKLOAD_LABELS = { 'logic-app': 'Logic App', 'azure-function': 'Azure Function', microservice: 'Microservice' };
 
 const appEl = document.getElementById('app');
 const MY_COURT_FILTER = '__my_court__';
@@ -382,7 +384,7 @@ async function openAnalysis(id, returnNav = state.activeNav, refresh = false) {
     disposeCopilotView = null;
     body.innerHTML = '';
     for (const warning of context.warnings) body.appendChild(h('p', { class: 'error', role: 'alert' }, warning));
-    body.appendChild(renderCopilotActions(id));
+    body.appendChild(renderCopilotActions(id, currentSource?.title ?? ''));
     const repositories = renderAnalysisRepositories(id);
     const implementation = renderImplementation(id);
     const disposePreparation = disposeCopilotView;
@@ -550,7 +552,7 @@ function renderImplementation(id) {
     }
     let selected = association.confirmed && association.matches.length === 1 ? association.matches[0].repository.id : '';
     let mode = 'plan';
-    const image = h('input', { type: 'text', placeholder: 'Ex. node:22', autocomplete: 'off' });
+    const baseBranch = h('input', { type: 'text', value: 'HEAD', autocomplete: 'off' });
     const notice = h('p', { class: 'error', role: 'alert' });
     notice.hidden = true;
     const confirm = h('button', { type: 'button', class: 'primary' }, 'Analyser le code');
@@ -577,11 +579,11 @@ function renderImplementation(id) {
     }
     dialog.appendChild(modes);
     dialog.appendChild(h('label', { class: 'implementation-image' }, [
-      h('span', {}, 'Image Docker locale pour les tests (facultatif)'), image,
+      h('span', {}, 'Branche de départ (HEAD ou origin/nom)'), baseBranch,
     ]));
-    dialog.appendChild(h('p', { class: 'muted' }, 'Les tests demandent ton accord et s’exécutent sans réseau sur une copie temporaire. Sans image locale, Copilot proposera des tests manuels.'));
+    dialog.appendChild(h('p', { class: 'muted' }, 'Utilise une référence déjà présente localement, par exemple origin/projet/tr-manage. Les commandes et tests sur ton poste peuvent demander ton autorisation.'));
     dialog.appendChild(h('p', { class: 'muted' }, 'Les extraits des fichiers lus et la description de la tâche sont transmis à Copilot.'));
-    dialog.appendChild(h('p', { class: 'muted' }, 'Aucune branche ni modification avant ton approbation du plan. Aucun commit ni push automatique.'));
+    dialog.appendChild(h('p', { class: 'muted' }, 'Une branche locale et un worktree sont créés avant l’analyse. Les commandes autorisées peuvent agir hors du worktree ou sur le réseau. Aucun commit ni push automatique.'));
     dialog.appendChild(notice);
     dialog.appendChild(h('div', { class: 'row' }, [confirm, close]));
     confirm.addEventListener('click', async () => {
@@ -599,7 +601,7 @@ function renderImplementation(id) {
             throw new Error(tracking.confirmError?.message || 'Impossible de confirmer le dépôt. Réessaie.');
           }
         }
-        const data = await api(endpoint, { method: 'POST', body: { azureConnectionRevision: state.azureConnectionRevision, mode, image: image.value.trim() } });
+        const data = await api(endpoint, { method: 'POST', body: { azureConnectionRevision: state.azureConnectionRevision, mode, image: '', baseBranch: baseBranch.value.trim() || 'HEAD' } });
         if (disposed) return;
         checkRevision(data);
         job = data.job;
@@ -627,6 +629,10 @@ function renderImplementation(id) {
     content.appendChild(h('p', { class: job.phase === 'failed' ? 'error' : 'muted', role: job.phase === 'failed' ? 'alert' : 'status' },
       job.error ? `${job.progress} ${job.error}` : job.progress));
     content.appendChild(h('p', { class: 'muted' }, `Dépôt : ${job.repository.name} · ${job.repository.project}`));
+    if (job.baseBranch) content.appendChild(h('p', { class: 'muted' }, `Branche de départ : ${job.baseBranch}`));
+    if (job.workload !== undefined) content.appendChild(h('p', { class: 'muted' }, job.workload && WORKLOAD_LABELS[job.workload]
+      ? `Consignes ${WORKLOAD_LABELS[job.workload]} chargées d’après le titre ; type à vérifier dans le code.`
+      : 'Type technique non déterminé ou ambigu : consignes générales uniquement.'));
     if (job.branch && job.worktree) content.appendChild(h('div', { class: 'implementation-location' }, [
       h('p', {}, `Branche : ${job.branch}`), h('p', {}, `Worktree : ${job.worktree}`),
       h('p', { class: 'muted' }, 'Les changements du clone d’origine ne sont pas inclus. Le worktree est conservé si tu fermes le parcours ; les filtres Git, notamment LFS, ne sont pas exécutés automatiquement.'),
@@ -639,7 +645,7 @@ function renderImplementation(id) {
     ]));
     content.appendChild(transcript);
     if (job.inspectedFiles?.length) content.appendChild(h('details', { class: 'implementation-tests' }, [
-      h('summary', {}, `Fichiers réellement lus · ${job.inspectedFiles.length}`),
+      h('summary', {}, `Fichiers lus avec l’outil du hub · ${job.inspectedFiles.length}`),
       h('pre', {}, job.inspectedFiles.join('\n')),
     ]));
     if (job.toolFailures?.length) content.appendChild(h('details', { class: 'implementation-tests' }, [
@@ -757,13 +763,13 @@ const COPILOT_KIND_CONFIG = {
     runningLabel: 'Vérification en cours…',
     cancelNoun: 'la vérification active',
     description: 'Vérifie les accès, secrets, contrats et dépôts pertinents pour la tâche avec Azure CLI et des appels réels. Les opérations non testables et les limites sont indiquées.',
-    runningStatus: 'Vérifications en cours (Azure CLI, API, dépôts) — peut prendre jusqu’à 10 minutes. Tu peux consulter les documents en attendant.',
+    runningStatus: 'Vérifications en cours (Azure CLI, API, dépôts). Tu peux consulter les documents en attendant.',
     completedStatus: 'Vérifications terminées · Résultats et limites ci-dessous.',
     idleStatus: 'Aucune vérification technique lancée. Le résultat restera disponible ici pendant cette session du hub.',
   },
 };
 
-function renderCopilotActions(id) {
+function renderCopilotActions(id, title) {
   let views = [];
   let changing = false;
   let disposed = false;
@@ -830,7 +836,10 @@ function renderCopilotActions(id) {
   disposeCopilotView = () => { disposed = true; for (const view of views) view.dispose(); };
   const panel = h('section', { class: 'copilot-panel preparation-panel', 'aria-labelledby': 'preparation-heading' }, [
     h('div', { class: 'copilot-heading' }, [h('h2', { id: 'preparation-heading' }, 'Préparation au développement'), h('div', { class: 'row' }, [start, cancel])]),
-    h('p', { class: 'muted' }, 'Un clic lance la relecture, les vérifications et l’estimation avec Copilot. Chaque volet peut consulter les dépôts, Azure CLI et des API en lecture ; la préparation peut prendre jusqu’à 10 minutes.'),
+    h('p', { class: 'muted' }, 'Un clic lance la relecture, les vérifications et l’estimation avec Copilot. Chaque volet peut consulter les dépôts, Azure CLI et des API. Les demandes d’autorisation apparaissent ici.'),
+    h('p', { class: 'muted' }, detectWorkload(title)
+      ? `Type suggéré d’après le titre : ${WORKLOAD_LABELS[detectWorkload(title)]}. Les consignes spécialisées seront utilisées dans chaque volet ; le type reste à vérifier.`
+      : 'Type technique non déterminé ou ambigu d’après le titre : les consignes générales seront utilisées.'),
     status, overview, ...views.map((view) => view.panel),
   ]);
   update();
@@ -952,6 +961,8 @@ function renderCopilotAction(id, kind, onChange) {
   let trackingError = '';
   const status = h('p', { class: 'muted', role: 'status', 'aria-live': 'polite' }, `Vérification des résultats · ${config.heading}…`);
   const output = h('div', { class: 'copilot-result' });
+  const permission = h('div', { class: 'implementation-question', 'aria-live': 'polite' });
+  permission.hidden = true;
   const start = h('button', { type: 'button', class: 'icon-button refresh-button' }, [icon('refresh', { size: 15 }), config.actionLabel]);
   const cancel = h('button', { type: 'button' }, `Annuler ${config.cancelNoun}`);
   cancel.hidden = true;
@@ -960,7 +971,7 @@ function renderCopilotAction(id, kind, onChange) {
   retry.hidden = true;
   const panel = h('details', { class: 'preparation-detail' }, [
     h('summary', {}, kind === 'validation' ? 'Points à clarifier' : config.heading),
-    status, output, retry,
+    status, permission, output, retry,
   ]);
   if (showCopilotTerminal()) {
     const terminalEl = h('div', { class: 'copilot-terminal', 'aria-label': `Terminal de ${config.heading}, lecture seule` });
@@ -999,6 +1010,29 @@ function renderCopilotAction(id, kind, onChange) {
     cancel.setAttribute('aria-busy', String(busy));
     cancel.textContent = busy ? 'Annulation…' : `Annuler ${config.cancelNoun}`;
     if (job) {
+      permission.innerHTML = '';
+      permission.hidden = !job.permission;
+      if (job.permission) {
+        panel.open = true;
+        const permissionId = job.permission.id;
+        permission.appendChild(h('h3', {}, 'Autorisation demandée'));
+        permission.appendChild(h('p', { class: 'muted' }, 'Cette action peut modifier des fichiers, agir hors du dépôt ou contacter le réseau. Vérifie tous les détails avant de décider.'));
+        permission.appendChild(h('pre', {}, job.permission.details));
+        for (const [label, allowed] of [['Autoriser une fois', true], ['Refuser', false]]) {
+          permission.appendChild(h('button', { type: 'button', ...(busy ? { disabled: 'true' } : {}),
+            onclick: async () => {
+              if (busy) return;
+              busy = true;
+              update();
+              try {
+                const data = await api(`${endpoint}/permission`, { method: 'POST', body: { id: permissionId, allowed } });
+                if (!disposed) { job = data.job; trackingError = ''; }
+              } catch (problem) { showError(problem); }
+              finally { busy = false; if (!disposed) update(); }
+            },
+          }, label));
+        }
+      }
       status.className = job.status === 'failed' ? 'error' : 'muted';
       status.setAttribute('role', job.status === 'failed' ? 'alert' : 'status');
       status.textContent = running ? config.runningStatus
@@ -1581,7 +1615,9 @@ function renderRackRow(item, contextOnly = false, toggle = null, group = { item,
     effortIndicator.setAttribute('aria-label', effortAlertText(alerts));
     effortIndicator.className = alerts.some((alert) => alert.reason !== 'unknown') ? 'effort-alert' : 'effort-alert unknown';
   });
-  const titleContent = [titleLink, ...(toggle ? [toggle] : []), effortIndicator];
+  const workload = detectWorkload(item.title);
+  const titleContent = [titleLink, ...(toggle ? [toggle] : []), ...(showRepositories ? [h('span', { class: 'muted', title: 'Suggestion basée uniquement sur le titre' },
+    workload ? `Type suggéré : ${WORKLOAD_LABELS[workload]}` : 'Type non déterminé')] : []), effortIndicator];
   return strip({
     clipFlag: flag === 'quiet' ? null : flag,
     href: null,

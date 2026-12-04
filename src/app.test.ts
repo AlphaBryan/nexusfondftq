@@ -652,7 +652,7 @@ describe('navigation du tableau de bord', () => {
       items: { 1: { reason: '', confirmed, matches: [match] } },
     });
     const plan = {
-      workItemId: 1, mode: 'plan', phase: 'approval', repository, progress: 'Plan à valider.',
+      workItemId: 1, mode: 'plan', phase: 'approval', repository, progress: 'Plan à valider.', workload: 'logic-app',
       messages: [{ role: 'assistant', text: 'Plan fictif.' }], tests: [],
     };
     const fetchMock = vi.fn<typeof fetch>(async (input, options) => {
@@ -681,6 +681,7 @@ describe('navigation du tableau de bord', () => {
     expect(dialog.open).toBe(false);
     expect(fetchMock.mock.calls.some(([input]) => String(input).endsWith('/implementation/approve'))).toBe(false);
     expect(find(ui.root, (element) => element.textContent === 'Plan fictif.')).toBeDefined();
+    expect(find(ui.root, (element) => element.textContent === 'Consignes Logic App chargées d’après le titre ; type à vérifier dans le code.')).toBeDefined();
     const message = find(ui.root, (element) => element.attributes['aria-label'] === 'Message à Copilot')!;
     message.value = 'Question à conserver';
     message.listeners.input!();
@@ -791,6 +792,24 @@ describe('navigation du tableau de bord', () => {
     timers.forEach((timer) => timer.run());
     await vi.waitFor(() => expect(namedButton(ui.root, 'Relancer la préparation').disabled).toBe(false));
     expect(find(ui.root, (element) => element.textContent === 'Estimation indicative terminée · À valider par le développeur.')).toBeDefined();
+  });
+
+  it('affiche et transmet une décision de permission pour la préparation', async () => {
+    const pending = { id: 'demo', workItemId: 1, status: 'running', output: '', html: '', log: [],
+      permission: { id: 'permission-1', details: 'Commande fictive complète' } };
+    const fetchMock = vi.fn<typeof fetch>(async (input) => {
+      const path = String(input);
+      if (path.endsWith('/validation/permission')) return response({ job: { ...pending, permission: undefined } });
+      if (path.endsWith('/validation')) return response({ job: pending });
+      if (path.includes('/copilot/')) return response({ job: null });
+      return response({ sources: [], wikis: [], warnings: [] });
+    });
+    const ui = app(fetchMock);
+    await ui.openAnalysis(1);
+    await vi.waitFor(() => expect(find(ui.root, (element) => element.textContent === 'Commande fictive complète')).toBeDefined());
+    await namedButton(ui.root, 'Refuser').listeners.click!();
+    const call = fetchMock.mock.calls.find(([input]) => String(input).endsWith('/validation/permission'))!;
+    expect(JSON.parse(String(call[1]?.body))).toEqual({ id: 'permission-1', allowed: false });
   });
 
   it('retrouve l’estimation après navigation et le terminal ne crée pas une deuxième exécution', async () => {
@@ -1510,6 +1529,7 @@ describe('navigation du tableau de bord', () => {
     const wiki = (path: string, sourceIds: number[]) => ({
       path, sourceIds, html: '<p>Wiki</p>', images: [], url: 'https://example.com/wiki',
     });
+
     const context = {
       workItemId: 1, warnings: [],
       sources: [
@@ -1540,6 +1560,17 @@ describe('navigation du tableau de bord', () => {
     const direct = documents.children.find((element) => find(element, (child) => child.textContent === 'Wiki direct et partagé'))!;
     expect(direct.attributes.open).toBeUndefined();
     expect(find(direct, (element) => element.textContent === 'Lien trouvé dans #1, #2')).toBeDefined();
+  });
+
+  it('affiche le type suggéré sur la ligne et dans la préparation', async () => {
+    const item = { id: 1, title: '[[LA] Orchestrateur', state: 'Active', project: 'Test', url: '', changedDate: '2026-01-01' };
+    const context = { workItemId: 1, warnings: [], sources: [{ id: 1, title: item.title, url: '', via: null, sections: [] }], wikis: [] };
+    const ui = app(async (input) => response(String(input).includes('/analysis') ? context : { job: null }));
+    ui.state.azure = { ...dashboard, workItems: [item], contextParents: [] };
+    ui.renderOverview({ focus: 'workitems', refresh: false });
+    expect(find(ui.root, (element) => element.textContent === 'Type suggéré : Logic App')).toBeDefined();
+    await ui.openAnalysis(1);
+    expect(find(ui.root, (element) => element.textContent.startsWith('Type suggéré d’après le titre : Logic App.'))).toBeDefined();
   });
 
   it('actualise le titre avec la tâche courante sans utiliser le titre d’une tâche liée', async () => {

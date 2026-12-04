@@ -29,7 +29,7 @@ export interface RouteDeps {
   getDashboard?: typeof getAzureDashboard;
   updateEffort?: typeof updateAzureEffort;
   repositoryAssociations?: Pick<RepositoryAssociations, 'get' | 'start' | 'clear' | 'confirm' | 'repositoriesFor'>;
-  copilot?: Pick<CopilotService, 'connectionStatus' | 'login' | 'cancelLogin' | 'get' | 'start' | 'cancel' | 'clear' | 'associateRepositories'>;
+  copilot?: Pick<CopilotService, 'connectionStatus' | 'login' | 'cancelLogin' | 'get' | 'start' | 'cancel' | 'clear' | 'associateRepositories' | 'answerPermission'>;
   implementation?: Pick<ImplementationService, 'get' | 'start' | 'approve' | 'answer' | 'chat' | 'close' | 'clear'>;
 }
 
@@ -452,6 +452,7 @@ export function createApiRouter(deps: RouteDeps): Router {
   router.post('/copilot/workitems/:id/implementation', async (req, res) => {
     const body = z.object({
       azureConnectionRevision: z.string().min(1), mode: z.enum(['plan', 'bug']), image: z.string().max(256),
+      baseBranch: z.string().min(1).max(500).optional(),
     }).strict().safeParse(req.body as unknown);
     if (!body.success) { res.status(400).json({ error: 'Options d’implémentation invalides.' }); return; }
     if (changingConnection || body.data.azureConnectionRevision !== azureConnectionRevision) {
@@ -473,7 +474,7 @@ export function createApiRouter(deps: RouteDeps): Router {
       }
       const preparation = (['validation', 'verification', 'estimation'] as const)
         .map((kind) => copilot.get(id, kind)).filter((job): job is NonNullable<typeof job> => job !== null);
-      res.status(202).json({ job: implementation.start(id, body.data.mode, current.repositories[0]!, context, preparation, body.data.image), azureConnectionRevision });
+      res.status(202).json({ job: implementation.start(id, body.data.mode, current.repositories[0]!, context, preparation, body.data.image, body.data.baseBranch), azureConnectionRevision });
     } catch (error) { res.status(409).json({ error: toMessage(error) }); }
   });
 
@@ -531,6 +532,12 @@ export function createApiRouter(deps: RouteDeps): Router {
       } catch (error) {
         res.status(502).json({ error: `Impossible d’annuler ${KIND_CANCEL_LABELS[kind]} : ${toMessage(error)}` });
       }
+    });
+    router.post<{ id: string }>(`${path}/permission`, (req, res) => {
+      const body = z.object({ id: z.string().min(1), allowed: z.boolean() }).strict().safeParse(req.body as unknown);
+      if (!body.success) { res.status(400).json({ error: 'Réponse de permission invalide.' }); return; }
+      try { res.json({ job: copilot.answerPermission(Number(req.params.id), kind, body.data.id, body.data.allowed) }); }
+      catch (error) { res.status(409).json({ error: toMessage(error) }); }
     });
   }
 

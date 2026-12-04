@@ -685,10 +685,10 @@ p {
 }
 .implementation-transcript { display: grid; gap: 0.75rem; }
 .implementation-message h3, .implementation-question h3 { margin-top: 0; }
-.implementation-text, .implementation-tests pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+.implementation-text, .implementation-tests pre, .implementation-question pre { white-space: pre-wrap; overflow-wrap: anywhere; }
 .implementation-content textarea { width: 100%; }
 .implementation-question button { margin: 0.5rem 0.5rem 0 0; }
-.implementation-tests pre { max-height: 20rem; overflow: auto; }
+.implementation-tests pre, .implementation-question pre { max-height: 20rem; overflow: auto; }
 .has-repositories .work-item-title-label {
   white-space: normal;
   overflow-wrap: anywhere;
