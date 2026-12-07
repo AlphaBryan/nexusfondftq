@@ -2,13 +2,14 @@ import { z } from 'zod';
 import { AZURE_ORGANIZATION } from './azure-client.js';
 import { azureConnection } from './azure-connection.js';
 
-const fields = {
+export const effortFields = {
   originalEstimate: 'Microsoft.VSTS.Scheduling.OriginalEstimate',
   remaining: 'Microsoft.VSTS.Scheduling.RemainingWork',
   completed: 'Microsoft.VSTS.Scheduling.CompletedWork',
 } as const;
 
-const hours = z.number().finite().nonnegative().nullable();
+export const nonNegativeHours = z.number().finite().nonnegative();
+const hours = nonNegativeHours.nullable();
 export const effortChangesSchema = z.object({
   originalEstimate: hours.optional(),
   remaining: hours.optional(),
@@ -46,7 +47,7 @@ export async function updateAzureEffort(
   }
   const authorization = await authorizationProvider();
   const path = `${AZURE_ORGANIZATION}/_apis/wit/workitems/${id}`;
-  const selectedFields = ['System.WorkItemType', 'System.Parent', ...Object.values(fields)].join(',');
+  const selectedFields = ['System.WorkItemType', 'System.Parent', ...Object.values(effortFields)].join(',');
   const read = await request(`${path}?fields=${encodeURIComponent(selectedFields)}&api-version=7.1`, {
     headers: { Authorization: authorization, Accept: 'application/json' },
     redirect: 'error', signal: AbortSignal.timeout(30000),
@@ -60,18 +61,18 @@ export async function updateAzureEffort(
   if (current.data.rev !== revision) throw new AzureEffortError('La sous-tâche a changé dans Azure DevOps. Actualise avant de réessayer.', 409);
 
   const operations: Array<{ op: string; path: string; value?: number }> = [{ op: 'test', path: '/rev', value: revision }];
-  for (const key of Object.keys(fields) as Array<keyof typeof fields>) {
+  for (const key of Object.keys(effortFields) as Array<keyof typeof effortFields>) {
     const value = parsedChanges.data[key];
     if (value === undefined) continue;
-    const previous = current.data.fields[fields[key]] ?? null;
+    const previous = current.data.fields[effortFields[key]] ?? null;
     if (value === previous) continue;
-    operations.push(value === null ? { op: 'remove', path: `/fields/${fields[key]}` } : { op: 'add', path: `/fields/${fields[key]}`, value });
+    operations.push(value === null ? { op: 'remove', path: `/fields/${effortFields[key]}` } : { op: 'add', path: `/fields/${effortFields[key]}`, value });
   }
   if (operations.length === 1) return {
     revision: current.data.rev,
-    originalEstimate: current.data.fields[fields.originalEstimate] ?? null,
-    remaining: current.data.fields[fields.remaining] ?? null,
-    completed: current.data.fields[fields.completed] ?? null,
+    originalEstimate: current.data.fields[effortFields.originalEstimate] ?? null,
+    remaining: current.data.fields[effortFields.remaining] ?? null,
+    completed: current.data.fields[effortFields.completed] ?? null,
   };
   let result: Response;
   try {
@@ -95,9 +96,9 @@ export async function updateAzureEffort(
   if (!updated.success || updated.data.id !== id) throw new AzureEffortError('Azure DevOps a accepté la modification mais sa réponse est invalide. Actualise pour vérifier les valeurs.', 502);
   return {
     revision: updated.data.rev,
-    originalEstimate: updated.data.fields[fields.originalEstimate] ?? null,
-    remaining: updated.data.fields[fields.remaining] ?? null,
-    completed: updated.data.fields[fields.completed] ?? null,
+    originalEstimate: updated.data.fields[effortFields.originalEstimate] ?? null,
+    remaining: updated.data.fields[effortFields.remaining] ?? null,
+    completed: updated.data.fields[effortFields.completed] ?? null,
     updatedAt: updated.data.fields['System.ChangedDate'] ?? null,
   };
 }

@@ -115,7 +115,7 @@ async function api(path, options = {}) {
   });
   const data = await response.json().catch(() => ({}));
   if (!response.ok) {
-    throw new Error(data.error ?? `erreur HTTP ${response.status}`);
+    throw Object.assign(new Error(data.error ?? `erreur HTTP ${response.status}`), { status: response.status });
   }
   return data;
 }
@@ -1615,9 +1615,8 @@ function renderRackRow(item, contextOnly = false, toggle = null, group = { item,
     effortIndicator.setAttribute('aria-label', effortAlertText(alerts));
     effortIndicator.className = alerts.some((alert) => alert.reason !== 'unknown') ? 'effort-alert' : 'effort-alert unknown';
   });
-  const workload = detectWorkload(item.title);
-  const titleContent = [titleLink, ...(toggle ? [toggle] : []), ...(showRepositories ? [h('span', { class: 'muted', title: 'Suggestion basée uniquement sur le titre' },
-    workload ? `Type suggéré : ${WORKLOAD_LABELS[workload]}` : 'Type non déterminé')] : []), effortIndicator];
+  const workload = showRepositories && !isSubtask ? detectWorkload(item.title) : null;
+  const titleContent = [titleLink, ...(toggle ? [toggle] : []), ...(showRepositories && !isSubtask && item.type ? [renderSubtaskCreator(item)] : []), effortIndicator];
   return strip({
     clipFlag: flag === 'quiet' ? null : flag,
     href: null,
@@ -1625,11 +1624,103 @@ function renderRackRow(item, contextOnly = false, toggle = null, group = { item,
       h('span', { class: 'c-id' }, [idLink, indicator]),
       h('span', { class: 'c-title' }, titleContent),
       showRepositories ? renderRepositoryCell(item) : h('span', { class: 'c-project' }, item.project),
+      ...(showRepositories ? [h('span', { class: 'c-workload', ...(!isSubtask ? { title: 'Suggestion basée uniquement sur le titre' } : {}) },
+        isSubtask ? '' : workload ? WORKLOAD_LABELS[workload] : 'Non déterminé')] : []),
       h('span', { class: 'c-state' }, item.state),
       ...(showRepositories ? renderTimeCells(group, isSubtask) : []),
       h('span', { class: 'c-when' }, relativeTime(item.changedDate)),
     ],
   });
+}
+
+function renderSubtaskCreator(item) {
+  const dialog = h('dialog', { class: 'implementation-dialog subtask-dialog', 'aria-labelledby': `subtask-heading-${item.id}` });
+  const title = h('input', { type: 'text', maxlength: '255', required: '', autocomplete: 'off', 'aria-label': 'Titre de la sous-tâche' });
+  const estimate = h('input', { type: 'text', inputmode: 'decimal', id: `subtask-estimate-${item.id}` });
+  const assigned = h('input', { type: 'checkbox' });
+  assigned.checked = true;
+  const notice = h('p', { class: 'error', role: 'alert' });
+  notice.hidden = true;
+  const result = h('p', { role: 'status' });
+  result.hidden = true;
+  const submit = h('button', { type: 'button', class: 'primary' }, 'Créer la sous-tâche');
+  let busy = false;
+  let created = false;
+  const close = h('button', { type: 'button', onclick: () => {
+    if (busy) return;
+    dialog.close();
+    if (created) void refreshAzure();
+  } }, 'Annuler');
+  dialog.addEventListener('cancel', (event) => {
+    if (busy) event.preventDefault();
+    else if (created) void refreshAzure();
+  });
+  dialog.appendChild(h('h2', { id: `subtask-heading-${item.id}` }, `Nouvelle sous-tâche · #${item.id}`));
+  dialog.appendChild(h('p', { class: 'muted' }, item.title));
+  dialog.appendChild(h('label', { class: 'implementation-image' }, [h('span', {}, 'Titre'), title]));
+  dialog.appendChild(h('label', { class: 'implementation-image subtask-estimate', for: `subtask-estimate-${item.id}` }, [h('span', {}, 'Estimation initiale (h) · facultatif'), estimate]));
+  dialog.appendChild(h('label', { class: 'implementation-choice' }, [assigned, 'Me l’assigner']));
+  dialog.appendChild(h('p', { class: 'muted' }, 'Si tu saisis une estimation, le restant sera initialisé à cette valeur et le temps complété à 0 h dans Azure DevOps.'));
+  dialog.appendChild(h('p', { class: 'muted' }, 'La sous-tâche reprend le secteur et l’itération du parent. Si elle ne t’est pas assignée, elle ne figurera pas dans ta liste personnelle.'));
+  dialog.appendChild(notice);
+  dialog.appendChild(result);
+  dialog.appendChild(h('div', { class: 'row' }, [submit, close]));
+  submit.addEventListener('click', async () => {
+    if (busy || created) return;
+    const value = title.value.trim();
+    if (!value) { notice.textContent = 'Saisis un titre.'; notice.hidden = false; title.focus(); return; }
+    let originalEstimate;
+    try { originalEstimate = parseHours(estimate); }
+    catch (error) { notice.textContent = error.message; notice.hidden = false; estimate.focus(); return; }
+    busy = true;
+    submit.disabled = true;
+    close.disabled = true;
+    for (const input of [title, estimate, assigned]) input.disabled = true;
+    notice.hidden = true;
+    try {
+      const data = await api(`/api/azure-devops/workitems/${item.id}/subtasks`, {
+        method: 'POST', body: { title: value, assignToMe: assigned.checked, ...(originalEstimate !== null ? { originalEstimate } : {}), azureConnectionRevision: state.azureConnectionRevision },
+      });
+      if (data.azureConnectionRevision !== state.azureConnectionRevision || !Number.isSafeInteger(data.subtask?.id) || data.subtask.id <= 0) {
+        throw new Error('Réponse de création invalide. Vérifie le parent dans Azure DevOps avant de réessayer.');
+      }
+      created = true;
+      title.disabled = true;
+      estimate.disabled = true;
+      assigned.disabled = true;
+      submit.hidden = true;
+      close.textContent = 'Fermer et actualiser';
+      result.appendChild(document.createTextNode('Sous-tâche créée : '));
+      result.appendChild(h('a', { href: `https://fstq.visualstudio.com/${encodeURIComponent(item.project)}/_workitems/edit/${data.subtask.id}`, target: '_blank', rel: 'noopener noreferrer' }, `#${data.subtask.id}`));
+      if (assigned.checked && data.subtask.assignmentConfirmed !== true) {
+        result.appendChild(document.createTextNode(' L’assignation à ton compte n’a pas été confirmée : vérifie-la dans Azure DevOps.'));
+      }
+      result.hidden = false;
+    } catch (error) {
+      notice.textContent = error.status === 404
+        ? 'La création de sous-tâches n’est pas disponible sur ce serveur. Redémarre le hub, puis réessaie.'
+        : error instanceof TypeError
+          ? 'La réponse est indisponible : la sous-tâche a peut-être été créée. Vérifie le parent dans Azure DevOps avant de réessayer.'
+          : error.message;
+      notice.hidden = false;
+    } finally {
+      busy = false;
+      submit.disabled = false;
+      close.disabled = false;
+      if (!created) for (const input of [title, estimate, assigned]) input.disabled = false;
+    }
+  });
+  const open = h('button', { type: 'button', class: 'work-item-toggle', 'aria-label': `Créer une sous-tâche pour #${item.id}`,
+    onclick: () => { dialog.showModal(); title.focus(); },
+  }, 'Ajouter une sous-tâche');
+  return h('span', { class: 'subtask-creator' }, [open, dialog]);
+}
+
+function parseHours(input) {
+  const text = input.value.trim().replace(',', '.');
+  if (!text) return null;
+  if (!/^\d+(?:\.\d+)?$/.test(text) || !Number.isFinite(Number(text))) throw new Error('Entre un nombre positif ou zéro, ou laisse le champ vide.');
+  return Number(text);
 }
 
 function timeKey(id) {
@@ -1720,13 +1811,7 @@ function renderTimeCells(group, isSubtask = false) {
       event.preventDefault();
       if (saving || !effort || !baseline || baseline.revision !== effort.revision) return;
       try {
-        const parse = (input) => {
-          const text = input.value.trim().replace(',', '.');
-          if (!text) return null;
-          if (!/^\d+(?:\.\d+)?$/.test(text) || !Number.isFinite(Number(text))) throw new Error('Entre un nombre positif ou zéro, ou laisse le champ vide.');
-          return Number(text);
-        };
-        const values = { originalEstimate: parse(estimatedInput), remaining: parse(remainingInput), completed: parse(spentInput) };
+        const values = { originalEstimate: parseHours(estimatedInput), remaining: parseHours(remainingInput), completed: parseHours(spentInput) };
         const changes = Object.fromEntries(Object.entries(values).filter(([key, value]) => value !== baseline[key]));
         if (!Object.keys(changes).length) {
           error.textContent = 'Aucune modification à enregistrer.';
@@ -2355,6 +2440,7 @@ function buildRackBody(rows, dateLabel = '', projectLabel = 'Projet', showTimes 
       h('span', { class: 'c-id' }, 'ID'),
       h('span', { class: 'c-title' }, 'Titre'),
       h('span', { class: 'c-project' }, projectLabel),
+      ...(showTimes ? [h('span', { class: 'c-workload' }, 'Type suggéré')] : []),
       h('span', { class: 'c-state' }, 'État'),
       ...(showTimes ? [h('span', { class: 'c-time-estimate' }, 'Estimation'), h('span', { class: 'c-subtask-estimate' }, 'Estimé sous-tâches'), h('span', { class: 'c-remaining' }, 'Restant'), h('span', { class: 'c-spent' }, 'Complété')] : []),
       h('span', { class: 'c-when' }, dateLabel),

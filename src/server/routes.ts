@@ -9,6 +9,7 @@ import { AzurePortalConnection } from '../azure-portal.js';
 import { CalendarError, CalendarStore } from '../calendar.js';
 import { AzureAnalysis, type AnalysisContext } from '../azure-analysis.js';
 import { AzureEffortError, effortChangesSchema, updateAzureEffort } from '../azure-effort.js';
+import { AzureSubtaskError, createAzureSubtask, subtaskSchema } from '../azure-subtask.js';
 import { CopilotService } from '../copilot.js';
 import { ImplementationService } from '../implementation.js';
 import { RepositoryAssociations } from '../repository-associations.js';
@@ -28,6 +29,7 @@ export interface RouteDeps {
   getPullRequestHistory?: typeof getAzurePullRequestHistory;
   getDashboard?: typeof getAzureDashboard;
   updateEffort?: typeof updateAzureEffort;
+  createSubtask?: typeof createAzureSubtask;
   repositoryAssociations?: Pick<RepositoryAssociations, 'get' | 'start' | 'clear' | 'confirm' | 'repositoriesFor'>;
   copilot?: Pick<CopilotService, 'connectionStatus' | 'login' | 'cancelLogin' | 'get' | 'start' | 'cancel' | 'clear' | 'associateRepositories' | 'answerPermission'>;
   implementation?: Pick<ImplementationService, 'get' | 'start' | 'approve' | 'answer' | 'chat' | 'close' | 'clear'>;
@@ -244,6 +246,31 @@ export function createApiRouter(deps: RouteDeps): Router {
     } finally {
       effortWrites--;
     }
+  });
+
+  router.post('/azure-devops/workitems/:id/subtasks', async (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    if (!isLocalJsonRequest(req)) { res.status(403).json({ error: 'Requête locale invalide.' }); return; }
+    const id = Number(req.params.id);
+    const body = subtaskSchema.extend({ azureConnectionRevision: z.string().min(1) }).strict().safeParse(req.body as unknown);
+    if (!/^[1-9]\d*$/.test(req.params.id) || !Number.isSafeInteger(id) || !body.success) {
+      res.status(400).json({ error: 'Sous-tâche invalide.' }); return;
+    }
+    if (changingConnection || body.data.azureConnectionRevision !== azureConnectionRevision) {
+      res.status(409).json({ error: 'La connexion Azure DevOps a changé. Actualise avant de réessayer.' }); return;
+    }
+    const item = [...(latestDashboard?.workItems ?? []), ...(latestDashboard?.contextParents ?? [])].find((entry) => entry.id === id);
+    if (!item) { res.status(403).json({ error: 'Ce parent ne figure pas dans le tableau de bord chargé.' }); return; }
+    effortWrites++;
+    try {
+      const created = await (deps.createSubtask ?? createAzureSubtask)(id, item.project, {
+        title: body.data.title, assignToMe: body.data.assignToMe,
+        ...(body.data.originalEstimate !== undefined ? { originalEstimate: body.data.originalEstimate } : {}),
+      });
+      res.status(201).json({ subtask: created, azureConnectionRevision });
+    } catch (error) {
+      res.status(error instanceof AzureSubtaskError ? error.status : 502).json({ error: toMessage(error) });
+    } finally { effortWrites--; }
   });
 
   router.get('/azure-devops/workitems/:id/analysis', async (req, res) => {

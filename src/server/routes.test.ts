@@ -8,6 +8,7 @@ import type { CopilotJob, CopilotJobKind, VerificationSetup } from '../copilot.j
 import type { RepositoryAssociations } from '../repository-associations.js';
 import type { ImplementationJob, ImplementationService } from '../implementation.js';
 import type { updateAzureEffort } from '../azure-effort.js';
+import type { createAzureSubtask } from '../azure-subtask.js';
 import { PtySessionManager } from './pty-session-manager.js';
 import { createApiRouter } from './routes.js';
 
@@ -153,6 +154,48 @@ afterAll(() => {
 });
 
 describe('GET /api/state', () => {
+  it('crée une sous-tâche seulement pour un parent chargé et verrouille la connexion pendant l’écriture', async () => {
+    let finish!: (value: { id: number; url: string; assignmentConfirmed: boolean | null }) => void;
+    const pending = new Promise<{ id: number; url: string; assignmentConfirmed: boolean | null }>((resolve) => { finish = resolve; });
+    const createSubtask = vi.fn<typeof createAzureSubtask>().mockReturnValue(pending);
+    const dashboard = {
+      accountKey: 'synthetic', errors: [], pullRequests: [],
+      workItems: [{ id: 11, title: 'Enfant', state: 'Active', type: 'Task', parentId: 10, project: 'Projet', url: 'https://example.invalid/11', changedDate: '2026-12-01' }],
+      contextParents: [{ id: 10, title: 'Parent', state: 'Active', type: 'User Story', project: 'Projet', url: 'https://example.invalid/10', changedDate: '2026-12-01' }],
+    };
+    const app = express();
+    app.use(express.json());
+    app.use('/api', createApiRouter({ actionsFile, getRepoContext: () => repoContext, sessions, copilot, azureConnection: connection,
+      getDashboard: async () => dashboard, createSubtask }));
+    const local = app.listen(0, '127.0.0.1');
+    await new Promise<void>((resolve) => local.once('listening', resolve));
+    const address = local.address();
+    if (!address || typeof address === 'string') throw new Error('Port de test indisponible.');
+    const url = `http://127.0.0.1:${address.port}`;
+    const headers = { origin: url, 'content-type': 'application/json' };
+    const post = (id: number, body: object, origin = url) => fetch(`${url}/api/azure-devops/workitems/${id}/subtasks`, {
+      method: 'POST', headers: { ...headers, origin }, body: JSON.stringify(body),
+    });
+    try {
+      const state = await (await fetch(`${url}/api/state`)).json() as { azureConnectionRevision: string };
+      await fetch(`${url}/api/azure-devops`);
+      const body = { azureConnectionRevision: state.azureConnectionRevision, title: 'Faire le test', assignToMe: true };
+      expect((await post(10, body, 'https://example.invalid')).status).toBe(403);
+      expect((await post(99, body)).status).toBe(403);
+      expect((await post(10, { ...body, title: ' ' })).status).toBe(400);
+      expect((await post(10, { ...body, originalEstimate: -1 })).status).toBe(400);
+      expect((await post(10, { ...body, azureConnectionRevision: 'ancien' })).status).toBe(409);
+      expect(createSubtask).not.toHaveBeenCalled();
+      const creating = post(10, { ...body, originalEstimate: 0 });
+      await vi.waitFor(() => expect(createSubtask).toHaveBeenCalledWith(10, 'Projet', { title: 'Faire le test', assignToMe: true, originalEstimate: 0 }));
+      expect((await fetch(`${url}/api/connections/azure-devops`, {
+        method: 'POST', headers, body: JSON.stringify({ method: 'none' }),
+      })).status).toBe(409);
+      finish({ id: 100, url: 'https://fstq.visualstudio.com/Projet/_workitems/edit/100', assignmentConfirmed: true });
+      expect(await (await creating).json()).toMatchObject({ subtask: { id: 100 } });
+    } finally { local.close(); }
+  });
+
   it('protège le parcours d’implémentation et vérifie le dépôt confirmé avant l’approbation', async () => {
     let confirmed = false;
     let selected = verificationRepositories.repositories[0]!;

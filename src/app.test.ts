@@ -352,6 +352,89 @@ function namedButton(root: Element, text: string) {
 }
 
 describe('navigation du tableau de bord', () => {
+  it('propose la création sous le parent et transmet le titre et l’assignation choisis', async () => {
+    const fetchMock = vi.fn<typeof fetch>(async (input) => {
+      if (String(input).endsWith('/subtasks')) return response({
+        azureConnectionRevision: 'revision', subtask: { id: 101, url: 'https://fstq.visualstudio.com/Test/_workitems/edit/101' },
+      });
+      if (String(input).includes('/copilot/')) return response({ estimates: {}, azureConnectionRevision: 'revision' });
+      return response({ status: 'idle', items: {}, warnings: [], azureConnectionRevision: 'revision' });
+    });
+    const ui = app(fetchMock);
+    ui.state.azureConnectionRevision = 'revision';
+    ui.state.azure = { ...dashboard, accountKey: 'synthetic', contextParents: [], workItems: [
+      { ...dashboard.workItems[0]!, type: 'User Story' },
+    ] };
+    ui.renderOverview({ focus: 'workitems', refresh: false });
+    const open = namedButton(ui.root, 'Ajouter une sous-tâche');
+    expect(open.attributes['aria-label']).toBe('Créer une sous-tâche pour #1');
+    open.listeners.click!();
+    const dialog = find(ui.root, (element) => element.tag === 'dialog' && element.open)!;
+    const input = find(dialog, (element) => element.attributes['aria-label'] === 'Titre de la sous-tâche')!;
+    const submit = namedButton(dialog, 'Créer la sous-tâche');
+    await submit.listeners.click!();
+    expect(find(dialog, (element) => element.textContent === 'Saisis un titre.')).toBeDefined();
+    input.value = 'Écrire les tests';
+    const estimate = find(dialog, (element) => element.attributes.id === 'subtask-estimate-1')!;
+    const assigned = find(dialog, (element) => element.tag === 'input' && element.attributes.type === 'checkbox')!;
+    expect(assigned.checked).toBe(true);
+    assigned.checked = false;
+    estimate.value = '-1';
+    await submit.listeners.click!();
+    expect(find(dialog, (element) => element.textContent.includes('Entre un nombre positif ou zéro'))).toBeDefined();
+    expect(fetchMock.mock.calls.filter(([url]) => String(url).endsWith('/subtasks'))).toHaveLength(0);
+    estimate.value = '2,5';
+    await submit.listeners.click!();
+    const request = fetchMock.mock.calls.find(([input]) => String(input).endsWith('/subtasks'))!;
+    expect(JSON.parse(String(request[1]?.body))).toEqual({ title: 'Écrire les tests', assignToMe: false, originalEstimate: 2.5, azureConnectionRevision: 'revision' });
+    expect(find(dialog, (element) => element.tag === 'a' && element.children.some((child) => child.textContent === '#101'))).toBeDefined();
+    expect(submit.hidden).toBe(true);
+  });
+
+  it('évite un double clic et prévient si l’assignation n’est pas confirmée', async () => {
+    const pending = deferred<Response>();
+    const fetchMock = vi.fn<typeof fetch>(async (input) => {
+      if (String(input).endsWith('/subtasks')) return pending.promise;
+      if (String(input).includes('/copilot/')) return response({ estimates: {}, azureConnectionRevision: 'revision' });
+      return response({ status: 'idle', items: {}, warnings: [], azureConnectionRevision: 'revision' });
+    });
+    const ui = app(fetchMock);
+    ui.state.azureConnectionRevision = 'revision';
+    ui.state.azure = { ...dashboard, accountKey: 'synthetic', contextParents: [], workItems: [
+      { ...dashboard.workItems[0]!, type: 'User Story' },
+    ] };
+    ui.renderOverview({ focus: 'workitems', refresh: false });
+    namedButton(ui.root, 'Ajouter une sous-tâche').listeners.click!();
+    const dialog = find(ui.root, (element) => element.tag === 'dialog' && element.open)!;
+    find(dialog, (element) => element.attributes['aria-label'] === 'Titre de la sous-tâche')!.value = 'Test';
+    const submit = namedButton(dialog, 'Créer la sous-tâche');
+    const first = submit.listeners.click!();
+    await submit.listeners.click!();
+    expect(fetchMock.mock.calls.filter(([input]) => String(input).endsWith('/subtasks'))).toHaveLength(1);
+    pending.resolve(response({ azureConnectionRevision: 'revision', subtask: { id: 101, assignmentConfirmed: null } }));
+    await first;
+    expect(find(dialog, (element) => element.textContent.includes('assignation à ton compte n’a pas été confirmée'))).toBeDefined();
+  });
+
+  it('explique qu’il faut redémarrer le hub si la route de création est absente', async () => {
+    const fetchMock = vi.fn<typeof fetch>(async (input) => {
+      if (String(input).endsWith('/subtasks')) return new Response('Not Found', { status: 404 });
+      if (String(input).includes('/copilot/')) return response({ estimates: {}, azureConnectionRevision: 'revision' });
+      return response({ status: 'idle', items: {}, warnings: [], azureConnectionRevision: 'revision' });
+    });
+    const ui = app(fetchMock);
+    ui.state.azureConnectionRevision = 'revision';
+    ui.state.azure = { ...dashboard, accountKey: 'synthetic', contextParents: [], workItems: [
+      { ...dashboard.workItems[0]!, type: 'User Story' },
+    ] };
+    ui.renderOverview({ focus: 'workitems', refresh: false });
+    namedButton(ui.root, 'Ajouter une sous-tâche').listeners.click!();
+    const dialog = find(ui.root, (element) => element.tag === 'dialog' && element.open)!;
+    find(dialog, (element) => element.attributes['aria-label'] === 'Titre de la sous-tâche')!.value = 'Test';
+    await namedButton(dialog, 'Créer la sous-tâche').listeners.click!();
+    expect(find(dialog, (element) => element.textContent.includes('Redémarre le hub'))).toBeDefined();
+  });
+
   it('signale les heures manquantes ou périmées sur les sous-tâches actives et leurs parents dans l’Overview', () => {
     const ui = app(vi.fn());
     const now = Date.now();
@@ -1564,11 +1647,14 @@ describe('navigation du tableau de bord', () => {
 
   it('affiche le type suggéré sur la ligne et dans la préparation', async () => {
     const item = { id: 1, title: '[[LA] Orchestrateur', state: 'Active', project: 'Test', url: '', changedDate: '2026-01-01' };
+    const child = { ...item, id: 2, parentId: 1, type: 'Task', title: '[MS] Sous-tâche' };
     const context = { workItemId: 1, warnings: [], sources: [{ id: 1, title: item.title, url: '', via: null, sections: [] }], wikis: [] };
     const ui = app(async (input) => response(String(input).includes('/analysis') ? context : { job: null }));
-    ui.state.azure = { ...dashboard, workItems: [item], contextParents: [] };
+    ui.state.azure = { ...dashboard, workItems: [item, child], contextParents: [] };
     ui.renderOverview({ focus: 'workitems', refresh: false });
-    expect(find(ui.root, (element) => element.textContent === 'Type suggéré : Logic App')).toBeDefined();
+    expect(find(ui.root, (element) => element.className === 'c-workload' && element.children[0]?.textContent === 'Logic App')).toBeDefined();
+    expect(find(ui.root, (element) => element.className === 'c-workload' && element.children[0]?.textContent === 'Microservice')).toBeUndefined();
+    expect(find(ui.root, (element) => element.className === 'c-workload' && element.children[0]?.textContent === 'Type suggéré')).toBeDefined();
     await ui.openAnalysis(1);
     expect(find(ui.root, (element) => element.textContent.startsWith('Type suggéré d’après le titre : Logic App.'))).toBeDefined();
   });

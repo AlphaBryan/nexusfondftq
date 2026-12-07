@@ -1,6 +1,6 @@
 # Azure DevOps
 
-Le tableau de bord consulte l'organisation `fstq.visualstudio.com`. Il affiche le nom de l'identité connectée lorsqu'Azure DevOps le fournit, les éléments de travail qui lui sont attribués (tous types et états confondus) et les pull requests actives qu'elle a créées dans les projets accessibles. Seul l'enregistrement explicite des heures des sous-tâches modifie Azure DevOps.
+Le tableau de bord consulte l'organisation `fstq.visualstudio.com`. Il affiche le nom de l'identité connectée lorsqu'Azure DevOps le fournit, les éléments de travail qui lui sont attribués (tous types et états confondus) et les pull requests actives qu'elle a créées dans les projets accessibles. L'enregistrement des heures et la création explicite d'une sous-tâche modifient Azure DevOps.
 
 L'**Overview** propose seulement **Dans ma cour** (par défaut) et **Testable par l’analyste**. La section **Éléments de travail** conserve également **Tous** et les filtres par état. Les deux vues conservent leur sélection séparément pendant la session.
 
@@ -9,6 +9,8 @@ Les éléments assignés de type **Task** sont regroupés sous leur parent Azure
 Les groupes sont triés du plus récemment mis à jour au plus ancien selon la date du parent affiché. Les sous-tâches sont triées de la même façon dans leur groupe. Les dates inconnues sont indiquées et placées en dernier.
 
 Dans les listes, l'identifiant ouvre l'élément dans Azure DevOps ; le titre d'une tâche principale ouvre son analyse dans le hub. Les sous-tâches n'ont pas d'action d'analyse.
+
+Dans **Éléments de travail**, la colonne **Type suggéré** est déduite du titre des tâches principales et reste à confirmer ; elle ne s'applique pas aux sous-tâches. **Ajouter une sous-tâche** crée une `Task` Azure DevOps liée à l'élément principal, avec son secteur et son itération. Saisir un titre et choisir si elle est assignée à l'identité connectée (par défaut). L'estimation initiale est facultative : si elle est renseignée, Azure reçoit cette estimation, le même nombre d'heures restantes et zéro heure complétée ; sinon les heures ne sont pas renseignées par le hub. Le hub vérifie l'assignation retournée par Azure et relit la tâche si nécessaire ; si elle n'est pas confirmée, vérifier la tâche dans Azure. Le lien vers la tâche créée est affiché avant l'actualisation. Une tâche non assignée à cette identité ne figure pas dans la liste personnelle. La création exige les droits Azure DevOps d'écriture sur le projet ; après une réponse perdue, vérifier le parent dans Azure avant de réessayer pour éviter un doublon.
 Dans **Éléments de travail**, le type technique est une suggestion basée uniquement sur le titre : `[LA]` ou Logic App, `[AF]` ou Azure Function, `[MS]` ou microservice. Si aucun type ou plusieurs types sont reconnus, le type est indiqué comme non déterminé. La suggestion ne confirme ni l'architecture ni le dépôt.
 Dans **Dépôts concernés**, le nom d'un dépôt ouvre son dépôt Azure DevOps dans un nouvel onglet, qu'il soit suggéré ou validé.
 

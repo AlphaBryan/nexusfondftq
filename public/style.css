@@ -475,10 +475,16 @@ p {
 }
 .work-items-repositories .rack-head .c-project,
 .work-item-row .repository-links {
-  width: 185px;
+  width: 150px;
 }
 .work-items-repositories .c-state {
-  width: 105px;
+  width: 90px;
+}
+.work-items-repositories .c-workload {
+  width: 110px;
+  flex: none;
+  padding-right: 10px;
+  white-space: normal;
 }
 .work-items-repositories .c-when {
   display: none;
@@ -499,22 +505,22 @@ p {
   overflow-wrap: anywhere;
 }
 .work-items-repositories .c-time-estimate {
-  width: 140px;
-  flex: none;
-  padding-right: 10px;
-}
-.work-items-repositories .c-subtask-estimate {
-  width: 150px;
-  flex: none;
-  padding-right: 10px;
-}
-.work-items-repositories .c-spent {
   width: 105px;
   flex: none;
   padding-right: 10px;
 }
+.work-items-repositories .c-subtask-estimate {
+  width: 120px;
+  flex: none;
+  padding-right: 10px;
+}
+.work-items-repositories .c-spent {
+  width: 85px;
+  flex: none;
+  padding-right: 10px;
+}
 .work-items-repositories .c-remaining {
-  width: 100px;
+  width: 85px;
   flex: none;
   padding-right: 10px;
 }
@@ -675,6 +681,7 @@ p {
 .implementation-dialog legend { font-weight: 600; margin-bottom: 0.5rem; }
 .implementation-choice { display: flex; align-items: baseline; gap: 0.5rem; margin: 0.5rem 0; }
 .implementation-image { display: flex; flex-direction: column; gap: 0.5rem; }
+.subtask-estimate { margin-top: 1rem; }
 .implementation-content { display: grid; gap: 1rem; margin-top: 1rem; }
 .implementation-content[hidden] { display: none; }
 .implementation-content > button { justify-self: start; }
@@ -1509,6 +1516,30 @@ pre.command {
   border-radius: var(--radius);
 }
 
+@media (min-width: 1001px) and (max-width: 1350px) {
+  .work-items-repositories .rack-head { display: none; }
+  .has-repositories .strip-body {
+    display: grid;
+    grid-template-columns: 52px minmax(0, 1fr);
+    gap: 10px 12px;
+  }
+  .has-repositories .c-id { grid-column: 1; width: auto; }
+  .has-repositories .c-title,
+  .has-repositories .repository-links,
+  .has-repositories .c-workload,
+  .has-repositories .c-state,
+  .has-repositories .c-time-estimate,
+  .has-repositories .c-subtask-estimate,
+  .has-repositories .c-remaining,
+  .has-repositories .c-spent {
+    grid-column: 2;
+    width: auto;
+    padding-right: 0;
+  }
+  .has-repositories .c-workload:empty { display: none; }
+  .has-repositories .c-workload:not(:empty)::before { content: 'Type suggéré : '; }
+}
+
 @media (max-width: 1000px) {
   .connections-grid {
     grid-template-columns: minmax(0, 1fr);
@@ -1563,6 +1594,7 @@ pre.command {
   }
   .has-repositories .c-title,
   .has-repositories .repository-links,
+  .has-repositories .c-workload,
   .has-repositories .c-state,
   .has-repositories .c-time-estimate,
   .has-repositories .c-subtask-estimate,
@@ -1572,35 +1604,9 @@ pre.command {
     width: auto;
     padding-right: 0;
   }
+  .has-repositories .c-workload:empty { display: none; }
+  .has-repositories .c-workload:not(:empty)::before { content: 'Type suggéré : '; }
 
-  @media (min-width: 1001px) and (max-width: 1250px) {
-    .work-items-repositories .rack-head {
-      display: none;
-    }
-    .has-repositories .strip-body {
-      display: grid;
-      grid-template-columns: 52px minmax(0, 1fr);
-      gap: 10px 12px;
-    }
-    .has-repositories .c-id {
-      grid-column: 1;
-      width: auto;
-    }
-    .has-repositories .c-title,
-    .has-repositories .repository-links,
-    .has-repositories .c-state,
-    .has-repositories .c-time-estimate,
-    .has-repositories .c-subtask-estimate,
-    .has-repositories .c-remaining,
-    .has-repositories .c-spent {
-      grid-column: 2;
-      width: auto;
-      padding-right: 0;
-    }
-    .has-repositories .c-when {
-      display: none;
-    }
-  }
   .has-repositories .c-when {
     display: none;
   }
