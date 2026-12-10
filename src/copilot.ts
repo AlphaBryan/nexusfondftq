@@ -696,7 +696,7 @@ export class CopilotService {
       const step = await session.rpc.accounts.login.advance({ flowId });
       if (step.kind !== 'completed') throw new Error(step.kind === 'error' ? step.message : 'La connexion GitHub n’a pas abouti. Réessaie.');
       if (step.result.status === 'needs-plaintext-consent') {
-        throw new Error('Le coffre sécurisé n’est pas disponible. Le hub refuse de stocker le jeton en clair.');
+        throw new Error('Le coffre sécurisé n’est pas disponible. Dragon Slayers Board refuse de stocker le jeton en clair.');
       }
       if (step.result.status !== 'completed') throw new Error('La connexion demande une sélection de compte supplémentaire. Termine-la avec Copilot CLI, puis vérifie la connexion.');
       attempt.flow = null;
@@ -742,10 +742,10 @@ export class CopilotService {
       const skill = stripFrontmatter(await readFile(SKILL_PATHS[kind], 'utf8'));
       if (!skill) throw new Error(`Le skill ${skillName} est vide.`);
       const setup: VerificationSetup = loadVerificationSetup ? await loadVerificationSetup()
-          : { repositories: null, azure: { connected: false, reason: 'Session Azure du hub non transmise.' } };
+          : { repositories: null, azure: { connected: false, reason: 'Session Azure non transmise.' } };
       combined.throwIfAborted();
       job.log.push(setup.azure.connected
-          ? `Azure CLI : session du hub transmise (${setup.azure.account}, abonnement ${setup.azure.subscriptionName}).`
+          ? `Azure CLI : session transmise (${setup.azure.account}, abonnement ${setup.azure.subscriptionName}).`
           : `Azure CLI : ${setup.azure.reason}`);
       job.log.push(setup.repositories?.repositories.length
           ? `Dépôts ${setup.repositories.confirmed ? 'validés' : 'suggérés (non validés)'} : ${setup.repositories.repositories.map((repository) => repository.name).join(', ')}.`

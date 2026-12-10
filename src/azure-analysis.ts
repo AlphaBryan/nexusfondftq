@@ -3,6 +3,7 @@ import { marked } from 'marked';
 import { z } from 'zod';
 import { AZURE_ORGANIZATION, createAzureClient } from './azure-client.js';
 import { azureConnection } from './azure-connection.js';
+import { stripAzureOrganizationPath } from './config.js';
 
 const MAX_SOURCES = 8;
 const MAX_DEPTH = 2;
@@ -81,11 +82,19 @@ function safeUrl(value: string, base: string): URL | undefined {
 function azureUrl(value: string): URL | undefined {
   const url = safeUrl(value, AZURE_ORGANIZATION);
   if (!url || url.protocol !== 'https:') return undefined;
-  if (url.origin === 'https://dev.azure.com' && url.pathname.toLowerCase().startsWith('/fstq/')) {
-    return new URL(`${url.pathname.slice('/fstq'.length)}${url.search}`, AZURE_ORGANIZATION);
+  const configured = new URL(AZURE_ORGANIZATION);
+  const configuredAccount = configured.hostname === 'dev.azure.com'
+    ? configured.pathname.split('/').filter(Boolean)[0]
+    : configured.hostname.slice(0, -'.visualstudio.com'.length);
+  if (url.origin === 'https://dev.azure.com') {
+    const segments = url.pathname.split('/').filter(Boolean);
+    if (segments[0]?.toLowerCase() !== configuredAccount?.toLowerCase()) return undefined;
+    const projectPath = `/${segments.slice(1).join('/')}`;
+    if (configured.hostname !== 'dev.azure.com') return new URL(`${projectPath}${url.search}`, AZURE_ORGANIZATION);
   }
-  if (url.origin !== AZURE_ORGANIZATION) return undefined;
-  return url;
+  if (url.origin !== configured.origin) return undefined;
+  const pathname = stripAzureOrganizationPath(url.pathname);
+  return pathname === undefined ? undefined : new URL(`${pathname}${url.search}`, configured.origin);
 }
 
 function workItemId(value: string): number | undefined {
@@ -245,8 +254,8 @@ export class AzureAnalysis {
         const info = htmlInfo(html, link.url);
         // Wiki images use Git attachment paths rather than public image URLs.
         const relativeImages = info.images.filter((image) => {
-          const url = new URL(image.url);
-          return url.origin === AZURE_ORGANIZATION && url.pathname.startsWith('/.attachments/');
+          const url = azureUrl(image.url);
+          return url?.pathname.startsWith('/.attachments/') ?? false;
         });
         if (relativeImages.length) {
           try {

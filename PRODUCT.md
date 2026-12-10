@@ -36,7 +36,7 @@ Les autres outils d'équipe (portail Azure DevOps web, CLI Copilot nue) exigent 
 - Aucune commande Copilot générée ne peut contenir `--allow-all`/`--yolo`/`--allow-all-tools`/`--allow-all-paths`/`--allow-all-urls` (garde-fou testé).
 - Terminal Copilot intégré via un vrai pseudo-terminal (node-pty) relié au navigateur par WebSocket — pas un simple flux de sortie, l'interactivité réelle est préservée.
 - Stack existant à préserver : Node/TypeScript + Express côté serveur, HTML/CSS/JS vanilla côté client (pas de bundler, pas de framework front actuellement) ; voir `docs/VERIFICATIONS.md` pour le détail des vérifications CLI Copilot.
-- Les boutons d'actions Copilot sont actuellement masqués dans l'UI (`SHOW_COPILOT_ACTIONS = false`) pendant que le tableau de bord Azure DevOps est retravaillé visuellement ; ils restent fonctionnels côté serveur.
+- Les actions Bug, Feature, Task et Review sont exposées dans une section Copilot dédiée. Chaque action affiche sa commande avant le lancement et applique sa liste explicite d'outils autorisés.
 
 ## Brand Commitments
 

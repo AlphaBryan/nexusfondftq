@@ -13,6 +13,7 @@ const greetingSmile = GREETING_SMILES[Math.floor(Math.random() * GREETING_SMILES
 const state = {
   repoContext: null,
   resolvedActions: [],
+  azureOrganization: null,
   selectedActionId: null,
   formValues: {},
   azure: null,
@@ -33,6 +34,7 @@ const state = {
   calendarStatus: '',
   calendarRequests: new Map(),
   calendarRequestOpen: false,
+  setupNoticeDismissed: false,
 };
 
 let azureRequest = null;
@@ -132,6 +134,7 @@ async function loadState() {
   const data = await api('/api/state');
   state.repoContext = data.repoContext;
   state.resolvedActions = data.resolvedActions;
+  state.azureOrganization = data.azureOrganization ?? 'https://fstq.visualstudio.com';
   state.azureConnectionRevision = data.azureConnectionRevision;
   restoreAzureCache();
   return data;
@@ -143,7 +146,7 @@ function findSelectedAction() {
 
 // ---------- shell ----------
 
-const SHOW_COPILOT_SECTION = false;
+const SHOW_COPILOT_SECTION = true;
 
 const NAV_SECTIONS = [
   {
@@ -172,7 +175,10 @@ const NAV_SECTIONS = [
     : []),
   {
     group: 'Compte',
-    items: [{ id: 'connexions', label: 'Connexions', icon: 'person' }],
+    items: [
+      { id: 'configuration', label: 'Configuration', icon: 'info' },
+      { id: 'connexions', label: 'Connexions', icon: 'person' },
+    ],
   },
   {
     group: 'Aide',
@@ -231,6 +237,100 @@ function updateGreeting() {
   greetingEl.hidden = !name;
 }
 
+const SETUP_NOTICE_KEY = 'nexus-fondftq:setup-notice-dismissed';
+
+function setupNoticeDismissed() {
+  try {
+    return localStorage.getItem(SETUP_NOTICE_KEY) === 'true';
+  } catch (error) {
+    console.warn('Impossible de lire la préférence de configuration.', error);
+    return false;
+  }
+}
+
+function dismissSetupNotice() {
+  try {
+    localStorage.setItem(SETUP_NOTICE_KEY, 'true');
+  } catch (error) {
+    console.warn('Impossible de mémoriser la fermeture du rappel de configuration.', error);
+  }
+}
+
+async function renderSetup() {
+  const checks = h('div', { class: 'setup-checks', 'aria-live': 'polite' }, h('p', { class: 'muted' }, 'Vérification des outils locaux…'));
+  const connections = h('div', { class: 'setup-checks', 'aria-live': 'polite' }, h('p', { class: 'muted' }, 'Vérification des connexions…'));
+  const organization = h('p', { class: 'muted' }, 'Chargement…');
+  const configPath = h('p', { class: 'muted' }, '');
+  const error = h('p', { class: 'error', role: 'alert' });
+  error.hidden = true;
+  const content = h('div', { class: 'setup-page' }, [
+    h('div', { class: 'page-header' }, h('div', {}, [
+      h('h1', {}, 'Configuration'),
+      h('div', { class: 'sub' }, 'Vérifie les prérequis, puis connecte tes services. Dragon Slayers Board reste local à ce poste.'),
+    ])),
+    error,
+    h('section', { 'aria-labelledby': 'setup-tools-heading' }, [
+      h('h2', { id: 'setup-tools-heading' }, 'Outils locaux'),
+      h('p', { class: 'muted' }, 'La vérification exécute uniquement les commandes de version. Elle ne se connecte pas à tes comptes.'),
+      checks,
+    ]),
+    h('section', { 'aria-labelledby': 'setup-connections-heading' }, [
+      h('h2', { id: 'setup-connections-heading' }, 'Connexions'),
+      h('p', { class: 'muted' }, 'Azure DevOps alimente le tableau de bord. Copilot est nécessaire aux actions d’analyse et de revue.'),
+      connections,
+      h('button', { type: 'button', class: 'primary', onclick: () => navigate('connexions') }, 'Ouvrir les connexions'),
+    ]),
+    h('section', { 'aria-labelledby': 'setup-org-heading' }, [
+      h('h2', { id: 'setup-org-heading' }, 'Organisation Azure DevOps'),
+      organization,
+      configPath,
+      h('p', { class: 'muted' }, 'Pour changer l’organisation, configure azureOrganization dans le fichier JSON indiqué, ou utilise NEXUS_AZURE_ORGANIZATION. Ne place aucun jeton ni secret dans ce fichier.'),
+    ]),
+  ]);
+  renderShell('configuration', content);
+
+  try {
+    const [setup, azureResult, copilotResult] = await Promise.allSettled([
+      api('/api/setup'),
+      api('/api/connections/azure-devops'),
+      api('/api/connections/copilot'),
+    ]);
+    if (setup.status === 'rejected') throw setup.reason;
+    checks.innerHTML = '';
+    for (const check of setup.value.checks) {
+      checks.appendChild(h('div', { class: 'setup-check' }, [
+        h('strong', {}, check.label),
+        h('span', { class: check.ready ? 'setup-state ready' : check.required ? 'setup-state missing' : 'setup-state optional' },
+          check.ready ? 'Prêt' : check.required ? 'À vérifier' : 'Optionnel'),
+        h('span', { class: 'muted' }, check.detail),
+      ]));
+    }
+    organization.textContent = setup.value.organization;
+    configPath.textContent = `Fichier de configuration : ${setup.value.configPath}`;
+    const connectionRows = [
+      { label: 'Azure DevOps', result: azureResult },
+      { label: 'GitHub Copilot', result: copilotResult },
+    ];
+    connections.innerHTML = '';
+    for (const { label, result } of connectionRows) {
+      const connected = result.status === 'fulfilled' && result.value.connected === true;
+      const detail = result.status === 'rejected'
+        ? result.reason instanceof Error ? result.reason.message : String(result.reason)
+        : connected ? 'Connecté' : 'Non connecté';
+      connections.appendChild(h('div', { class: 'setup-check' }, [
+        h('strong', {}, label),
+        h('span', { class: connected ? 'setup-state ready' : 'setup-state missing' }, connected ? 'Prêt' : 'À connecter'),
+        h('span', { class: 'muted' }, detail),
+      ]));
+    }
+  } catch (cause) {
+    error.textContent = `Impossible de charger le diagnostic : ${cause instanceof Error ? cause.message : String(cause)}`;
+    error.hidden = false;
+    checks.innerHTML = '';
+    connections.innerHTML = '';
+  }
+}
+
 function renderScreen(screenEl) {
   disposeCopilotView?.();
   disposeCopilotView = null;
@@ -244,6 +344,7 @@ function navigate(navId) {
     return;
   }
   if (navId === 'connexions') return renderConnections();
+  if (navId === 'configuration') return renderSetup();
   if (navId === 'help') return renderHelp();
   if (navId === 'calendar') return openCalendar();
   if (navId === 'workitems') return renderOverview({ focus: 'workitems' });
@@ -260,10 +361,10 @@ const HELP_TOPICS = [
   ]],
   ['Retrouver mon travail et mes pull requests', [
     'Overview résume les tâches dans ta cour, les éléments testables et les PR actives. Dans Éléments de travail, filtre aussi par état ou affiche tous les groupes.',
-    'Déplie Sous-tâches pour voir celles qui te sont assignées. Le lien du numéro ouvre Azure DevOps ; le titre d’une tâche principale ouvre son analyse dans le hub.',
+    'Déplie Sous-tâches pour voir celles qui te sont assignées. Le lien du numéro ouvre Azure DevOps ; le titre d’une tâche principale ouvre son analyse dans Dragon Slayers Board.',
     'Les points et compteurs signalent les nouveautés non lues. Ouvrir la tâche, son analyse ou la PR concernée marque les versions consultées comme lues.',
-    'La section Pull requests présente tes PR actives et celles créées pendant les dix derniers jours ouvrables. Ouvre leur lien pour les consulter dans Azure DevOps.',
-    'Copier la demande de revue prépare un message à coller dans Teams ; complète la mention toi-même. Le hub n’envoie pas le message.',
+    'Pull requests réunit celles que tu as créées et celles qui te sont assignées pour revue. Les statuts CI, les politiques de fusion et ton vote sont affichés lorsqu’Azure les fournit ; une indisponibilité reste signalée.',
+    'Copier la demande de revue prépare un message à coller dans Teams ; complète la mention toi-même. Dragon Slayers Board n’envoie pas le message.',
   ]],
   ['Créer une sous-tâche et suivre les heures', [
     'Sur une tâche principale, choisis Ajouter une sous-tâche, saisis son titre et décide si tu veux te l’assigner. Le secteur et l’itération du parent sont repris.',
@@ -275,7 +376,7 @@ const HELP_TOPICS = [
     'Les passages surlignés sont à examiner, pas un diff officiel. Consulte les sources et les avertissements ; Recharger l’analyse récupère les informations à jour.',
   ]],
   ['Implémenter ou investiguer', [
-    'Dans l’analyse, ouvre Implémenter avec Copilot, choisis un dépôt confirmé, une référence locale et un plan ou une investigation. Le hub crée une branche et un worktree séparés avant l’analyse.',
+    'Dans l’analyse, ouvre Implémenter avec Copilot, choisis un dépôt confirmé, une référence locale et un plan ou une investigation. Dragon Slayers Board crée une branche et un worktree séparés avant l’analyse.',
     'Échange avec Copilot et examine les permissions. Valide le plan avant de demander les modifications, puis consulte la revue, les fichiers et les tests. Aucun commit ni push automatique ; vérifie et publie toi-même les changements.',
   ]],
   ['Vérifier un déploiement', [
@@ -359,11 +460,11 @@ function renderHelp() {
   const content = h('div', { class: 'help-page' }, [
     h('div', { class: 'page-header' }, h('div', {}, [
       h('h1', {}, 'Aide et avis'),
-      h('div', { class: 'sub' }, 'Retrouve les parcours du hub et partage tes idées.'),
+      h('div', { class: 'sub' }, 'Retrouve les parcours de Dragon Slayers Board et partage tes idées.'),
     ])),
     h('p', { class: 'help-shortcut' }, h('a', { href: '#help-feedback-heading' }, 'Proposer une idée ou donner un avis')),
     h('section', { 'aria-labelledby': 'help-guide-heading' }, [
-      h('h2', { id: 'help-guide-heading' }, 'Comment utiliser le hub'),
+      h('h2', { id: 'help-guide-heading' }, 'Comment utiliser Dragon Slayers Board'),
       h('p', { class: 'muted' }, 'Choisis un sujet pour afficher les étapes. Les étoiles indiquent les fonctions en vedette ; « Nouveau » disparaît après consultation.'),
       notice, topics,
     ]),
@@ -403,7 +504,7 @@ function renderHelpFeedback() {
   const copy = h('button', { type: 'button', class: 'primary', onclick: async () => {
     const text = message.value.trim();
     if (!text) { setStatus('Écris ton message avant de le copier.', true); message.focus(); return; }
-    const labels = { feature: 'Suggestion de fonctionnalité', avis: 'Avis sur le hub', probleme: 'Problème rencontré' };
+    const labels = { feature: 'Suggestion de fonctionnalité', avis: 'Avis sur Dragon Slayers Board', probleme: 'Problème rencontré' };
     const selectedKind = kind.value;
     const draft = `${labels[selectedKind]}\n\n${text}`;
     copy.disabled = true;
@@ -871,7 +972,7 @@ function renderImplementation(id) {
     ]));
     content.appendChild(transcript);
     if (job.inspectedFiles?.length) content.appendChild(h('details', { class: 'implementation-tests' }, [
-      h('summary', {}, `Fichiers lus avec l’outil du hub · ${job.inspectedFiles.length}`),
+      h('summary', {}, `Fichiers consultés par Dragon Slayers Board · ${job.inspectedFiles.length}`),
       h('pre', {}, job.inspectedFiles.join('\n')),
     ]));
     if (job.toolFailures?.length) content.appendChild(h('details', { class: 'implementation-tests' }, [
@@ -967,7 +1068,7 @@ const COPILOT_KIND_CONFIG = {
     description: 'Estime le travail demandé dans la tâche, en utilisant le wiki comme contexte. Fourchette indicative ; images et code exclus.',
     runningStatus: 'Estimation en arrière-plan… Tu peux changer de page et revenir ici.',
     completedStatus: 'Estimation indicative terminée · À valider par le développeur.',
-    idleStatus: 'Aucune estimation lancée. Le résultat restera disponible ici pendant cette session du hub.',
+    idleStatus: 'Aucune estimation lancée. Le résultat restera disponible ici pendant cette session.',
   },
   validation: {
     endpointSuffix: '/validation',
@@ -979,7 +1080,7 @@ const COPILOT_KIND_CONFIG = {
     description: 'Compare la demande de la tâche au wiki et relève les incohérences, cas manquants et questions. Relecture documentaire : ni code, ni images, ni accès vérifiés.',
     runningStatus: 'Relecture en arrière-plan… Tu peux changer de page et revenir ici.',
     completedStatus: 'Relecture terminée · Les remarques restent à confirmer.',
-    idleStatus: 'Aucune validation lancée. Le résultat restera disponible ici pendant cette session du hub.',
+    idleStatus: 'Aucune validation lancée. Le résultat restera disponible ici pendant cette session.',
   },
   verification: {
     endpointSuffix: '/verification',
@@ -991,7 +1092,7 @@ const COPILOT_KIND_CONFIG = {
     description: 'Vérifie les accès, secrets, contrats et dépôts pertinents pour la tâche avec Azure CLI et des appels réels. Les opérations non testables et les limites sont indiquées.',
     runningStatus: 'Vérifications en cours (Azure CLI, API, dépôts). Tu peux consulter les documents en attendant.',
     completedStatus: 'Vérifications terminées · Résultats et limites ci-dessous.',
-    idleStatus: 'Aucune vérification technique lancée. Le résultat restera disponible ici pendant cette session du hub.',
+    idleStatus: 'Aucune vérification technique lancée. Le résultat restera disponible ici pendant cette session.',
   },
   deploiement: {
     endpointSuffix: '/deploiement',
@@ -2020,7 +2121,7 @@ function renderSubtaskCreator(item) {
       result.hidden = false;
     } catch (error) {
       notice.textContent = error.status === 404
-        ? 'La création de sous-tâches n’est pas disponible sur ce serveur. Redémarre le hub, puis réessaie.'
+        ? 'La création de sous-tâches n’est pas disponible sur ce serveur. Redémarre Dragon Slayers Board, puis réessaie.'
         : error instanceof TypeError
           ? 'La réponse est indisponible : la sous-tâche a peut-être été créée. Vérifie le parent dans Azure DevOps avant de réessayer.'
           : error.message;
@@ -2301,7 +2402,18 @@ function isCachedDashboard(data) {
       && ['originalEstimate', 'remaining', 'completed'].every((field) => item.effort[field] === null
         || (typeof item.effort[field] === 'number' && Number.isFinite(item.effort[field]) && item.effort[field] >= 0))));
   const isPullRequest = (pr) => pr && typeof pr.id === 'number' && typeof pr.commentCount === 'number'
-    && ['title', 'project', 'repository', 'url'].every((field) => typeof pr[field] === 'string');
+    && ['title', 'project', 'repository', 'url'].every((field) => typeof pr[field] === 'string')
+    && (pr.createdByMe === undefined || typeof pr.createdByMe === 'boolean')
+    && (pr.reviewRequested === undefined || typeof pr.reviewRequested === 'boolean')
+    && (pr.reviewerVote === undefined || pr.reviewerVote === null || typeof pr.reviewerVote === 'number')
+    && (pr.mergeStatus === undefined || pr.mergeStatus === null || typeof pr.mergeStatus === 'string')
+    && (pr.unresolvedThreadsAvailable === undefined || typeof pr.unresolvedThreadsAvailable === 'boolean')
+    && (pr.unresolvedThreadCount === undefined || (Number.isSafeInteger(pr.unresolvedThreadCount) && pr.unresolvedThreadCount >= 0))
+    && (pr.reviewerVotes === undefined || (pr.reviewerVotes && ['approved', 'suggestions', 'waitingForAuthor', 'rejected', 'noVote']
+      .every((field) => Number.isSafeInteger(pr.reviewerVotes[field]) && pr.reviewerVotes[field] >= 0)))
+    && (pr.checksAvailable === undefined || typeof pr.checksAvailable === 'boolean')
+    && (pr.checks === undefined || (Array.isArray(pr.checks) && pr.checks.every((check) => check
+      && typeof check.name === 'string' && typeof check.state === 'string')));
   const isError = (err) => err && ['project', 'section', 'message'].every((field) => typeof err[field] === 'string');
   return data && Array.isArray(data.workItems) && data.workItems.every(isWorkItem)
     && (data.accountKey === undefined || typeof data.accountKey === 'string')
@@ -2623,11 +2735,28 @@ function renderOverview({ focus, refresh = true } = {}) {
   }, [refreshIcon, manualAzureRequest ? 'Actualisation…' : 'Actualiser']);
   refreshButton.disabled = Boolean(manualAzureRequest);
   const header = h('div', { class: 'page-header' }, [
-    h('div', {}, [h('h1', {}, focus === 'pullrequests' ? 'Pull requests' : focus === 'workitems' ? 'Éléments de travail' : 'Overview'), h('div', { class: 'sub' }, 'fstq.visualstudio.com')]),
+    h('div', {}, [
+      h('h1', {}, focus === 'pullrequests' ? 'Pull requests' : focus === 'workitems' ? 'Éléments de travail' : 'Overview'),
+      h('div', { class: 'sub' }, new URL(state.azureOrganization ?? 'https://fstq.visualstudio.com').host
+        + new URL(state.azureOrganization ?? 'https://fstq.visualstudio.com').pathname.replace(/\/$/, '')),
+    ]),
     refreshButton,
   ]);
 
   const content = h('div', {}, [header]);
+
+  if (!state.setupNoticeDismissed && !setupNoticeDismissed()) {
+    content.appendChild(h('section', { class: 'setup-notice', 'aria-label': 'Premiers pas' }, [
+      h('strong', {}, 'Nouveau Slayer sur le Dragon Slayers Board ?'),
+      h('span', {}, 'Vérifie les outils requis et les connexions avant ta première action.'),
+      h('button', { type: 'button', onclick: () => navigate('configuration') }, 'Vérifier la configuration'),
+      h('button', { type: 'button', class: 'setup-dismiss', onclick: () => {
+        dismissSetupNotice();
+        state.setupNoticeDismissed = true;
+        renderOverview({ focus, refresh: false });
+      } }, 'Masquer'),
+    ]));
+  }
 
   if (azureRequest && !d) content.appendChild(h('p', { class: 'muted', 'aria-live': 'polite' }, 'Chargement Azure DevOps en cours…'));
   if (state.azureError) content.appendChild(h('p', { class: 'error', role: 'alert' }, state.azureError));
@@ -2676,7 +2805,7 @@ function renderOverview({ focus, refresh = true } = {}) {
     sections.appendChild(renderWorkItemsSection(groups, focus));
   }
   if (!focus || focus === 'pullrequests') {
-    const prRows = d.pullRequests.map((pr) => {
+    const renderPrRow = (pr) => {
       const newComments = hasNewComments(pr);
       const titleLink = h('a', {
         class: 'pr-title-link', href: pr.url, target: '_blank', rel: 'noopener noreferrer',
@@ -2688,12 +2817,56 @@ function renderOverview({ focus, refresh = true } = {}) {
         { class: newComments ? 'c-when comment-count is-new' : 'c-when comment-count' },
         pr.commentCount > 0 ? [icon('comment', { size: 12 }), ` ${pr.commentCount}`] : '',
       );
+      const currentVote = pr.reviewerVote;
+      const voteLabel = currentVote === 10 ? 'Approuvée par toi'
+        : currentVote === 5 ? 'Approuvée avec suggestions'
+          : currentVote === -5 ? 'Changements demandés'
+            : currentVote === -10 ? 'Rejetée par toi'
+              : pr.reviewRequested ? 'Avis demandé' : '';
+      const voteCounts = pr.reviewerVotes;
+      const voteSummary = voteCounts ? [
+        voteCounts.approved ? `${voteCounts.approved} approbation${voteCounts.approved > 1 ? 's' : ''}` : '',
+        voteCounts.suggestions ? `${voteCounts.suggestions} avec suggestions` : '',
+        voteCounts.waitingForAuthor ? `${voteCounts.waitingForAuthor} en attente de l’auteur` : '',
+        voteCounts.rejected ? `${voteCounts.rejected} rejet${voteCounts.rejected > 1 ? 's' : ''}` : '',
+        voteCounts.noVote ? `${voteCounts.noVote} sans avis` : '',
+      ].filter(Boolean).join(' · ') : '';
+      const unresolvedLabel = pr.unresolvedThreadsAvailable === true
+        ? pr.unresolvedThreadCount
+          ? `${pr.unresolvedThreadCount} commentaire${pr.unresolvedThreadCount > 1 ? 's' : ''} non résolu${pr.unresolvedThreadCount > 1 ? 's' : ''}`
+          : 'Aucun commentaire non résolu'
+        : 'Commentaires non résolus indisponibles';
+      const failedChecks = (pr.checks ?? []).filter((check) => ['failed', 'error'].includes(check.state));
+      const pendingChecks = (pr.checks ?? []).filter((check) => check.state === 'pending');
+      const observedChecks = (pr.checks ?? []).filter((check) => !['notApplicable', 'notSet', 'notFound'].includes(check.state));
+      const checkLabel = pr.checksAvailable === false ? { text: 'Vérifications indisponibles', className: 'unavailable' }
+        : failedChecks.length ? { text: `${failedChecks.length} vérification${failedChecks.length > 1 ? 's' : ''} en échec`, className: 'failed' }
+          : pendingChecks.length ? { text: `${pendingChecks.length} vérification${pendingChecks.length > 1 ? 's' : ''} en cours`, className: 'pending' }
+            : observedChecks.length ? { text: 'Vérifications réussies', className: 'passed' }
+              : { text: 'Aucun statut publié', className: 'unavailable' };
+      const mergeLabels = {
+        queued: { text: 'Fusion en attente', className: 'pending' },
+        conflicts: { text: 'Conflits', className: 'failed' },
+        rejected: { text: 'Fusion bloquée', className: 'failed' },
+        succeeded: { text: 'Aucun conflit détecté', className: 'passed' },
+      };
+      const mergeLabel = mergeLabels[pr.mergeStatus] ?? null;
+      const signals = [
+        ...(pr.reviewRequested && !pr.createdByMe ? [{ text: 'Révision demandée', className: 'pending' }] : []),
+        ...(voteLabel ? [{ text: voteLabel, className: 'review-vote' }] : []),
+        ...(voteSummary ? [{ text: `Votes : ${voteSummary}`, className: 'review-vote' }] : []),
+        { text: unresolvedLabel, className: pr.unresolvedThreadsAvailable && pr.unresolvedThreadCount > 0 ? 'pending' : '' },
+        mergeLabel,
+        checkLabel,
+      ].filter(Boolean);
+      const meta = h('span', { class: 'pr-review-meta', 'aria-label': signals.map((signal) => signal.text).join(' · ') },
+        signals.map((signal) => h('span', { class: signal.className }, signal.text)));
       const row = strip({
         clipFlag: newComments ? 'new' : null,
         href: null,
         cells: [
           h('span', { class: 'c-id' }, `!${pr.id}`),
-          h('div', { class: 'c-title' }, [titleLink, renderPullRequestReviewCopy(pr)]),
+          h('div', { class: 'c-title' }, [titleLink, renderPullRequestReviewCopy(pr), ...(signals.length ? [meta] : [])]),
           h('span', { class: 'c-project', title: pr.repository }, pr.repository),
           commentLabel,
         ],
@@ -2705,10 +2878,19 @@ function renderOverview({ focus, refresh = true } = {}) {
         commentLabel.className = unread ? 'c-when comment-count is-new' : 'c-when comment-count';
       });
       return row;
-    });
+    };
+    const mine = d.pullRequests.filter((pr) => pr.createdByMe !== false);
+    const assignedToMe = d.pullRequests.filter((pr) => pr.reviewRequested && pr.createdByMe === false);
+    const prRows = mine.map(renderPrRow);
     const activePrs = wrapRack('Pull requests actives', prRows, 'Dépôt');
     activePrs.className = 'pr-active';
     sections.appendChild(activePrs);
+    if (assignedToMe.length) {
+      const reviewRows = assignedToMe.map(renderPrRow);
+      const reviews = wrapRack('À réviser par moi', reviewRows, 'Dépôt');
+      reviews.className = 'pr-active pr-review-requests';
+      sections.appendChild(reviews);
+    }
     if (focus === 'pullrequests') sections.appendChild(renderPullRequestHistory());
   }
 
@@ -3190,7 +3372,7 @@ async function renderConnections() {
   methods.open = true;
   card.appendChild(methods);
   methods.appendChild(h('h3', {}, 'Connexion Microsoft'));
-  methods.appendChild(h('p', { class: 'muted' }, 'Connecte-toi dans le navigateur avec le compte autorisé pour Azure DevOps. Azure CLI doit être installé ; le hub utilise son propre profil, sans changer ta session CLI habituelle.'));
+  methods.appendChild(h('p', { class: 'muted' }, 'Connecte-toi dans le navigateur avec le compte autorisé pour Azure DevOps. Azure CLI doit être installé ; Dragon Slayers Board utilise son propre profil, sans changer ta session CLI habituelle.'));
   const browserButton = h('button', { type: 'button' }, 'Se connecter avec Microsoft');
   methods.appendChild(browserButton);
   methods.appendChild(h('h3', {}, 'Azure CLI existante'));
@@ -3217,9 +3399,9 @@ async function renderConnections() {
 
   const message = h('p', { 'aria-live': 'polite' });
   card.appendChild(message);
-  const disconnectButton = h('button', { type: 'button' }, 'Déconnecter du hub');
+  const disconnectButton = h('button', { type: 'button' }, 'Déconnecter Azure DevOps');
   card.appendChild(disconnectButton);
-  card.appendChild(h('p', { class: 'muted' }, 'La déconnexion retire le PAT ou déconnecte le profil Microsoft du hub, sans déconnecter Azure CLI des autres outils.'));
+  card.appendChild(h('p', { class: 'muted' }, 'La déconnexion retire le PAT ou déconnecte le profil Microsoft associé à Dragon Slayers Board, sans déconnecter Azure CLI des autres outils.'));
 
   const copilotConnection = renderCopilotConnection();
   const portalConnection = renderAzurePortalConnection();
@@ -3251,7 +3433,7 @@ async function renderConnections() {
     status.innerHTML = '';
     status.textContent = body.method === 'browser' ? 'Connexion Microsoft en cours…' : 'Vérification de la connexion Azure DevOps…';
     message.className = 'muted';
-    message.textContent = body.method === 'browser' ? 'Termine la connexion dans le navigateur Microsoft. Le hub attend sa confirmation…' : 'Vérification en cours…';
+    message.textContent = body.method === 'browser' ? 'Termine la connexion dans le navigateur Microsoft. Dragon Slayers Board attend sa confirmation…' : 'Vérification en cours…';
     try {
       const result = await api('/api/connections/azure-devops', { method: 'POST', body });
       azureGeneration++;
@@ -3272,7 +3454,7 @@ async function renderConnections() {
       updateNotificationBadges();
       token.value = '';
       showMethod(result.method, result.connected);
-      message.textContent = result.method === 'none' ? 'Connexion supprimée du hub.' : 'Connexion vérifiée et enregistrée.';
+      message.textContent = result.method === 'none' ? 'Connexion supprimée.' : 'Connexion vérifiée et enregistrée.';
       if (result.method !== 'none') {
         const revision = result.azureConnectionRevision;
         refreshAzure().then(() => {
@@ -3322,7 +3504,7 @@ function renderAzurePortalConnection() {
   const login = h('button', { type: 'button' }, 'Se connecter à Azure');
   const check = h('button', { type: 'button' }, 'Actualiser Azure');
   const cancel = h('button', { type: 'button' }, 'Annuler la connexion Azure');
-  const disconnect = h('button', { type: 'button' }, 'Déconnecter Azure du hub');
+  const disconnect = h('button', { type: 'button' }, 'Déconnecter Azure Portal');
   const subscriptions = h('select', { 'aria-label': 'Abonnement Azure' });
   const apply = h('button', { type: 'button' }, 'Utiliser cet abonnement');
   const identity = h('p', { class: 'muted' });
@@ -3335,7 +3517,7 @@ function renderAzurePortalConnection() {
   disconnect.hidden = true;
   const card = h('div', { class: 'card copilot-connection azure-portal-connection' }, [
     h('h3', {}, 'Azure Portal'),
-    h('p', { class: 'muted' }, 'Connexion Microsoft séparée, gérée par Azure CLI dans un profil propre au hub. Azure DevOps et tes autres outils ne changent pas de compte.'),
+    h('p', { class: 'muted' }, 'Connexion Microsoft séparée, gérée par Azure CLI dans un profil distinct. Azure DevOps et tes autres outils ne changent pas de compte.'),
     status, h('div', { class: 'row' }, [login, check, cancel, disconnect]), selection,
     h('p', { class: 'muted' }, 'Se connecter ouvre l’authentification Microsoft dans ton navigateur. Aucune clé ni aucun jeton à coller ici. Azure CLI doit être installé.'),
     h('p', { class: 'muted' }, 'Préparation des futures lectures Azure : aucun outil Azure n’est encore transmis à Copilot. La connexion n’ajoute aucun droit RBAC et ne réduit pas les droits de ton compte. Les accès Copilot devront être limités à la lecture lors de leur ajout.'),
@@ -3357,7 +3539,7 @@ function renderAzurePortalConnection() {
     cancel.hidden = !running;
     cancel.textContent = busy === 'cancel' ? 'Annulation…' : 'Annuler la connexion Azure';
     disconnect.hidden = !current?.connected;
-    disconnect.textContent = busy === 'disconnect' ? 'Déconnexion…' : 'Déconnecter Azure du hub';
+    disconnect.textContent = busy === 'disconnect' ? 'Déconnexion…' : 'Déconnecter Azure Portal';
     subscriptions.disabled = !!busy || !current?.connected;
     apply.disabled = !!busy || !subscriptions.value || subscriptions.value === current?.subscriptionId;
     apply.textContent = busy === 'subscription' ? 'Vérification de l’abonnement…' : 'Utiliser cet abonnement';
@@ -3374,7 +3556,7 @@ function renderAzurePortalConnection() {
       status.appendChild(label);
       status.appendChild(h('span', { class: 'copilot-connection-check', 'aria-hidden': 'true' }, icon('check', { size: 20 })));
     } else {
-      status.textContent = running ? 'Termine la connexion dans la fenêtre Microsoft. Le hub attend sa confirmation…'
+      status.textContent = running ? 'Termine la connexion dans la fenêtre Microsoft. Dragon Slayers Board attend sa confirmation…'
         : result.loginFlow?.status === 'failed' ? result.loginFlow.error : 'Azure Portal n’est pas connecté.';
       if (result.loginFlow?.status === 'failed') status.className = 'error';
     }
@@ -3439,7 +3621,7 @@ function renderCopilotConnection() {
     h('p', {}, '1. Copie ce code :'),
     code, h('div', { class: 'row' }, copy),
     h('p', {}, ['2. ', authorize]),
-    h('p', { class: 'muted' }, '3. Valide sur GitHub. Le hub détectera automatiquement la connexion. Ne saisis que le code affiché ici.'),
+    h('p', { class: 'muted' }, '3. Valide sur GitHub. Dragon Slayers Board détectera automatiquement la connexion. Ne saisis que le code affiché ici.'),
     expiry,
   ]);
   device.hidden = true;
@@ -3457,11 +3639,11 @@ function renderCopilotConnection() {
   });
   const card = h('div', { class: 'card copilot-connection' }, [
     h('h3', {}, 'GitHub Copilot'),
-    h('p', { class: 'muted' }, 'Le hub utilise le compte de Copilot CLI. Un abonnement Copilot autorisant cette utilisation est nécessaire.'),
+    h('p', { class: 'muted' }, 'Dragon Slayers Board utilise le compte de Copilot CLI. Un abonnement Copilot autorisant cette utilisation est nécessaire.'),
     status,
     h('div', { class: 'row' }, [login, check, cancel]),
     device, flowError,
-    h('p', { class: 'muted' }, 'Le code de connexion apparaît ici avant l’ouverture de GitHub. Aucun jeton à coller dans le hub.'),
+    h('p', { class: 'muted' }, 'Le code de connexion apparaît ici avant l’ouverture de GitHub. Aucun jeton à coller ici.'),
     h('h3', {}, 'Pendant une estimation'),
     h('label', { class: 'copilot-setting' }, [terminal, 'Afficher le terminal intégré']),
     h('p', { class: 'muted' }, 'Le terminal montre la sortie de l’estimation en lecture seule. Le traitement continue si tu changes de page.'),

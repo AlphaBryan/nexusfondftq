@@ -152,7 +152,7 @@ describe('Azure DevOps dashboard', () => {
         })) });
       }
       if (url.pathname.endsWith('/pullrequests')) {
-        expect(url.searchParams.get('searchCriteria.creatorId')).toBe(userId);
+        expect(url.searchParams.get('searchCriteria.creatorId') ?? url.searchParams.get('searchCriteria.reviewerId')).toBe(userId);
         expect(url.searchParams.get('searchCriteria.status')).toBe('active');
         const count = url.pathname.startsWith('/p1/') && url.searchParams.get('$skip') === '0' ? 100 : 0;
         return json({ value: Array.from({ length: count }, (_, i) => ({
@@ -167,6 +167,7 @@ describe('Azure DevOps dashboard', () => {
           ],
         });
       }
+      if (url.pathname.endsWith('/statuses')) return json({ value: [] });
       throw new Error(`Unexpected request: ${url.pathname}`);
     };
 
@@ -311,6 +312,7 @@ describe('Azure DevOps dashboard', () => {
         return json({ value: [{ pullRequestId: 1, title: 'PR', repository: { id: 'repo', name: 'Repo' } }] });
       }
       if (path.includes('/threads')) return new Response(null, { status: 500 });
+      if (path.endsWith('/statuses')) return json({ value: [] });
       throw new Error(`Unexpected request: ${path}`);
     };
 
@@ -328,6 +330,7 @@ describe('Azure DevOps dashboard', () => {
       if (path.endsWith('/projects')) return json({ value: [{ id: 'p1', name: 'Projet 1' }] });
       if (path.endsWith('/wiql')) return new Response(null, { status: 403 });
       if (path.endsWith('/threads')) return json({ value: [] });
+      if (path.endsWith('/statuses')) return json({ value: [] });
       if (path.endsWith('/pullrequests')) return json({ value: [
         { pullRequestId: 7, title: 'PR', repository: { id: 'repo', name: 'Repo' } },
       ] });
@@ -337,6 +340,56 @@ describe('Azure DevOps dashboard', () => {
     const result = await getAzureDashboard(async () => 'Bearer test-token', fetchMock);
     expect(result.pullRequests).toHaveLength(1);
     expect(result.errors).toEqual([{ project: 'Projet 1', section: 'Elements de travail', message: 'Azure DevOps : erreur HTTP 403' }]);
+  });
+
+  it('inclut les PR assignées à la personne et expose les statuts de validation', async () => {
+    const queries: URLSearchParams[] = [];
+    const fetchMock: typeof fetch = async (input) => {
+      const url = new URL(String(input));
+      if (url.pathname.endsWith('/connectionData')) return json({ authenticatedUser: { id: userId } });
+      if (url.pathname.endsWith('/projects')) return json({ value: [{ id: 'p', name: 'Projet' }] });
+      if (url.pathname.endsWith('/wiql')) return json({ workItems: [] });
+      if (url.pathname.endsWith('/pullrequests')) {
+        queries.push(url.searchParams);
+        if (url.searchParams.has('searchCriteria.creatorId')) return json({ value: [] });
+        return json({ value: [{
+          pullRequestId: 88,
+          title: 'PR à réviser',
+          repository: { id: 'repo', name: 'Dépôt' },
+          reviewers: [{ id: userId, vote: 0 }, { id: 'reviewer-2', vote: 10 }],
+          mergeStatus: 'queued',
+        }] });
+      }
+      if (url.pathname.endsWith('/threads')) return json({ value: [
+        { id: 8, isResolved: false, comments: [{ id: 1, commentType: 'text' }] },
+      ] });
+      if (url.pathname.endsWith('/statuses')) return json({ value: [
+        { id: 1, state: 'failed', context: { name: 'Build CI' }, iterationId: 1, updatedDate: '2026-12-01T10:00:00Z' },
+        { id: 3, state: 'succeeded', context: { name: 'Build CI' }, iterationId: 2, updatedDate: '2026-12-01T11:00:00Z' },
+        { state: 'pending', context: { name: 'Analyse qualité' } },
+      ] });
+      throw new Error(`Unexpected request: ${url.pathname}`);
+    };
+
+    const result = await getAzureDashboard(async () => 'Bearer test', fetchMock);
+    expect(queries.map((query) => query.has('searchCriteria.reviewerId'))).toEqual([false, true]);
+    expect(result.pullRequests).toMatchObject([{
+      id: 88,
+      createdByMe: false,
+      reviewRequested: true,
+      reviewerVote: 0,
+      reviewerVotes: { approved: 1, suggestions: 0, waitingForAuthor: 0, rejected: 0, noVote: 1 },
+      commentCount: 1,
+      unresolvedThreadsAvailable: true,
+      unresolvedThreadCount: 1,
+      mergeStatus: 'queued',
+      checksAvailable: true,
+      checks: [
+        { name: 'Build CI', state: 'succeeded' },
+        { name: 'Analyse qualité', state: 'pending' },
+      ],
+    }]);
+    expect(result.errors).toEqual([]);
   });
 
   it('transmet la méthode Basic choisie pour un PAT à Azure DevOps', async () => {

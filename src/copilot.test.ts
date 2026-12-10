@@ -752,7 +752,7 @@ describe('Copilot', () => {
     expect(job.output).toContain('aucun outil appelé par Copilot pour cette étape');
     expect(job.output).not.toContain('abc.def-123');
     expect(job.verification).toMatchObject({ summary: 'Aucune vérification réelle exécutée.', confirmedCount: 0, untestableCount: 1 });
-    expect(job.log).toContain('Azure CLI : Session Azure du hub non transmise.');
+    expect(job.log).toContain('Azure CLI : Session Azure non transmise.');
   });
 
   it.each([

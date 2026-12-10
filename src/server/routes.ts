@@ -4,6 +4,7 @@ import { z } from 'zod';
 import { buildLocalCommand } from '../actions/build-command.js';
 import { resolveAction } from '../actions/resolve.js';
 import { getAzureDashboard, getAzurePullRequestHistory, type AzureDashboard } from '../azure-devops.js';
+import { AZURE_ORGANIZATION } from '../config.js';
 import { azureConnection, type AzureConnection } from '../azure-connection.js';
 import { AzurePortalConnection } from '../azure-portal.js';
 import { CalendarError, CalendarStore } from '../calendar.js';
@@ -14,6 +15,7 @@ import { CopilotService } from '../copilot.js';
 import { ImplementationService } from '../implementation.js';
 import { RepositoryAssociations } from '../repository-associations.js';
 import { isLocalJsonRequest } from './local-origin.js';
+import { getSetupStatus } from '../setup.js';
 import type { ActionsFile, FormValues, ResolvedAction } from '../actions/types.js';
 import type { RepoContext } from '../context/types.js';
 import type { PtySessionManager } from './pty-session-manager.js';
@@ -33,6 +35,7 @@ export interface RouteDeps {
   repositoryAssociations?: Pick<RepositoryAssociations, 'get' | 'start' | 'clear' | 'confirm' | 'repositoriesFor'>;
   copilot?: Pick<CopilotService, 'connectionStatus' | 'login' | 'cancelLogin' | 'get' | 'getDeployment' | 'start' | 'cancel' | 'clear' | 'associateRepositories' | 'answerPermission'>;
   implementation?: Pick<ImplementationService, 'get' | 'start' | 'approve' | 'answer' | 'chat' | 'close' | 'clear'>;
+  getSetupStatus?: typeof getSetupStatus;
 }
 
 function toMessage(error: unknown): string {
@@ -112,7 +115,16 @@ export function createApiRouter(deps: RouteDeps): Router {
     const repoContext = deps.getRepoContext();
     const detectedStacks = repoContext.inGitRepo ? repoContext.detectedStacks : [];
     const resolvedActions = deps.actionsFile.actions.map((raw) => resolveAction(raw, detectedStacks));
-    res.json({ repoContext, resolvedActions, azureConnectionRevision, instanceId });
+    res.json({ repoContext, resolvedActions, azureConnectionRevision, instanceId, azureOrganization: AZURE_ORGANIZATION });
+  });
+
+  router.get('/setup', async (_req, res) => {
+    res.set('Cache-Control', 'no-store');
+    try {
+      res.json(await (deps.getSetupStatus ?? getSetupStatus)());
+    } catch (error) {
+      res.status(500).json({ error: `Impossible de vérifier les prérequis locaux : ${toMessage(error)}` });
+    }
   });
 
   router.get('/azure-devops', async (_req, res) => {

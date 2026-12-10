@@ -1,8 +1,9 @@
 import { randomUUID } from 'node:crypto';
-import { open, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { open, mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { z } from 'zod';
+import { AZURE_ORGANIZATION } from './config.js';
 
 const dateSchema = z.string().regex(/^\d{4}-\d{2}-\d{2}$/).refine((value) => {
   const [year, month, day] = value.split('-').map(Number);
@@ -18,7 +19,7 @@ const baseSchema = z.object({
   url: z.string().url().refine((value) => {
     try {
       const url = new URL(value);
-      return url.protocol === 'https:' && url.hostname === 'fstq.visualstudio.com' && !url.username && !url.password;
+      return url.protocol === 'https:' && url.origin === new URL(AZURE_ORGANIZATION).origin && !url.username && !url.password;
     } catch {
       return false;
     }
@@ -84,11 +85,19 @@ export class CalendarStore {
         lock = await open(lockPath, 'wx', 0o600);
         break;
       } catch (error) {
-        if (errorCode(error) !== 'EEXIST') throw error;
+        const code = errorCode(error);
+        if (code === 'EPERM' && process.platform === 'win32') {
+          try {
+            await stat(lockPath);
+          } catch (statError) {
+            if (errorCode(statError) === 'ENOENT') throw error;
+            throw statError;
+          }
+        } else if (code !== 'EEXIST') throw error;
         await new Promise((resolve) => setTimeout(resolve, 50));
       }
     }
-    if (!lock) throw new CalendarError(`Le calendrier est occupé. Ferme les autres instances du hub ; si le problème persiste après un arrêt inattendu, supprime le fichier ${lockPath}.`, 503);
+    if (!lock) throw new CalendarError(`Le calendrier est occupé. Ferme les autres instances de Dragon Slayers Board ; si le problème persiste après un arrêt inattendu, supprime le fichier ${lockPath}.`, 503);
     try {
       return await operation();
     } finally {

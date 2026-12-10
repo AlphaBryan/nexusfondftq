@@ -4,8 +4,8 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { z } from 'zod';
 import { cliEnvironment, terminateCli } from './azure-portal.js';
+import { AZURE_ORGANIZATION } from './config.js';
 
-const ORGANIZATION = 'https://fstq.visualstudio.com';
 const RESOURCE = '499b84ac-1321-427f-aa17-267ca6975798';
 const HUB_CLI_DIRECTORY = join(homedir(), '.nexus-fondftq', 'azure-devops');
 const savedConnectionSchema = z.discriminatedUnion('method', [
@@ -49,7 +49,7 @@ async function cliAuthorization(tenantId?: string): Promise<CliAuthorization> {
     };
   } catch {
     throw new Error(tenantId
-      ? 'Session Microsoft du hub indisponible. Vérifie Azure CLI, puis reconnecte-toi avec « Se connecter avec Microsoft ».'
+      ? 'La session Microsoft utilisée par Dragon Slayers Board est indisponible. Vérifie Azure CLI, puis reconnecte-toi avec « Se connecter avec Microsoft ».'
       : "Connexion Azure CLI indisponible. Vérifie son installation et reconnecte-toi avec `az login --allow-no-subscriptions` dans le tenant Azure DevOps, puis réessaie.");
   }
 }
@@ -60,7 +60,7 @@ function challengeTenant(response: Response): string | undefined {
 }
 
 async function organizationTenant(signal?: AbortSignal): Promise<string> {
-  const response = await fetch(`${ORGANIZATION}/_apis/connectionData?connectOptions=none&lastChangeId=-1&lastChangeId64=-1`, {
+  const response = await fetch(`${AZURE_ORGANIZATION}/_apis/connectionData?connectOptions=none&lastChangeId=-1&lastChangeId64=-1`, {
     headers: { Accept: 'application/json', 'X-TFS-FedAuthRedirect': 'Suppress' },
     redirect: 'manual',
     signal: AbortSignal.any([AbortSignal.timeout(30000), ...(signal ? [signal] : [])]),
@@ -111,7 +111,7 @@ async function browserLogin(tenantId: string, signal?: AbortSignal): Promise<voi
 }
 
 export async function validateAzureAuthorization(authorization: string, request: typeof fetch = fetch): Promise<void> {
-  const response = await request(`${ORGANIZATION}/_apis/connectionData?connectOptions=none&lastChangeId=-1&lastChangeId64=-1`, {
+  const response = await request(`${AZURE_ORGANIZATION}/_apis/connectionData?connectOptions=none&lastChangeId=-1&lastChangeId64=-1`, {
     headers: { Authorization: authorization, Accept: 'application/json' },
     redirect: 'error',
     signal: AbortSignal.timeout(30000),
@@ -268,7 +268,7 @@ export class AzureConnection {
           env: cliEnvironment(HUB_CLI_DIRECTORY), timeout: 30000, windowsHide: true, stdin: 'ignore',
         });
       } catch {
-        throw new Error('Impossible de déconnecter le profil Azure CLI du hub. Vérifie Azure CLI et réessaie.');
+        throw new Error('Impossible de déconnecter le profil Azure CLI utilisé par Dragon Slayers Board. Vérifie Azure CLI et réessaie.');
       }
     }
     await this.save({ method: 'none' });

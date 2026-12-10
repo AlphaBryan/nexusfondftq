@@ -1,8 +1,9 @@
 import { z } from 'zod';
 import { azureConnection } from './azure-connection.js';
+import { AZURE_ORGANIZATION, getAzureReleaseOrganization } from './config.js';
 
-export const AZURE_ORGANIZATION = 'https://fstq.visualstudio.com';
-export const AZURE_RELEASE_ORGANIZATION = 'https://vsrm.dev.azure.com/fstq';
+export { AZURE_ORGANIZATION };
+export const AZURE_RELEASE_ORGANIZATION = getAzureReleaseOrganization();
 
 export async function createAzureClient(
   authorizationProvider: () => Promise<string> = () => azureConnection.authorization(),

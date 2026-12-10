@@ -71,7 +71,7 @@ function app(fetchMock: typeof fetch, session = new Map<string, string>(), stora
   const scope = readFileSync(new URL('../public/work-items.js', import.meta.url), 'utf8').replace(/^export /gm, '');
   const source = scope + '\n' + readFileSync(new URL('../public/app.js', import.meta.url), 'utf8')
     .replace(/^import .*;\r?\n/gm, '')
-    .replace(/\r?\ninit\(\);\s*$/, '\nglobalThis.testApp = { state, navigate, renderOverview, refreshAzure, refreshPullRequestHistory, renderConnections, openCalendar, syncCalendar, openAnalysis, init, readWorkTime, workTimeTotals, renderTimeCells, effortAlerts, renderFindings, setEstimates: (estimates, loading = false, error = "") => { estimateTracking = { estimates, loading, error }; }, updateTimes: () => timeIndicators.forEach((update) => update()) };');
+    .replace(/\r?\ninit\(\);\s*$/, '\nglobalThis.testApp = { state, navigate, renderOverview, refreshAzure, refreshPullRequestHistory, renderConnections, renderSetup, openCalendar, syncCalendar, openAnalysis, init, readWorkTime, workTimeTotals, renderTimeCells, effortAlerts, renderFindings, setEstimates: (estimates, loading = false, error = "") => { estimateTracking = { estimates, loading, error }; }, updateTimes: () => timeIndicators.forEach((update) => update()) };');
   const context = {
     document: {
       get visibilityState() { return options.visibilityState?.() ?? 'visible'; },
@@ -135,6 +135,7 @@ function app(fetchMock: typeof fetch, session = new Map<string, string>(), stora
       refreshAzure: () => Promise<void>;
       refreshPullRequestHistory: (force?: boolean) => Promise<void> | null;
       renderConnections: () => Promise<void>;
+      renderSetup: () => Promise<void>;
       openCalendar: () => Promise<void>;
       syncCalendar: () => Promise<void>;
       openAnalysis: (id: number, returnNav?: string, refresh?: boolean) => Promise<void>;
@@ -305,6 +306,95 @@ describe('heures Azure des éléments de travail', () => {
     failed.updateTimes();
     expect(find(failedCells[0]!, (element) => element.className === 'estimate-missing')).toBeUndefined();
     expect(find(failedCells[0]!, (element) => element.textContent === 'Indisponible')).toBeDefined();
+  });
+});
+
+describe('configuration de première installation', () => {
+  it('affiche les prérequis, les connexions et le fichier de configuration', async () => {
+    const fetchMock = vi.fn<typeof fetch>(async (input) => {
+      const path = String(input);
+      if (path.endsWith('/api/state')) return response({
+        repoContext: { inGitRepo: false }, resolvedActions: [], azureConnectionRevision: 'revision',
+        instanceId: 'instance', azureOrganization: 'https://dev.azure.com/fonds-ftq',
+      });
+      if (path.endsWith('/api/setup')) return response({
+        organization: 'https://dev.azure.com/fonds-ftq',
+        configPath: 'C:\\Users\\dev\\.nexus-fondftq\\config.json',
+        checks: [
+          { id: 'node', label: 'Node.js', required: true, ready: true, detail: 'v22.12.0' },
+          { id: 'git', label: 'Git', required: true, ready: true, detail: 'git version 2.45.0' },
+          { id: 'azure-cli', label: 'Azure CLI', required: false, ready: false, detail: 'Non installé ou absent du PATH.' },
+          { id: 'copilot', label: 'GitHub Copilot CLI', required: true, ready: true, detail: '1.0.0' },
+        ],
+      });
+      if (path.endsWith('/api/connections/azure-devops')) return response({ method: 'pat', connected: true });
+      if (path.endsWith('/api/connections/copilot')) return response({ connected: false });
+      if (path.endsWith('/api/azure-devops')) return response({
+        accountKey: 'test', workItems: [], contextParents: [], pullRequests: [], errors: [],
+        azureConnectionRevision: 'revision',
+      });
+      return response({});
+    });
+    const ui = app(fetchMock);
+    await ui.init();
+    await ui.renderSetup();
+
+    expect(find(ui.root, (element) => element.className === 'setup-check'
+      && !!find(element, (child) => child.textContent === 'Azure CLI')
+      && !!find(element, (child) => child.textContent === 'Optionnel'))).toBeDefined();
+    expect(find(ui.root, (element) => element.textContent === 'https://dev.azure.com/fonds-ftq')).toBeDefined();
+    expect(find(ui.root, (element) => element.textContent.includes('config.json'))).toBeDefined();
+    expect(find(ui.root, (element) => element.className === 'setup-check'
+      && !!find(element, (child) => child.textContent === 'Azure DevOps')
+      && !!find(element, (child) => child.textContent === 'Prêt'))).toBeDefined();
+    expect(find(ui.root, (element) => element.className === 'setup-check'
+      && !!find(element, (child) => child.textContent === 'GitHub Copilot')
+      && !!find(element, (child) => child.textContent === 'À connecter'))).toBeDefined();
+  });
+});
+
+describe('pull requests à réviser', () => {
+  it('rend les actions Copilot accessibles depuis la navigation', () => {
+    const ui = app(vi.fn());
+    ui.renderOverview({ refresh: false });
+
+    for (const action of ['Bug', 'Feature', 'Task', 'Review ma branche']) {
+      expect(find(ui.root, (element) => element.tag === 'button'
+        && element.attributes['aria-label'] === action)).toBeDefined();
+    }
+  });
+
+  it('sépare les demandes de revue et affiche les vérifications ainsi que l’état de fusion', async () => {
+    const data = {
+      accountKey: 'reviewer-account',
+      workItems: [],
+      contextParents: [],
+      errors: [],
+      pullRequests: [{
+        id: 82, title: 'Remplacer un contrat API', project: 'Projet', repository: 'Catalogue',
+        url: 'https://fstq.visualstudio.com/Projet/_git/Catalogue/pullrequest/82',
+        commentCount: 0, createdByMe: false, reviewRequested: true, reviewerVote: 0,
+        reviewerVotes: { approved: 1, suggestions: 0, waitingForAuthor: 1, rejected: 0, noVote: 0 },
+        unresolvedThreadsAvailable: true, unresolvedThreadCount: 2,
+        mergeStatus: 'conflicts', checksAvailable: true,
+        checks: [{ name: 'CI', state: 'failed' }],
+      }],
+    };
+    const fetchMock = vi.fn<typeof fetch>((input) => Promise.resolve(String(input).endsWith('/history')
+      ? response({ pullRequests: [], errors: [], startDate: '2026-12-01', endDate: '2026-12-10' })
+      : response(data)));
+    const ui = app(fetchMock);
+
+    ui.navigate('pullrequests');
+    await ui.refreshAzure();
+
+    expect(find(ui.root, (element) => element.className.includes('pr-review-requests'))).toBeDefined();
+    expect(find(ui.root, (element) => element.textContent === 'Révision demandée')).toBeDefined();
+    expect(find(ui.root, (element) => element.textContent === 'Avis demandé')).toBeDefined();
+    expect(find(ui.root, (element) => element.textContent === 'Conflits')).toBeDefined();
+    expect(find(ui.root, (element) => element.textContent === '2 commentaires non résolus')).toBeDefined();
+    expect(find(ui.root, (element) => element.textContent.includes('Votes : 1 approbation · 1 en attente de l’auteur'))).toBeDefined();
+    expect(find(ui.root, (element) => element.textContent === '1 vérification en échec')).toBeDefined();
   });
 });
 
@@ -510,7 +600,7 @@ describe('aide et avis', () => {
     restored.navigate('help');
     expect(find(restored.root, (element) => element.attributes.id === 'help-feedback-message')!.value).toBe('Retour de démonstration');
     await namedButton(restored.root, 'Copier le message').listeners.click!();
-    expect(writeClipboard).toHaveBeenCalledWith('Avis sur le hub\n\nRetour de démonstration');
+    expect(writeClipboard).toHaveBeenCalledWith('Avis sur Dragon Slayers Board\n\nRetour de démonstration');
     expect(fetchMock).not.toHaveBeenCalled();
     namedButton(restored.root, 'Effacer le brouillon').listeners.click!();
     expect(storage.has('nexus-fondftq:help-feedback-draft')).toBe(false);
@@ -765,7 +855,7 @@ describe('navigation du tableau de bord', () => {
     expect(find(dialog, (element) => element.textContent.includes('assignation à ton compte n’a pas été confirmée'))).toBeDefined();
   });
 
-  it('explique qu’il faut redémarrer le hub si la route de création est absente', async () => {
+  it('explique qu’il faut redémarrer Dragon Slayers Board si la route de création est absente', async () => {
     const fetchMock = vi.fn<typeof fetch>(async (input) => {
       if (String(input).endsWith('/subtasks')) return new Response('Not Found', { status: 404 });
       if (String(input).includes('/copilot/')) return response({ estimates: {}, azureConnectionRevision: 'revision' });
@@ -781,7 +871,7 @@ describe('navigation du tableau de bord', () => {
     const dialog = find(ui.root, (element) => element.tag === 'dialog' && element.open)!;
     find(dialog, (element) => element.attributes['aria-label'] === 'Titre de la sous-tâche')!.value = 'Test';
     await namedButton(dialog, 'Créer la sous-tâche').listeners.click!();
-    expect(find(dialog, (element) => element.textContent.includes('Redémarre le hub'))).toBeDefined();
+    expect(find(dialog, (element) => element.textContent.includes('Redémarre Dragon Slayers Board'))).toBeDefined();
   });
 
   it('signale les heures manquantes ou périmées sur les sous-tâches actives et leurs parents dans l’Overview', () => {
@@ -2178,7 +2268,7 @@ describe('navigation du tableau de bord', () => {
     const old = ui.openAnalysis(1);
     await ui.renderConnections();
     await find(ui.root, (element) => element.tag === 'button'
-      && element.children.some((child) => child.textContent === 'Déconnecter du hub'))!.listeners.click!();
+      && element.children.some((child) => child.textContent === 'Déconnecter Azure DevOps'))!.listeners.click!();
     pending.resolve(response({ sources: [], wikis: [], warnings: ['Ancienne réponse'] }));
     await old;
     await ui.openAnalysis(1);
@@ -2403,7 +2493,7 @@ describe('navigation du tableau de bord', () => {
     await ui.renderConnections();
     expect(find(ui.root, (element) => /^Bonjour Slayer Camille [🙂😊😄😎🤗😉😁🙃]$/u.test(element.textContent) && !element.hidden)).toBeDefined();
     const disconnect = find(ui.root, (element) => element.tag === 'button'
-      && element.children.some((child) => child.textContent === 'Déconnecter du hub'));
+      && element.children.some((child) => child.textContent === 'Déconnecter Azure DevOps'));
     expect(disconnect).toBeDefined();
     await disconnect!.listeners.click!();
     expect(session.has('copilot-hub:azure-dashboard')).toBe(false);
@@ -2735,7 +2825,7 @@ describe('navigation du tableau de bord', () => {
     const request = ui.refreshAzure();
     await ui.renderConnections();
     const disconnect = find(ui.root, (element) => element.tag === 'button'
-      && element.children.some((child) => child.textContent === 'Déconnecter du hub'));
+      && element.children.some((child) => child.textContent === 'Déconnecter Azure DevOps'));
     expect(disconnect).toBeDefined();
     await disconnect!.listeners.click!();
     pending.resolve(response(dashboard));

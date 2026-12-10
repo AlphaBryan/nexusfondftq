@@ -88,6 +88,16 @@ const history = {
   pullRequests: [{ id: 1, title: 'PR terminée', project: 'Projet', repository: 'Repo',
     url: 'https://fstq.visualstudio.com/p/_git/r/pullrequest/1', status: 'completed' as const, creationDate: '2026-12-01T12:00:00Z' }],
 };
+const setupStatus = {
+  organization: 'https://fstq.visualstudio.com',
+  configPath: 'C:\\Users\\demo\\.nexus-fondftq\\config.json',
+  checks: [
+    { id: 'node' as const, label: 'Node.js', required: true, ready: true, detail: 'v22.12.0' },
+    { id: 'git' as const, label: 'Git', required: true, ready: true, detail: 'git version 2.45.0' },
+    { id: 'azure-cli' as const, label: 'Azure CLI', required: false, ready: false, detail: 'Non installé ou absent du PATH.' },
+    { id: 'copilot' as const, label: 'GitHub Copilot CLI', required: true, ready: true, detail: '1.0.0' },
+  ],
+};
 const getPullRequestHistory = vi.fn(async () => history);
 const copilotJob: CopilotJob = {
   id: 'demo-job', workItemId: 93, kind: 'estimation', status: 'running', createdAt: '2026-12-02T12:00:00Z',
@@ -143,7 +153,8 @@ beforeAll(async () => {
   const app = express();
   app.use(express.json());
   app.use('/api', createApiRouter({ actionsFile, getRepoContext: () => repoContext, sessions, azureAnalysis: analysis, azureConnection: connection, getPullRequestHistory, copilot, azurePortal: portal, repositoryAssociations: baseRepositories,
-    getDashboard: async () => ({ accountKey: 'synthetic', workItems: [], contextParents: [], pullRequests: [], errors: [] }) }));
+    getDashboard: async () => ({ accountKey: 'synthetic', workItems: [], contextParents: [], pullRequests: [], errors: [] }),
+    getSetupStatus: async () => setupStatus }));
 
   server = app.listen(0, '127.0.0.1');
   await new Promise<void>((resolve) => server.once('listening', resolve));
@@ -157,6 +168,12 @@ afterAll(() => {
 });
 
 describe('GET /api/state', () => {
+  it('retourne un diagnostic local sans cache et sans données de connexion', async () => {
+    const response = await fetch(`${baseUrl}/api/setup`);
+    expect(response.headers.get('cache-control')).toBe('no-store');
+    expect(await response.json()).toEqual(setupStatus);
+  });
+
   it('crée une sous-tâche seulement pour un parent chargé et verrouille la connexion pendant l’écriture', async () => {
     let finish!: (value: { id: number; url: string; assignmentConfirmed: boolean | null }) => void;
     const pending = new Promise<{ id: number; url: string; assignmentConfirmed: boolean | null }>((resolve) => { finish = resolve; });

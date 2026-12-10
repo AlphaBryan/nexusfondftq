@@ -59,6 +59,12 @@ Dans **Connexions**, Azure DevOps affiche **Connecté à Azure DevOps · Azure C
 
 Le hub démarre toujours sur **http://localhost:6144/**, avec `npm run dev` ou la commande `hub`. `localhost` est le nom local standard du poste : aucune configuration DNS ou modification de Windows n'est nécessaire. Le serveur reste lié à `127.0.0.1`, sans accès depuis le réseau. L'adresse **http://127.0.0.1:6144/** fonctionne également.
 
+## Configuration et pull requests à réviser
+
+La page **Configuration** vérifie localement la disponibilité de Node.js, Git, Azure CLI et GitHub Copilot CLI, puis l'état des connexions Azure DevOps et Copilot. La vérification d'outils ne lance que leurs commandes de version ; les erreurs de connexion sont affichées séparément. Le fichier `~/.nexus-fondftq/config.json` peut remplacer l'organisation Azure DevOps par défaut avec `azureOrganization`. `NEXUS_HUB_CONFIG` choisit un autre chemin et `NEXUS_AZURE_ORGANIZATION` remplace la valeur du fichier. N'y place aucun jeton ni secret.
+
+Dans **Pull requests**, le hub présente les PR actives créées par l'identité Azure connectée et celles dont elle est réviseur. Les contrôles publiés par les services (builds et autres validations), l'état de fusion et le vote de l'identité sont affichés lorsqu'ils sont accessibles. Une erreur de lecture est signalée ; l'absence de statut publié ne signifie pas que les vérifications ont réussi. L'accès reste en lecture seule.
+
 Si le port est occupé, le démarrage affiche une erreur explicite plutôt que de choisir une autre adresse. Fermer l'instance déjà ouverte ou choisir volontairement un autre port avec `npm run dev -- --port 6145` (ou `hub --port 6145`). `--no-open` permet de démarrer sans ouvrir le navigateur.
 
 Les préférences et indicateurs de lecture du navigateur sont liés à l'adresse utilisée : ceux enregistrés sous une ancienne adresse à port aléatoire ne sont pas transférés. Utiliser désormais toujours `localhost:6144` pour les conserver d'un démarrage à l'autre. Les données enregistrées côté serveur, comme le calendrier et les associations de dépôts, ne changent pas.

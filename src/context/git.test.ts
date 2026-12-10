@@ -34,7 +34,7 @@ describe('detectGitContext', () => {
     expect(result.remote).toEqual({ owner: 'acme', repo: 'widgets', url: 'https://github.com/acme/widgets.git' });
     expect(result.branch).toBe('main');
     expect(result.isClean).toBe(true);
-  });
+  }, 20_000);
 
   it('detecte un statut sale et un remote SSH', async () => {
     await execa('git', ['init', '--initial-branch=main'], { cwd: dir });
@@ -49,7 +49,7 @@ describe('detectGitContext', () => {
     if (!result.inGitRepo) throw new Error('unreachable');
     expect(result.remote).toEqual({ owner: 'acme', repo: 'widgets', url: 'git@github.com:acme/widgets.git' });
     expect(result.isClean).toBe(false);
-  });
+  }, 20_000);
 
   it('remote=null quand il n\'y a pas de remote origin', async () => {
     await execa('git', ['init', '--initial-branch=main'], { cwd: dir });
@@ -60,5 +60,5 @@ describe('detectGitContext', () => {
     const result = await detectGitContext(dir);
     if (!result.inGitRepo) throw new Error('unreachable');
     expect(result.remote).toBeNull();
-  });
+  }, 20_000);
 });

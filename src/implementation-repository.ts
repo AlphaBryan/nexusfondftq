@@ -4,6 +4,7 @@ import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { execa } from 'execa';
 import type { Repository } from './repository-associations.js';
+import { AZURE_ORGANIZATION } from './config.js';
 
 const MAX_FILE_BYTES = 500_000;
 
@@ -36,14 +37,19 @@ function matchesRemote(value: string, repository: Repository): boolean {
     try { url = new URL(value.trim()); } catch { return false; }
     if (url.password || url.search || url.hash) return false;
     const parts = url.pathname.split('/').filter(Boolean);
+    const configured = new URL(AZURE_ORGANIZATION);
+    const configuredAccount = configured.hostname === 'dev.azure.com'
+      ? configured.pathname.split('/').filter(Boolean)[0]
+      : configured.hostname.slice(0, -'.visualstudio.com'.length);
     if (url.protocol === 'ssh:' && url.username === 'git' && url.hostname.toLowerCase() === 'ssh.dev.azure.com'
-      && parts[0]?.toLowerCase() === 'v3' && parts[1]?.toLowerCase() === 'fstq' && parts.length === 4) {
+      && parts[0]?.toLowerCase() === 'v3' && parts[1]?.toLowerCase() === configuredAccount?.toLowerCase() && parts.length === 4) {
       parts.splice(0, 2);
       parts.splice(1, 0, '_git');
     } else {
       if (url.protocol !== 'https:') return false;
-      if (url.hostname.toLowerCase() === 'dev.azure.com' && parts[0]?.toLowerCase() === 'fstq') parts.shift();
-      else if (url.hostname.toLowerCase() !== 'fstq.visualstudio.com') return false;
+      if (url.origin === 'https://dev.azure.com'
+        && parts[0]?.toLowerCase() === configuredAccount?.toLowerCase()) parts.shift();
+      else if (url.origin !== configured.origin) return false;
     }
     if (parts.length !== 3 || parts[1]?.toLowerCase() !== '_git') return false;
     try {

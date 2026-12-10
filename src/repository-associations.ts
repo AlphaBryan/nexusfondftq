@@ -6,6 +6,7 @@ import { z } from 'zod';
 import { groupWorkItems, isInMyCourt, isTestableByAnalyst } from '../public/work-items.js';
 import { analysisText, htmlInfo } from './azure-analysis.js';
 import { AZURE_ORGANIZATION, createAzureClient } from './azure-client.js';
+import { stripAzureOrganizationPath } from './config.js';
 import type { AzureDashboard, getAzurePullRequestHistory } from './azure-devops.js';
 
 type ScopedItem = ReturnType<typeof groupWorkItems>[number]['item'];
@@ -97,8 +98,10 @@ export async function loadRepositoryContext(
   const repositories = (await mapLimited(projects, loadProjectRepositories)).flat();
   const links = await mapLimited(history.pullRequests, async (pr) => {
     const url = new URL(pr.url);
-    const path = url.pathname.match(/^\/([^/]+)\/_git\/([^/]+)\/pullrequest\/(\d+)\/?$/i);
-    if (url.origin !== AZURE_ORGANIZATION || url.username || url.password || !path || Number(path[3]) !== pr.id) {
+    const organization = new URL(AZURE_ORGANIZATION);
+    const organizationPath = stripAzureOrganizationPath(url.pathname);
+    const path = organizationPath?.match(/^\/([^/]+)\/_git\/([^/]+)\/pullrequest\/(\d+)\/?$/i);
+    if (url.origin !== organization.origin || url.username || url.password || !path || Number(path[3]) !== pr.id) {
       throw new Error('Adresse de PR Azure invalide dans l’historique.');
     }
     const repositoryId = decodeURIComponent(path[2]!);
@@ -155,8 +158,16 @@ export async function loadRepositoryContext(
     const urls = htmlInfo(detail.html, AZURE_ORGANIZATION).links.map(({ url }) => url);
     const references = urls.flatMap((value) => {
       const url = new URL(value);
-      const path = url.origin === 'https://dev.azure.com' && url.pathname.startsWith('/fstq/')
-        ? url.pathname.slice('/fstq'.length) : url.origin === AZURE_ORGANIZATION ? url.pathname : '';
+      const organization = new URL(AZURE_ORGANIZATION);
+      const configuredPath = url.origin === organization.origin ? stripAzureOrganizationPath(url.pathname) : undefined;
+      const account = organization.hostname === 'dev.azure.com'
+        ? organization.pathname.split('/').filter(Boolean)[0]
+        : organization.hostname.slice(0, -'.visualstudio.com'.length);
+      const segments = url.pathname.split('/').filter(Boolean);
+      const devAzurePath = url.origin === 'https://dev.azure.com'
+        && segments[0]?.toLowerCase() === account?.toLowerCase()
+        ? `/${segments.slice(1).join('/')}` : undefined;
+      const path = configuredPath ?? devAzurePath ?? '';
       const match = path.match(/^\/([^/]+)\/_git\/([^/]+)(?:\/|$)/i);
       if (!match) return [];
       try { return [{ project: decodeURIComponent(match[1]!).toLowerCase(), repository: decodeURIComponent(match[2]!).toLowerCase() }]; }

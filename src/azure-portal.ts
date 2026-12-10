@@ -193,11 +193,11 @@ export class AzurePortalConnection {
    * vérification active Copilot) utilise la même session sans `az login`.
    */
   async cliAccess(): Promise<AzurePortalCliAccess> {
-    if (this.attempt?.status === 'running') return { connected: false, reason: 'Connexion Azure Portal en cours dans le hub.' };
+    if (this.attempt?.status === 'running') return { connected: false, reason: 'Connexion Azure Portal en cours dans Dragon Slayers Board.' };
     let settings: z.infer<typeof settingsSchema>;
     try { settings = await this.settings(); }
     catch (error) { return { connected: false, reason: error instanceof Error ? error.message : 'Configuration Azure Portal illisible.' }; }
-    if (!settings.enabled) return { connected: false, reason: 'Azure Portal n’est pas connecté dans le hub (onglet Connexions).' };
+    if (!settings.enabled) return { connected: false, reason: 'Azure Portal n’est pas connecté dans Dragon Slayers Board (onglet Connexions).' };
     try {
       const output = await this.run(['account', 'show', ...(settings.subscriptionId ? ['--subscription', settings.subscriptionId] : []), '--output', 'json']);
       const account = accountSchema.parse(JSON.parse(output) as unknown);
@@ -206,7 +206,7 @@ export class AzurePortalConnection {
         account: account.user.name, subscriptionId: account.id, subscriptionName: account.name,
       };
     } catch (error) {
-      return { connected: false, reason: error instanceof Error ? error.message : 'Session Azure CLI du hub invalide.' };
+      return { connected: false, reason: error instanceof Error ? error.message : 'Session Azure CLI de Dragon Slayers Board invalide.' };
     }
   }
 

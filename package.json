@@ -14,7 +14,7 @@
     "dev": "tsx bin/hub.ts",
     "lint": "eslint .",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test": "vitest run",
+    "test": "vitest run --dir src",
     "test:watch": "vitest"
   },
   "dependencies": {

@@ -5,6 +5,7 @@ import { AZURE_ORGANIZATION as ORGANIZATION, createAzureClient } from './azure-c
 
 const PAGE_SIZE = 100;
 const PROJECT_CONCURRENCY = 4;
+const PR_DETAIL_CONCURRENCY = 4;
 const EFFORT_CONCURRENCY = 4;
 const EFFORT_FIELDS = ['Microsoft.VSTS.Scheduling.OriginalEstimate', 'Microsoft.VSTS.Scheduling.RemainingWork', 'Microsoft.VSTS.Scheduling.CompletedWork'];
 const collection = <T extends z.ZodTypeAny>(item: T) => z.object({ value: z.array(item) });
@@ -28,9 +29,20 @@ const pullRequestSchema = z.object({
   pullRequestId: z.number(),
   title: z.string(),
   repository: z.object({ id: z.string(), name: z.string() }),
+  reviewers: z.array(z.object({ id: z.string(), vote: z.number().optional() })).optional(),
+  mergeStatus: z.string().optional(),
+});
+const pullRequestStatusSchema = z.object({
+  id: z.number().optional(),
+  state: z.enum(['notApplicable', 'notSet', 'pending', 'succeeded', 'failed', 'error', 'canceled', 'cancelled', 'notFound']),
+  context: z.object({ name: z.string(), genre: z.string().optional() }).optional(),
+  description: z.string().optional(),
+  iterationId: z.number().int().positive().optional(),
+  updatedDate: z.string().datetime({ offset: true }).optional(),
 });
 const prThreadSchema = z.object({
   id: z.number().optional(),
+  isResolved: z.boolean().optional(),
   comments: z.array(z.object({ id: z.number().optional(), commentType: z.string().optional(), isDeleted: z.boolean().optional() })).default([]),
 });
 type Project = z.infer<typeof projectSchema>;
@@ -61,6 +73,15 @@ export interface AzureDashboard {
     commentCount: number;
     commentIds?: string[];
     commentsAvailable?: boolean;
+    unresolvedThreadsAvailable?: boolean;
+    unresolvedThreadCount?: number;
+    createdByMe?: boolean;
+    reviewRequested?: boolean;
+    reviewerVote?: number | null;
+    reviewerVotes?: { approved: number; suggestions: number; waitingForAuthor: number; rejected: number; noVote: number };
+    mergeStatus?: string | null;
+    checks?: Array<{ name: string; state: z.infer<typeof pullRequestStatusSchema>['state']; description?: string }>;
+    checksAvailable?: boolean;
   }>;
   errors: Array<{ project: string; section: string; message: string }>;
 }
@@ -173,9 +194,16 @@ export async function getAzureDashboard(
     const comments = threads.data.value.flatMap((thread) => thread.comments
       .filter((comment) => comment.commentType !== 'system' && !comment.isDeleted)
       .map((comment) => thread.id !== undefined && comment.id !== undefined ? `${thread.id}:${comment.id}` : null));
+    const activeThreads = threads.data.value.filter((thread) =>
+      thread.comments.some((comment) => comment.commentType !== 'system' && !comment.isDeleted));
+    const unresolvedThreadsAvailable = activeThreads.every((thread) => typeof thread.isResolved === 'boolean');
     return {
       commentCount: comments.length,
       ...(comments.every((id): id is string => id !== null) ? { commentIds: comments } : {}),
+      unresolvedThreadsAvailable,
+      ...(unresolvedThreadsAvailable
+        ? { unresolvedThreadCount: activeThreads.filter((thread) => !thread.isResolved).length }
+        : {}),
     };
   }
 
@@ -306,38 +334,113 @@ export async function getAzureDashboard(
         return items;
       })(),
       (async () => {
-        const items: AzureDashboard['pullRequests'] = [];
-        for (let skip = 0; ; skip += PAGE_SIZE) {
-          const params = new URLSearchParams({
-            'api-version': '7.1',
-            'searchCriteria.creatorId': identity.data.authenticatedUser.id,
-            'searchCriteria.status': 'active',
-            '$top': String(PAGE_SIZE),
-            '$skip': String(skip),
-          });
-          const page = await call(`/${projectPath}/_apis/git/pullrequests?${params}`, collection(pullRequestSchema));
-          const withCounts = await Promise.all(
-            page.data.value.map(async (item) => {
-              let comments: { commentCount: number; commentIds?: string[]; commentsAvailable?: boolean };
-              try {
-                comments = await loadComments(projectPath, item.repository.id, item.pullRequestId);
-              } catch (error) {
-                dashboard.errors.push({ project: project.name, section: 'Commentaires PR', message: `!${item.pullRequestId} : ${message(error)}` });
-                comments = { commentCount: 0, commentsAvailable: false };
-              }
-              return {
-                id: item.pullRequestId,
-                title: item.title,
-                project: project.name,
-                repository: item.repository.name,
-                url: `${ORGANIZATION}/${projectPath}/_git/${encodeURIComponent(item.repository.id)}/pullrequest/${item.pullRequestId}`,
-                ...comments,
-              };
-            }),
-          );
-          items.push(...withCounts);
-          if (page.data.value.length < PAGE_SIZE) break;
+        const found = new Map<number, {
+          item: z.infer<typeof pullRequestSchema>;
+          createdByMe: boolean;
+          reviewRequested: boolean;
+        }>();
+        for (const role of ['creator', 'reviewer'] as const) {
+          for (let skip = 0; ; skip += PAGE_SIZE) {
+            const params = new URLSearchParams({
+              'api-version': '7.1',
+              [`searchCriteria.${role === 'creator' ? 'creatorId' : 'reviewerId'}`]: identity.data.authenticatedUser.id,
+              'searchCriteria.status': 'active',
+              '$top': String(PAGE_SIZE),
+              '$skip': String(skip),
+            });
+            let pageItems: z.infer<typeof pullRequestSchema>[];
+            try {
+              pageItems = (await call(`/${projectPath}/_apis/git/pullrequests?${params}`, collection(pullRequestSchema))).data.value;
+            } catch (error) {
+              if (role === 'creator') throw error;
+              dashboard.errors.push({ project: project.name, section: 'PR à réviser', message: message(error) });
+              break;
+            }
+            for (const item of pageItems) {
+              const previous = found.get(item.pullRequestId);
+              found.set(item.pullRequestId, {
+                item,
+                createdByMe: role === 'creator' || previous?.createdByMe === true,
+                reviewRequested: role === 'reviewer' || previous?.reviewRequested === true,
+              });
+            }
+            if (pageItems.length < PAGE_SIZE) break;
+          }
         }
+
+        const entries = [...found.values()];
+        const items: AzureDashboard['pullRequests'] = new Array(entries.length);
+        const detailErrors: Array<Array<{ project: string; section: string; message: string }>> =
+          Array.from({ length: entries.length }, () => []);
+        let nextPullRequest = 0;
+        await Promise.all(Array.from({ length: Math.min(PR_DETAIL_CONCURRENCY, entries.length) }, async () => {
+          while (nextPullRequest < entries.length) {
+            const index = nextPullRequest++;
+            const { item, createdByMe, reviewRequested } = entries[index]!;
+            const commentsTask = loadComments(projectPath, item.repository.id, item.pullRequestId)
+              .then(
+                (value) => ({ value, failed: false, error: null as unknown }),
+                (error: unknown) => ({ value: { commentCount: 0, commentsAvailable: false }, failed: true, error }),
+              );
+            const statusesTask = call(
+              `/${projectPath}/_apis/git/repositories/${encodeURIComponent(item.repository.id)}/pullRequests/${item.pullRequestId}/statuses?api-version=7.1`,
+              collection(pullRequestStatusSchema),
+            ).then((result) => ({
+              checks: [...result.data.value.reduce((latest, status, statusIndex) => {
+                const key = status.context
+                  ? `${status.context.genre ?? ''}\u0000${status.context.name}`
+                  : `status-${status.id ?? statusIndex}`;
+                const previous = latest.get(key);
+                const currentIteration = status.iterationId ?? 0;
+                const previousIteration = previous?.iterationId ?? 0;
+                const currentDate = status.updatedDate ? Date.parse(status.updatedDate) : 0;
+                const previousDate = previous?.updatedDate ? Date.parse(previous.updatedDate) : 0;
+                if (!previous || currentIteration > previousIteration
+                  || (currentIteration === previousIteration && currentDate >= previousDate)) latest.set(key, status);
+                return latest;
+              }, new Map<string, z.infer<typeof pullRequestStatusSchema>>()).values()].map(({ state, context, description }) => ({
+                name: context?.name ?? 'Vérification',
+                state,
+                ...(description ? { description } : {}),
+              })),
+              failed: false,
+              error: null as unknown,
+            }), (error: unknown) => ({ checks: undefined, failed: true, error }));
+            const [comments, statuses] = await Promise.all([commentsTask, statusesTask]);
+            if (comments.failed) {
+              detailErrors[index]!.push({ project: project.name, section: 'Commentaires PR', message: `!${item.pullRequestId} : ${message(comments.error)}` });
+            }
+            if (statuses.failed) {
+              detailErrors[index]!.push({ project: project.name, section: 'Vérifications PR', message: `!${item.pullRequestId} : ${message(statuses.error)}` });
+            }
+            const reviewer = item.reviewers?.find(({ id }) => id.toLowerCase() === identity.data.authenticatedUser.id.toLowerCase());
+            const reviewerVotes = item.reviewers?.reduce((votes, reviewer) => {
+              const vote = reviewer.vote ?? 0;
+              if (vote === 10) votes.approved++;
+              else if (vote === 5) votes.suggestions++;
+              else if (vote === -5) votes.waitingForAuthor++;
+              else if (vote === -10) votes.rejected++;
+              else if (vote === 0) votes.noVote++;
+              return votes;
+            }, { approved: 0, suggestions: 0, waitingForAuthor: 0, rejected: 0, noVote: 0 });
+            items[index] = {
+              id: item.pullRequestId,
+              title: item.title,
+              project: project.name,
+              repository: item.repository.name,
+              url: `${ORGANIZATION}/${projectPath}/_git/${encodeURIComponent(item.repository.id)}/pullrequest/${item.pullRequestId}`,
+              ...comments.value,
+              createdByMe,
+              reviewRequested,
+              reviewerVote: reviewer?.vote ?? null,
+              ...(reviewerVotes ? { reviewerVotes } : {}),
+              mergeStatus: item.mergeStatus ?? null,
+              ...(statuses.checks ? { checks: statuses.checks } : {}),
+              checksAvailable: !statuses.failed,
+            };
+          }
+        }));
+        for (const errors of detailErrors) dashboard.errors.push(...errors);
         return items;
       })(),
     ]);
