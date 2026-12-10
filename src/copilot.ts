@@ -1,9 +1,9 @@
 import { CopilotClient, RuntimeConnection, ToolSet, createAttributedPermissionResult, type AttributedPermissionResult, type CopilotSession, type CreateSessionOptions, type PermissionRequest } from '@microsoft/copilot-sdk';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { mkdir, mkdtemp, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { isAbsolute, join } from 'node:path';
 import { marked } from 'marked';
 import { z } from 'zod';
 import { analysisText, type AnalysisContext } from './azure-analysis.js';
@@ -12,8 +12,10 @@ import { FOND_WORKSPACE_ROOT, HUB_REPO_ROOT } from './paths.js';
 import { REPOSITORY_RESPONSE_SCHEMA, type Repository } from './repository-associations.js';
 import { ESTIMATE_RESPONSE_SCHEMA, CopilotEstimateResponseError, parseCopilotEstimate, type CopilotEstimate } from './copilot-estimate.js';
 import { REVIEW_RESPONSE_SCHEMA, CopilotReviewResponseError, parseCopilotReview, type CopilotReview } from './copilot-review.js';
-import { VERIFICATION_RESPONSE_SCHEMA, parseCopilotVerification, type CopilotVerification } from './copilot-verification.js';
+import { DEPLOYMENT_RESPONSE_SCHEMA, VERIFICATION_RESPONSE_SCHEMA, DeploymentVerificationResponseError, parseCopilotVerification, parseDeploymentVerification, type CopilotVerification, type DeploymentVerdict } from './copilot-verification.js';
 import { workloadSkill } from './workload-skills.js';
+import { deploymentEvidenceTool } from './deployment-evidence.js';
+import { activeFunctionDeploymentTool } from './azure-function-deployment.js';
 
 const MAX_CONTEXT_LENGTH = 200_000;
 const MAX_OUTPUT_LENGTH = 80_000;
@@ -47,30 +49,48 @@ export const COPILOT_SKILL_PATH = join(HUB_REPO_ROOT, 'skills', 'estimation-tach
 const VALIDATION_SKILL_PATH = join(HUB_REPO_ROOT, 'skills', 'validation-analyse', 'SKILL.md');
 const VERIFICATION_SKILL_PATH = join(HUB_REPO_ROOT, 'skills', 'verification-active', 'SKILL.md');
 const REPOSITORY_SKILL_PATH = join(HUB_REPO_ROOT, 'skills', 'association-depots', 'SKILL.md');
+const DEPLOYMENT_SKILL_PATH = join(HUB_REPO_ROOT, 'skills', 'verification-deploiement', 'SKILL.md');
 
-export type CopilotJobKind = 'estimation' | 'validation' | 'verification';
+export type CopilotJobKind = 'estimation' | 'validation' | 'verification' | 'deploiement' | 'deploiement-pr';
+export type DeploymentEnvironment = 'TI' | 'TI MIG';
+export interface DeploymentContext {
+  environment: DeploymentEnvironment;
+  subject: 'workitem' | 'pullrequest';
+  accountKey?: string;
+  project?: string;
+  repository?: string;
+  url?: string;
+  status?: string;
+}
 
 const SKILL_NAMES: Record<CopilotJobKind, string> = {
   estimation: 'estimation-tache', validation: 'validation-analyse', verification: 'verification-active',
+  deploiement: 'verification-deploiement', 'deploiement-pr': 'verification-deploiement',
 };
 const SKILL_PATHS: Record<CopilotJobKind, string> = {
   estimation: COPILOT_SKILL_PATH, validation: VALIDATION_SKILL_PATH, verification: VERIFICATION_SKILL_PATH,
+  deploiement: DEPLOYMENT_SKILL_PATH, 'deploiement-pr': DEPLOYMENT_SKILL_PATH,
 };
 const ACTION_LABELS: Record<CopilotJobKind, string> = {
   estimation: 'Estimation', validation: 'Relecture', verification: 'Vérification active',
+  deploiement: 'Vérification du déploiement', 'deploiement-pr': 'Vérification du déploiement',
 };
 const CANCEL_MESSAGES: Record<CopilotJobKind, string> = {
   estimation: 'Estimation annulée.', validation: 'Validation annulée.', verification: 'Vérification active annulée.',
+  deploiement: 'Vérification du déploiement annulée.', 'deploiement-pr': 'Vérification du déploiement annulée.',
 };
 const PROMPT_ACTIONS: Record<CopilotJobKind, string> = {
   estimation: 'Estime l’effort en heures de la tâche demandée', validation: 'Relis de manière critique la tâche demandée et son contexte',
   verification: 'Teste réellement les accès, secrets et contrats pertinents pour la tâche demandée',
+  deploiement: 'Vérifie le déploiement', 'deploiement-pr': 'Vérifie le déploiement',
 };
 const EMPTY_OUTPUT_LABELS: Record<CopilotJobKind, string> = {
   estimation: 'd’estimation', validation: 'de validation', verification: 'de vérification',
+  deploiement: 'de vérification du déploiement', 'deploiement-pr': 'de vérification du déploiement',
 };
 const TIMEOUT_LABELS: Record<CopilotJobKind, string> = {
   estimation: '24 jours', validation: '24 jours', verification: '24 jours',
+  deploiement: '24 jours', 'deploiement-pr': '24 jours',
 };
 
 export interface CopilotJob {
@@ -88,15 +108,54 @@ export interface CopilotJob {
   estimate?: CopilotEstimate;
   review?: CopilotReview;
   verification?: CopilotVerification;
-  permission?: { id: string; details: string };
+  environment?: DeploymentEnvironment;
+  deploymentVerdict?: DeploymentVerdict;
+  deploymentAccountKey?: string;
+  permission?: { id: string; details: string; sessionScope?: 'read' | 'command' };
 }
 
 interface RunningJob {
   job: CopilotJob;
   controller: AbortController;
   done: Promise<void>;
-  permission?: { id: string; resolve: (allowed: boolean) => void };
+  permission?: { id: string; sessionKey: string | null; resolve: (decision: { allowed: boolean; remember: boolean }) => void };
   permissionQueue?: Promise<void>;
+  sessionApprovals: Set<string>;
+}
+
+function sessionApproval(request: PermissionRequest): { key: string; scope: 'read' | 'command' } | null {
+  if (request.managedApprovalRequired) return null;
+  if (request.kind === 'read') {
+    if (request.requestSandboxBypass || !isAbsolute(request.path)
+      || (request.resolvedPath !== undefined && !isAbsolute(request.resolvedPath))) return null;
+    return {
+      scope: 'read',
+      key: createHash('sha256').update(JSON.stringify(['read', request.path, request.resolvedPath ?? null])).digest('hex'),
+    };
+  }
+  if (request.kind !== 'shell' || request.requestSandboxBypass || !request.canOfferSessionApproval
+    || request.hasWriteFileRedirection || request.warning || request.possibleUrls.length
+    || request.commands.length !== 1 || !request.commands[0]?.readOnly) return null;
+  const parsed = z.object({
+    hasParseErrors: z.literal(false),
+    shellType: z.enum(['powershell', 'bash', 'sh']),
+    commandSegments: z.tuple([z.object({
+      identifier: z.string().min(1), fullCommandText: z.string().min(1),
+      staticTokens: z.array(z.string()).min(1), hasUnboundExecutableContent: z.literal(false),
+      workingDirectory: z.string().min(1),
+    }).passthrough()]),
+  }).passthrough().safeParse(request);
+  if (!parsed.success) return null;
+  const segment = parsed.data.commandSegments[0];
+  if (segment.identifier !== request.commands[0].identifier || segment.fullCommandText !== request.fullCommandText
+    || !isAbsolute(segment.workingDirectory) || /[|;&`$\r\n<>]/.test(request.fullCommandText)) return null;
+  return {
+    scope: 'command',
+    key: createHash('sha256').update(JSON.stringify([
+      'shell', parsed.data.shellType, request.fullCommandText, segment.workingDirectory, request.resolvedWorkingDirectory ?? null,
+      request.resolvedPaths ?? null, request.possiblePaths, segment.staticTokens,
+    ])).digest('hex'),
+  };
 }
 
 // Un job terminé (jamais 'running', voir writeJobCache) survit à un redémarrage
@@ -104,7 +163,7 @@ interface RunningJob {
 // analyses/estimations/vérifications déjà obtenues.
 const cachedJobSchema = z.object({
   id: z.string(), workItemId: z.number().int().positive(),
-  kind: z.enum(['estimation', 'validation', 'verification']),
+  kind: z.enum(['estimation', 'validation', 'verification', 'deploiement', 'deploiement-pr']),
   status: z.enum(['completed', 'failed', 'cancelled']),
   createdAt: z.string(), finishedAt: z.string(),
   output: z.string(), html: z.string(), log: z.array(z.string()), progress: z.string().optional(), error: z.string().optional(),
@@ -121,15 +180,19 @@ const cachedJobSchema = z.object({
     summary: z.string(), confirmedCount: z.number().int().nonnegative(),
     deniedCount: z.number().int().nonnegative(), untestableCount: z.number().int().nonnegative(), detailsHtml: z.string(),
   }).optional(),
+  environment: z.enum(['TI', 'TI MIG']).optional(),
+  deploymentVerdict: z.enum(['deployed', 'not_deployed', 'unknown']).optional(),
+  deploymentAccountKey: z.string().min(1).optional(),
 }).strict();
 
-function jobCacheFilePath(directory: string, kind: CopilotJobKind, workItemId: number): string {
-  return join(directory, `${kind}-${workItemId}.json`);
+function jobCacheFilePath(directory: string, kind: CopilotJobKind, workItemId: number, accountKey?: string): string {
+  const account = accountKey ? `-${createHash('sha256').update(accountKey).digest('hex')}` : '';
+  return join(directory, `${kind}-${workItemId}${account}.json`);
 }
 
 async function writeJobCache(directory: string, job: CopilotJob): Promise<void> {
   await mkdir(directory, { recursive: true, mode: 0o700 });
-  const target = jobCacheFilePath(directory, job.kind, job.workItemId);
+  const target = jobCacheFilePath(directory, job.kind, job.workItemId, job.deploymentAccountKey);
   const temporary = `${target}-${randomUUID()}.tmp`;
   try {
     await writeFile(temporary, JSON.stringify(job), { mode: 0o600 });
@@ -246,7 +309,9 @@ export function copilotContext(context: AnalysisContext): string {
  * d'affaires et la description définissent le périmètre ; les surlignages
  * apportent du contexte, et les dépôts et la session Azure sont les moyens.
  */
-export function verificationBrief(context: AnalysisContext, setup: VerificationSetup): string {
+export function verificationBrief(
+  context: AnalysisContext, setup: VerificationSetup, subject: 'workitem' | 'pullrequest' = 'workitem', deployment?: DeploymentContext,
+): string {
   const main = context.sources.find((source) => source.id === context.workItemId);
   const needs = (main?.sections ?? [])
     .map((section) => ({ section: section.name, text: analysisText(section.html) }));
@@ -258,14 +323,25 @@ export function verificationBrief(context: AnalysisContext, setup: VerificationS
     const localPath = join(FOND_WORKSPACE_ROOT, repository.name);
     return { name: repository.name, project: repository.project, url: repository.url, localPath, clonedLocally: existsSync(localPath) };
   });
+  const pullRequestRepository = subject === 'pullrequest' && deployment?.repository
+    && !/[\\/]/.test(deployment.repository) && !['.', '..'].includes(deployment.repository)
+    ? {
+      name: deployment.repository, project: deployment.project,
+      localPath: join(FOND_WORKSPACE_ROOT, deployment.repository),
+      clonedLocally: existsSync(join(FOND_WORKSPACE_ROOT, deployment.repository)),
+      note: 'Dépôt indiqué par la PR ; vérifie le remote du clone avant de l’utiliser comme preuve.',
+    } : undefined;
   return JSON.stringify({
     scope: {
-      instruction: 'Tous les volets ciblent le travail demandé par la tâche courante, identifiée par workItemId : sa description, son besoin d’affaires, ses notes et ses critères. Les tâches liées, wikis et surlignages sont du contexte, pas des exigences supplémentaires ; ne retiens que les dépendances nécessaires au travail demandé. Ne chiffre ni ne vérifie un travail distinct d’un élément lié comme s’il appartenait à cette tâche. Si le périmètre est absent ou ambigu, indique-le et pose les questions nécessaires au lieu de le déduire du contexte.',
+      instruction: subject === 'pullrequest'
+        ? 'La source fournie représente la PR sélectionnée, pas un élément de travail. Recherche ses métadonnées et ses commits réels ; les informations manquantes ne doivent pas être inventées.'
+        : 'Tous les volets ciblent le travail demandé par la tâche courante, identifiée par workItemId : sa description, son besoin d’affaires, ses notes et ses critères. Les tâches liées, wikis et surlignages sont du contexte, pas des exigences supplémentaires ; ne retiens que les dépendances nécessaires au travail demandé. Ne chiffre ni ne vérifie un travail distinct d’un élément lié comme s’il appartenait à cette tâche. Si le périmètre est absent ou ambigu, indique-le et pose les questions nécessaires au lieu de le déduire du contexte.',
       needs, highlights,
     },
     repositories: {
       status: !setup.repositories ? 'unknown' : setup.repositories.confirmed ? 'confirmed-by-user' : 'suggested',
       items: repositories,
+      ...(pullRequestRepository ? { pullRequestRepository } : {}),
     },
     azureCli: setup.azure.connected
       ? { connected: true, account: setup.azure.account, subscriptionId: setup.azure.subscriptionId, subscriptionName: setup.azure.subscriptionName, note: 'Session Azure CLI du hub déjà active dans ton shell (AZURE_CONFIG_DIR) : n’exécute jamais az login. Passe --subscription <subscriptionId> aux commandes qui dépendent d’un abonnement.' }
@@ -311,7 +387,7 @@ export class CopilotService {
       const job = parsed.data;
       const key = `${job.kind}:${job.workItemId}`;
       if (this.jobs.has(key)) continue;
-      this.jobs.set(key, { job, controller: new AbortController(), done: Promise.resolve() });
+      this.jobs.set(key, { job, controller: new AbortController(), done: Promise.resolve(), sessionApprovals: new Set() });
     }
   }
 
@@ -365,28 +441,55 @@ export class CopilotService {
     return job ? structuredClone(job) : null;
   }
 
-  answerPermission(workItemId: number, kind: CopilotJobKind, id: string, allowed: boolean): CopilotJob {
+  async getDeployment(workItemId: number, kind: 'deploiement' | 'deploiement-pr', accountKey: string): Promise<CopilotJob | null> {
+    const current = this.get(workItemId, kind);
+    if (current?.deploymentAccountKey === accountKey) return current;
+    let data: string;
+    try { data = await readFile(jobCacheFilePath(this.cacheDirectory, kind, workItemId, accountKey), 'utf8'); }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+      throw error;
+    }
+    const parsed = cachedJobSchema.parse(JSON.parse(data) as unknown);
+    if (parsed.kind !== kind || parsed.workItemId !== workItemId || parsed.deploymentAccountKey !== accountKey) {
+      throw new Error('Résultat de déploiement enregistré invalide.');
+    }
+    return parsed;
+  }
+
+  answerPermission(workItemId: number, kind: CopilotJobKind, id: string, allowed: boolean, remember = false): CopilotJob {
     const running = this.jobs.get(`${kind}:${workItemId}`);
     if (!running?.permission || running.permission.id !== id || running.job.status !== 'running') {
       throw new Error('Cette demande de permission n’est plus en attente.');
     }
+    if (remember && (!allowed || !running.permission.sessionKey)) {
+      throw new Error('Cette demande ne peut pas être autorisée pour le traitement.');
+    }
     const pending = running.permission;
     delete running.permission;
     delete running.job.permission;
-    pending.resolve(allowed);
+    pending.resolve({ allowed, remember });
     return this.get(workItemId, kind)!;
   }
 
   private permission(job: CopilotJob, request: PermissionRequest, signal: AbortSignal): Promise<AttributedPermissionResult> {
     const running = this.jobs.get(`${job.kind}:${job.workItemId}`);
-    if (!running) throw new Error('Traitement Copilot introuvable.');
+    if (!running || running.job !== job || job.status !== 'running') throw new Error('Traitement Copilot introuvable ou terminé.');
     const task = (running.permissionQueue ?? Promise.resolve()).then(async () => {
       signal.throwIfAborted();
+      const approval = sessionApproval(request);
+      if (approval && running.sessionApprovals.has(approval.key)) {
+        job.log.push('Autorisation réutilisée pour cette lecture exacte pendant ce traitement.');
+        return createAttributedPermissionResult(
+          { kind: 'approve-once' },
+          { source: 'host_policy', responseCapability: 'interactive', surface: 'sdk', outcome: 'auto_approved' },
+        );
+      }
       const id = randomUUID();
-      const allowed = await new Promise<boolean>((resolve) => {
-        const abort = () => resolve(false);
-        running.permission = { id, resolve: (value) => { signal.removeEventListener('abort', abort); resolve(value); } };
-        job.permission = { id, details: JSON.stringify(request, null, 2) };
+      const decision = await new Promise<{ allowed: boolean; remember: boolean }>((resolve) => {
+        const abort = () => resolve({ allowed: false, remember: false });
+        running.permission = { id, sessionKey: approval?.key ?? null, resolve: (value) => { signal.removeEventListener('abort', abort); resolve(value); } };
+        job.permission = { id, details: redact(JSON.stringify(request, null, 2)), ...(approval ? { sessionScope: approval.scope } : {}) };
         job.progress = 'Copilot attend ton autorisation.';
         signal.addEventListener('abort', abort, { once: true });
         if (signal.aborted) abort();
@@ -394,8 +497,9 @@ export class CopilotService {
       delete running.permission;
       delete job.permission;
       signal.throwIfAborted();
+      if (decision.remember && approval) running.sessionApprovals.add(approval.key);
       return createAttributedPermissionResult(
-        allowed ? { kind: 'approve-once' } : { kind: 'reject', feedback: 'Action refusée par le développeur.' },
+        decision.allowed ? { kind: 'approve-once' } : { kind: 'reject', feedback: 'Action refusée par le développeur.' },
         { source: 'human_response', responseCapability: 'interactive', surface: 'sdk', outcome: 'prompted_user' },
       );
     });
@@ -405,8 +509,11 @@ export class CopilotService {
 
   start(
     workItemId: number, loadContext: () => Promise<AnalysisContext>, kind: CopilotJobKind = 'estimation',
-    loadVerificationSetup?: () => Promise<VerificationSetup>,
+    loadVerificationSetup?: () => Promise<VerificationSetup>, deployment?: DeploymentContext,
   ): CopilotJob {
+    if ((kind === 'deploiement' || kind === 'deploiement-pr') && !deployment) {
+      throw new Error('L’environnement de déploiement est requis.');
+    }
     if (this.stopped) throw new Error('Le service Copilot est arrêté.');
     if (this.loginRequest || this.loginAttempt?.flow?.status === 'waiting') {
       throw new Error('Termine la connexion GitHub avant de lancer Copilot.');
@@ -420,9 +527,11 @@ export class CopilotService {
     const job: CopilotJob = {
       id: randomUUID(), workItemId, kind, status: 'running', createdAt: new Date().toISOString(),
       output: '', html: '', log: [`Préparation du skill ${SKILL_NAMES[kind]}…`],
+      ...(deployment ? { environment: deployment.environment } : {}),
+      ...(deployment?.accountKey ? { deploymentAccountKey: deployment.accountKey } : {}),
     };
     const controller = new AbortController();
-    const running: RunningJob = { job, controller, done: Promise.resolve() };
+    const running: RunningJob = { job, controller, done: Promise.resolve(), sessionApprovals: new Set() };
     this.jobs.delete(key);
     this.jobs.set(key, running);
     while (this.jobs.size > MAX_JOBS) {
@@ -430,7 +539,7 @@ export class CopilotService {
       if (!oldest) break;
       this.jobs.delete(oldest[0]);
     }
-    running.done = this.run(job, loadContext, controller.signal, loadVerificationSetup);
+    running.done = this.run(job, loadContext, controller.signal, loadVerificationSetup, deployment);
     return this.get(workItemId, kind)!;
   }
 
@@ -604,9 +713,11 @@ export class CopilotService {
 
   private async run(
     job: CopilotJob, loadContext: () => Promise<AnalysisContext>, signal: AbortSignal,
-    loadVerificationSetup?: () => Promise<VerificationSetup>,
+    loadVerificationSetup?: () => Promise<VerificationSetup>, deployment?: DeploymentContext,
   ): Promise<void> {
     const kind = job.kind;
+    const isDeployment = kind === 'deploiement' || kind === 'deploiement-pr';
+    const isVerification = kind === 'verification' || isDeployment;
     const skillName = SKILL_NAMES[kind];
     const timeoutMs = VERIFICATION_TIMEOUT;
     let outcome: CopilotJob['status'] = 'running';
@@ -615,6 +726,7 @@ export class CopilotService {
     let directory: string | undefined;
     let cleanupDirectory: string | undefined;
     let toolExecutions = 0;
+    const calledTools = new Set<string>();
     const timeout = AbortSignal.timeout(timeoutMs);
     const combined = AbortSignal.any([signal, timeout]);
     let rejectAbort: ((reason: unknown) => void) | undefined;
@@ -648,16 +760,19 @@ export class CopilotService {
       const analysis = await loadContext();
       const context = copilotContext(analysis);
       const currentTitle = analysis.sources.find((source) => source.id === job.workItemId)?.title ?? '';
-      const specialized = await workloadSkill(currentTitle);
+      const specialized = isDeployment ? null : await workloadSkill(currentTitle);
       job.log.push(specialized
         ? `Type suggéré d’après le titre ; consignes ${specialized.name} chargées. À confirmer avec le contexte et le code.`
         : 'Type technique non déterminé ou ambigu : consignes générales uniquement.');
       combined.throwIfAborted();
       directory = FOND_WORKSPACE_ROOT;
-      job.log.push(`Outils demandés pour cette session : ${VERIFICATION_TOOLS.join(', ')}`);
+      job.log.push(`Outils demandés pour cette session : ${VERIFICATION_TOOLS.join(', ')}${isDeployment ? ', lecture Azure DevOps' : ''}`);
       session = await client.createSession({
         ...sessionOptions(directory),
-        tools: { availableTools: new ToolSet().addBuiltIn('*'), manageScheduleEnabled: false },
+        tools: isDeployment
+          ? { availableTools: new ToolSet().addCustom('*').addBuiltIn('*'),
+            definitions: [deploymentEvidenceTool(combined), activeFunctionDeploymentTool(setup.azure, combined)], manageScheduleEnabled: false }
+          : { availableTools: new ToolSet().addBuiltIn('*'), manageScheduleEnabled: false },
         permissions: {
           mode: 'manual',
           onRequest: (request) => this.permission(job, request, combined),
@@ -676,21 +791,24 @@ export class CopilotService {
       job.progress = 'Copilot analyse le contexte ; aucun appel d’outil lancé pour le moment.';
       session.on('tool.execution_start', (event) => {
         toolExecutions++;
+        calledTools.add(event.data.toolName);
         const activity: Record<string, string> = {
           view: 'lecture d’un fichier', grep: 'recherche dans les fichiers', glob: 'recherche de fichiers',
+          read_azure_deployment_evidence: 'lecture de métadonnées Azure DevOps',
+          read_active_function_deployment: 'lecture du déploiement Azure actif',
           powershell: 'commande PowerShell', bash: 'commande shell',
         };
         job.progress = `Dernier appel : ${activity[event.data.toolName] ?? 'outil de lecture'} · ${toolExecutions} appel${toolExecutions > 1 ? 's' : ''} lancé${toolExecutions > 1 ? 's' : ''}.`;
       });
       session.on('assistant.message_delta', (event) => {
-        job.output += event.data.deltaContent;
+        if (!isDeployment) job.output += event.data.deltaContent;
       });
       const cancelled = new Promise<never>((_resolve, reject) => { rejectAbort = reject; });
       const activeSession = session;
       const send = async (prompt: string) => {
         const response = await Promise.race([activeSession.sendAndWait({
           prompt,
-          responseSchema: kind === 'validation' ? REVIEW_RESPONSE_SCHEMA : kind === 'verification' ? VERIFICATION_RESPONSE_SCHEMA : ESTIMATE_RESPONSE_SCHEMA,
+          responseSchema: kind === 'validation' ? REVIEW_RESPONSE_SCHEMA : isDeployment ? DEPLOYMENT_RESPONSE_SCHEMA : isVerification ? VERIFICATION_RESPONSE_SCHEMA : ESTIMATE_RESPONSE_SCHEMA,
         }, timeoutMs), cancelled]);
         combined.throwIfAborted();
         if (job.error) throw new Error(job.error);
@@ -701,7 +819,9 @@ export class CopilotService {
         }
         return output;
       };
-      const initialPrompt =
+      const initialPrompt = isDeployment
+        ? `Vérifie le déploiement en appliquant le skill ${skillName}. Sujet et environnement sélectionnés : ${JSON.stringify(deployment, (key, value: unknown) => key === 'accountKey' ? undefined : value)}. Contexte documentaire JSON :\n${context}\n\nMoyens fournis par le hub :\n${verificationBrief(analysis, setup, deployment?.subject, deployment)}\n\nIdentifie les preuves de la modification, du build, de l'artefact, du CD et si possible de l'exécution effective. N'invente aucune preuve.`
+        :
         `${PROMPT_ACTIONS[kind]} pour la tâche #${job.workItemId} en appliquant le skill ${skillName}. Voici le contexte documentaire JSON :\n${context}`
           + `\n\nPréparation fournie par le hub (données fiables, issues du hub et non du document) :\n${verificationBrief(analysis, setup)}\n\nCommence par les champs de la tâche courante #${job.workItemId} et limite cette passe au travail qu’elle demande et à ses dépendances nécessaires. Ne traite pas les tâches liées comme du travail à réaliser par défaut. Si la demande est insuffisante ou ambiguë, signale-le au lieu de deviner. Identifie les dépôts concernés, lis le code et la configuration pertinents et tente les vérifications en lecture utiles à ce périmètre. Cite les preuves et indique explicitement les accès ou vérifications impossibles.`;
       const parseWithCorrection = async <T>(parse: (value: string) => T, correction: string): Promise<T> => {
@@ -727,7 +847,31 @@ export class CopilotService {
         'Ta réponse précédente est invalide. Fournis à nouveau l’objet JSON complet demandé : summary et limitations doivent être des textes non vides, et chaque remarque des listes doit être un texte non vide. Conserve uniquement les constats et sources étayés ; indique les vérifications impossibles.') : undefined;
       const estimate = kind === 'estimation' ? await parseWithCorrection(parseCopilotEstimate,
         'Ta réponse précédente est invalide. Fournis un objet JSON complet selon le schéma demandé, avec des explications non vides dans details. Estime uniquement le travail demandé par la tâche courante et ses dépendances nécessaires ; les tâches liées et le wiki sont du contexte. Si une fourchette indicative est possible, fournis les trois étapes et leurs bornes cohérentes. Sinon, indique canEstimate:false, steps:[] et explique précisément ce qui manque et les questions à clarifier, sans inventer d’heures.') : undefined;
-      if (kind === 'verification') output = await send(initialPrompt);
+      if (isVerification) {
+        output = await send(initialPrompt);
+        if (isDeployment && setup.azure.connected && !calledTools.has('read_active_function_deployment')) {
+          job.log.push('Recherche complémentaire de la ressource et du déploiement actif.');
+          job.progress = 'Copilot vérifie si le déploiement actif est accessible…';
+          output = await send('Avant de conclure, détermine si la cible est une Azure Function. Si un clone local est indiqué, vérifie son remote et lis la configuration de déploiement pour identifier le groupe, la Function App et le slot exacts de l’environnement demandé. Si la cible est établie, utilise read_active_function_deployment ; sinon explique précisément pourquoi elle ne peut pas être identifiée. Ne devine aucun nom et ne modifie rien. Fournis ensuite à nouveau le résultat JSON complet en conservant toutes les preuves déjà recueillies.');
+        }
+      }
+      let deploymentResult: ReturnType<typeof parseDeploymentVerification> | null = null;
+      if (isDeployment) {
+        try { deploymentResult = parseDeploymentVerification(output); }
+        catch (error) {
+          if (!(error instanceof DeploymentVerificationResponseError)) throw error;
+          job.log.push(`${error.message} Une correction est demandée à Copilot.`);
+          job.progress = 'La réponse de déploiement était invalide ; Copilot la corrige…';
+          const corrected = await send('Ta réponse précédente est invalide. Fournis uniquement l’objet JSON complet demandé : summary et limitations sont des textes non vides ; confirmed, denied et untestable sont des listes de textes non vides, pas des objets ; verdict vaut deployed, not_deployed ou unknown. deploymentEvidence contient change, build, deployment et active ; chacun contient status (confirmed, unknown ou contradicted) et details (texte non vide avec preuve ou limite). Conserve les preuves et limites déjà observées sans inventer de vérification.');
+          try { deploymentResult = parseDeploymentVerification(corrected); }
+          catch (retryError) {
+            if (retryError instanceof DeploymentVerificationResponseError) {
+              throw new DeploymentVerificationResponseError(`${retryError.message} La correction automatique a échoué ; réessaie.`, { cause: retryError });
+            }
+            throw retryError;
+          }
+        }
+      }
       job.log.push(`${toolExecutions} appel${toolExecutions > 1 ? 's' : ''} d’outil lancé${toolExecutions > 1 ? 's' : ''}.`);
       const noToolWarning = toolExecutions === 0
         ? '\n\n**Documents fournis par le hub ; aucun outil appelé par Copilot pour cette étape. Les dépôts et accès n’ont pas été vérifiés ici.**'
@@ -743,8 +887,8 @@ export class CopilotService {
           gapCount: review.gaps.length, bugCount: null, detailsHtml: await marked.parse(details),
         };
         job.output = `## Synthèse\n\n${job.review.summary}\n\n| Catégorie | Nombre |\n| --- | --- |\n| Incohérences | ${job.review.inconsistencyCount} |\n| Trous et cas manquants | ${job.review.gapCount} |\n\n${details}`;
-      } else if (kind === 'verification') {
-        const parsed = parseCopilotVerification(output);
+      } else if (isVerification) {
+        const parsed = deploymentResult ?? parseCopilotVerification(output);
         const verification = toolExecutions === 0 ? {
           ...parsed,
           summary: 'Aucune vérification réelle exécutée.',
@@ -755,12 +899,32 @@ export class CopilotService {
         const findings = (items: string[]) => items.length
           ? items.map((item, index) => `### Point ${index + 1}\n\n${redact(item)}`).join('\n\n')
           : 'Aucun élément dans cette catégorie.';
-        const details = `## Confirmés\n\n${findings(verification.confirmed)}\n\n## Infirmés\n\n${findings(verification.denied)}\n\n## Non testables\n\n${findings(verification.untestable)}\n\n## Limites de la vérification\n\n${redact(verification.limitations)}${noToolWarning}`;
+        const evidence = deploymentResult && toolExecutions > 0
+          ? '\n\n## Preuves du déploiement\n\n' + ([
+            ['Modification', deploymentResult.deploymentEvidence.change],
+            ['Build', deploymentResult.deploymentEvidence.build],
+            ['Déploiement', deploymentResult.deploymentEvidence.deployment],
+            ['Déploiement actif', deploymentResult.deploymentEvidence.active],
+          ] as const).map(([label, item]) => {
+            const status = { confirmed: 'Confirmé', unknown: 'À confirmer', contradicted: 'Contradictoire' }[item.status];
+            return `### ${label}\n\n**${label} — ${status} :** ${redact(item.details)}`;
+          }).join('\n\n') : '';
+        const details = `## Confirmés\n\n${findings(verification.confirmed)}\n\n## Infirmés\n\n${findings(verification.denied)}\n\n## Non testables\n\n${findings(verification.untestable)}${evidence}\n\n## Limites de la vérification\n\n${redact(verification.limitations)}${noToolWarning}`;
         job.verification = {
           summary: redact(verification.summary), confirmedCount: verification.confirmed.length,
           deniedCount: verification.denied.length, untestableCount: verification.untestable.length,
           detailsHtml: await marked.parse(details),
         };
+        if (deploymentResult) {
+          job.deploymentVerdict = toolExecutions === 0
+            || (deploymentResult.verdict === 'deployed' && (!parsed.confirmed.length
+              || Object.values(deploymentResult.deploymentEvidence).some((item) => item.status !== 'confirmed')))
+            || (deploymentResult.verdict === 'not_deployed' && (!parsed.denied.length || parsed.untestable.length))
+            ? 'unknown' : deploymentResult.verdict;
+          if (toolExecutions > 0 && deploymentResult.verdict === 'deployed' && job.deploymentVerdict === 'unknown') {
+            job.verification.summary = `Déploiement à confirmer : au moins une preuve essentielle manque ou est contradictoire. ${job.verification.summary}`;
+          }
+        }
         job.output = `## Synthèse\n\n${job.verification.summary}\n\n| Catégorie | Nombre |\n| --- | --- |\n| Confirmés | ${job.verification.confirmedCount} |\n| Infirmés | ${job.verification.deniedCount} |\n| Non testables | ${job.verification.untestableCount} |\n\n${details}`;
       } else {
         if (!estimate) throw new Error('L’estimation n’a pas été validée.');
@@ -782,6 +946,7 @@ export class CopilotService {
       job.log.push(job.error);
     } finally {
       delete job.progress;
+      this.jobs.get(`${job.kind}:${job.workItemId}`)?.sessionApprovals.clear();
       rejectAbort = undefined;
       combined.removeEventListener('abort', abort);
       const errors = await cleanup(client, session, cleanupDirectory);

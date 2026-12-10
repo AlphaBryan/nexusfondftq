@@ -119,6 +119,138 @@ describe('Azure DevOps connections', () => {
     await expect(connection.connectPat('  ')).rejects.toThrow('invalide');
   });
 
+  it('connecte le profil isolé au tenant de l’organisation et le réutilise après redémarrage', async () => {
+    let saved: string | null = null;
+    const store = () => ({
+      getPassword: async () => saved,
+      setPassword: async (value: string) => { saved = value; },
+    });
+    const tenant = '22222222-2222-4222-8222-222222222222';
+    const login = vi.fn(async (_tenant: string) => {});
+    const cli = vi.fn(async (_tenant?: string) => 'Bearer cli-token');
+    const validate = vi.fn(async (_authorization: string) => {});
+    const connection = new AzureConnection(store, cli, validate, async () => tenant, login);
+    await connection.connectBrowser();
+    expect(login).toHaveBeenCalledWith(tenant, expect.any(AbortSignal));
+    expect(validate).toHaveBeenCalledWith('Bearer cli-token');
+    expect(JSON.parse(saved!)).toEqual({ method: 'cli', tenantId: tenant });
+    const restored = new AzureConnection(store, cli, validate);
+    expect(await restored.authorization()).toBe('Bearer cli-token');
+    expect(cli).toHaveBeenLastCalledWith(tenant);
+  });
+
+  it('ouvre la connexion pendant la fermeture des parcours, sans changer de compte avant leur fermeture', async () => {
+    let saved = JSON.stringify({ method: 'pat', token: 'ancien-pat' });
+    let finishClosing!: () => void;
+    const closing = new Promise<void>((resolve) => { finishClosing = resolve; });
+    const login = vi.fn(async (_tenant: string, _signal?: AbortSignal) => {});
+    const validate = vi.fn(async (_authorization: string) => {});
+    const connection = new AzureConnection(() => ({
+      getPassword: async () => saved, setPassword: async (value: string) => { saved = value; },
+    }), async () => 'Bearer cli-token', validate, async () => '22222222-2222-4222-8222-222222222222', login);
+    const attempt = connection.connectBrowser(() => closing);
+    await vi.waitFor(() => expect(validate).toHaveBeenCalledOnce());
+    expect(login).toHaveBeenCalledOnce();
+    expect(JSON.parse(saved).method).toBe('pat');
+    finishClosing();
+    await attempt;
+    expect(JSON.parse(saved).method).toBe('cli');
+  });
+
+  it('annule la connexion en cours si la fermeture des parcours échoue', async () => {
+    let saved = JSON.stringify({ method: 'pat', token: 'ancien-pat' });
+    let failClosing!: (error: Error) => void;
+    const closing = new Promise<void>((_resolve, reject) => { failClosing = reject; });
+    const login = vi.fn((_tenant: string, signal?: AbortSignal) => new Promise<void>((_resolve, reject) => {
+      signal!.addEventListener('abort', () => reject(new Error('Connexion annulée.')), { once: true });
+    }));
+    const connection = new AzureConnection(() => ({
+      getPassword: async () => saved, setPassword: async (value: string) => { saved = value; },
+    }), async () => 'Bearer cli-token', async () => {}, async () => '22222222-2222-4222-8222-222222222222', login);
+    const attempt = connection.connectBrowser(() => closing);
+    await vi.waitFor(() => expect(login).toHaveBeenCalledOnce());
+    failClosing(new Error('Fermeture impossible'));
+    await expect(attempt).rejects.toThrow('Fermeture impossible');
+    expect(JSON.parse(saved).method).toBe('pat');
+  });
+
+  it('ne remplace pas la connexion enregistrée si la connexion Microsoft échoue', async () => {
+    const { store, validate, cli } = setup();
+    await store.setPassword(JSON.stringify({ method: 'pat', token: 'ancien-pat' }));
+    const connection = new AzureConnection(() => store, cli, validate, async () => '22222222-2222-4222-8222-222222222222',
+      async () => { throw new Error('Connexion refusée'); });
+    await expect(connection.connectBrowser()).rejects.toThrow('Connexion refusée');
+    expect(await connection.method()).toBe('pat');
+    expect(await connection.authorization()).toBe(`Basic ${Buffer.from(':ancien-pat').toString('base64')}`);
+  });
+
+  it('ne confirme pas la connexion Microsoft si Azure DevOps refuse le compte', async () => {
+    const { store, cli } = setup();
+    await store.setPassword(JSON.stringify({ method: 'pat', token: 'ancien-pat' }));
+    const connection = new AzureConnection(() => store, cli, async () => { throw new Error('HTTP 401'); },
+      async () => '22222222-2222-4222-8222-222222222222', async () => {});
+    await expect(connection.connectBrowser()).rejects.toThrow('HTTP 401');
+    expect(await connection.method()).toBe('pat');
+  });
+
+  it('demande le jeton du bon tenant dans le profil CLI du hub', async () => {
+    runCli.mockResolvedValueOnce({ stdout: JSON.stringify({ accessToken: 'test-cli-token' }) });
+    const tenant = '22222222-2222-4222-8222-222222222222';
+    const connection = new AzureConnection(() => ({
+      getPassword: async () => JSON.stringify({ method: 'cli', tenantId: tenant }), setPassword: async () => {},
+    }));
+    expect(await connection.authorization()).toBe('Bearer test-cli-token');
+    expect(runCli).toHaveBeenCalledWith('az', expect.arrayContaining(['--tenant', tenant]), expect.objectContaining({
+      env: expect.objectContaining({ AZURE_CONFIG_DIR: expect.stringMatching(/azure-devops[\\/]cli$/) }),
+    }));
+    runCli.mockClear();
+  });
+
+  it('détecte le tenant et lance Azure CLI dans un profil dédié sans renvoyer le jeton', async () => {
+    const tenant = '22222222-2222-4222-8222-222222222222';
+    const request = vi.fn(async () => new Response(null, {
+      status: 401, headers: { 'WWW-Authenticate': `Bearer authorization_uri=https://login.microsoftonline.com/${tenant}` },
+    }));
+    vi.stubGlobal('fetch', request);
+    runCli.mockReset();
+    runCli.mockResolvedValueOnce({ stdout: '[]' });
+    runCli.mockResolvedValueOnce({ stdout: JSON.stringify({ accessToken: 'jeton-fictif' }) });
+    let saved: string | null = null;
+    try {
+      const validate = vi.fn(async (_authorization: string) => {});
+      const connection = new AzureConnection(() => ({
+        getPassword: async () => saved,
+        setPassword: async (value: string) => { saved = value; },
+      }), undefined, validate);
+      await connection.connectBrowser();
+      expect(request).toHaveBeenCalledWith(expect.stringContaining('/_apis/connectionData'), expect.objectContaining({
+        headers: expect.objectContaining({ 'X-TFS-FedAuthRedirect': 'Suppress' }),
+      }));
+      expect(runCli).toHaveBeenCalledWith('az', ['login', '--tenant', tenant, '--allow-no-subscriptions', '--output', 'json'],
+        expect.objectContaining({ env: expect.objectContaining({ AZURE_CONFIG_DIR: expect.stringMatching(/azure-devops[\\/]cli$/) }), stdin: 'ignore' }));
+      expect(validate).toHaveBeenCalledWith('Bearer jeton-fictif');
+      expect(saved).not.toContain('jeton-fictif');
+    } finally {
+      vi.unstubAllGlobals();
+      runCli.mockReset();
+    }
+  });
+
+  it('déconnecte uniquement le profil CLI dédié lorsque la connexion Microsoft est active', async () => {
+    runCli.mockResolvedValueOnce({ stdout: '' });
+    let saved = JSON.stringify({ method: 'cli', tenantId: '22222222-2222-4222-8222-222222222222' });
+    const connection = new AzureConnection(() => ({
+      getPassword: async () => saved,
+      setPassword: async (value: string) => { saved = value; },
+    }));
+    await connection.disconnect();
+    expect(runCli).toHaveBeenCalledWith('az', ['logout'], expect.objectContaining({
+      env: expect.objectContaining({ AZURE_CONFIG_DIR: expect.stringMatching(/azure-devops[\\/]cli$/) }),
+    }));
+    expect(JSON.parse(saved)).toEqual({ method: 'none' });
+    runCli.mockClear();
+  });
+
   it('supprime le PAT lors de la déconnexion ou du passage à CLI', async () => {
     const { connection, store } = setup();
     await connection.connectPat('test-pat');
@@ -147,5 +279,25 @@ describe('Azure DevOps connections', () => {
       headers: { 'Content-Type': 'text/html' },
     });
     await expect(validateAzureAuthorization('Basic test', request)).rejects.toThrow('réponse inattendue');
+  });
+
+  it('indique comment reconnecter Azure CLI au tenant demandé par Azure DevOps après un 401', async () => {
+    const request: typeof fetch = async () => new Response(null, {
+      status: 401,
+      headers: { 'WWW-Authenticate': 'Bearer authorization_uri=https://login.microsoftonline.com/11111111-2222-3333-4444-555555555555, Basic realm="https://dev.azure.com/"' },
+    });
+    await expect(validateAzureAuthorization('Bearer token-secret', request)).rejects.toThrow(
+      'az login --tenant 11111111-2222-3333-4444-555555555555 --allow-no-subscriptions',
+    );
+    await expect(validateAzureAuthorization('Basic pat-secret', request)).rejects.toThrow('Connexion Azure DevOps refusée (HTTP 401).');
+  });
+
+  it('ne reprend pas une autorité non Microsoft dans la commande de reconnexion', async () => {
+    const request: typeof fetch = async () => new Response(null, {
+      status: 401,
+      headers: { 'WWW-Authenticate': 'Bearer authorization_uri="https://attacker.example/11111111-2222-3333-4444-555555555555"' },
+    });
+    await expect(validateAzureAuthorization('Bearer token-secret', request)).rejects.toThrow('az login --allow-no-subscriptions');
+    await expect(validateAzureAuthorization('Bearer token-secret', request)).rejects.not.toThrow('--tenant');
   });
 });

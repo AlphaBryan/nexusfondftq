@@ -48,9 +48,11 @@ vi.mock('@microsoft/copilot-sdk', () => ({
   },
   RuntimeConnection: { forSpawnedStdio: (options: object) => ({ kind: 'spawned-stdio', ...options }) },
   createAttributedPermissionResult: (result: object, decisionContext: object) => ({ kind: 'attributed', result, decisionContext }),
+  defineTool: (name: string, config: object) => ({ name, ...config }),
   ToolSet: class {
     private readonly names: string[] = [];
     addBuiltIn(name: string | readonly string[]) { this.names.push(...(typeof name === 'string' ? [name] : name)); return this; }
+    addCustom(name: string | readonly string[]) { this.names.push(...(typeof name === 'string' ? [name] : name)); return this; }
     toArray() { return [...this.names]; }
   },
 }));
@@ -84,6 +86,13 @@ const estimateOutput = JSON.stringify({
   ],
   details: '## Hypothèses\n\nContexte fictif uniquement. Estimation à valider par le développeur.',
 });
+
+const deploymentEvidence = {
+  change: { status: 'confirmed', details: 'Commit de fusion 80cc8c7.' },
+  build: { status: 'confirmed', details: 'Build 1139381 construit avec ce commit.' },
+  deployment: { status: 'confirmed', details: 'Étape TI MIG réussie pour le build 1139381.' },
+  active: { status: 'confirmed', details: 'Déploiement actif lié au build 1139381 et au commit 80cc8c7.' },
+} as const;
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -311,6 +320,106 @@ describe('Copilot', () => {
     expect(service.get(42)?.estimate?.detailsHtml).toContain('aucun outil appelé par Copilot pour cette étape');
   });
 
+  it('réutilise uniquement la lecture exacte approuvée pendant le traitement courant', async () => {
+    const output = deferred<Awaited<ReturnType<typeof sdk.session.sendAndWait>>>();
+    sdk.session.sendAndWait.mockReturnValueOnce(output.promise);
+    service.start(42, async () => context);
+    await vi.waitFor(() => expect(sdk.createSession).toHaveBeenCalledOnce());
+    const ask = sdk.createSession.mock.calls[0]![0].permissions!.onRequest!;
+    const path = join(cacheDirectory, 'document.txt');
+    const request = { kind: 'read' as const, path, resolvedPath: path, intention: 'Lire' };
+    const first = ask(request, { sessionId: 'test' });
+    await vi.waitFor(() => expect(service.get(42)?.permission?.sessionScope).toBe('read'));
+    service.answerPermission(42, 'estimation', service.get(42)!.permission!.id, true, true);
+    await expect(first).resolves.toMatchObject({ result: { kind: 'approve-once' }, decisionContext: { source: 'human_response' } });
+    await expect(ask(request, { sessionId: 'test' })).resolves.toMatchObject({
+      result: { kind: 'approve-once' }, decisionContext: { source: 'host_policy', outcome: 'auto_approved' },
+    });
+    const different = ask({ ...request, path: join(cacheDirectory, 'autre.txt') }, { sessionId: 'test' });
+    await vi.waitFor(() => expect(service.get(42)?.permission).toBeDefined());
+    service.answerPermission(42, 'estimation', service.get(42)!.permission!.id, false);
+    await expect(different).resolves.toMatchObject({ result: { kind: 'reject' } });
+    output.resolve({ data: { content: estimateOutput } });
+    await vi.waitFor(() => expect(service.get(42)?.finishedAt).toBeDefined());
+    expect(() => ask(request, { sessionId: 'test' })).toThrow('terminé');
+
+    const nextOutput = deferred<Awaited<ReturnType<typeof sdk.session.sendAndWait>>>();
+    sdk.session.sendAndWait.mockReturnValueOnce(nextOutput.promise);
+    service.start(42, async () => context);
+    await vi.waitFor(() => expect(sdk.createSession).toHaveBeenCalledTimes(2));
+    const nextAsk = sdk.createSession.mock.calls[1]![0].permissions!.onRequest!;
+    const next = nextAsk(request, { sessionId: 'test' });
+    await vi.waitFor(() => expect(service.get(42)?.permission?.sessionScope).toBe('read'));
+    service.answerPermission(42, 'estimation', service.get(42)!.permission!.id, false);
+    await expect(next).resolves.toMatchObject({ result: { kind: 'reject' } });
+    nextOutput.resolve({ data: { content: estimateOutput } });
+  });
+
+  it('réutilise une commande de lecture claire uniquement dans le même dossier et refuse les cas ambigus', async () => {
+    const output = deferred<Awaited<ReturnType<typeof sdk.session.sendAndWait>>>();
+    sdk.session.sendAndWait.mockReturnValueOnce(output.promise);
+    service.start(42, async () => context);
+    await vi.waitFor(() => expect(sdk.createSession).toHaveBeenCalledOnce());
+    const ask = sdk.createSession.mock.calls[0]![0].permissions!.onRequest!;
+    const shell = {
+      kind: 'shell' as const, shellType: 'powershell', fullCommandText: 'git status --short', intention: 'Lire',
+      hasParseErrors: false, canOfferSessionApproval: true, hasWriteFileRedirection: false, possiblePaths: [], possibleUrls: [],
+      commands: [{ identifier: 'git status', readOnly: true }],
+      commandSegments: [{ identifier: 'git status', fullCommandText: 'git status --short', staticTokens: ['git', 'status', '--short'],
+        hasUnboundExecutableContent: false, workingDirectory: cacheDirectory }],
+    };
+    const first = ask(shell, { sessionId: 'test' });
+    await vi.waitFor(() => expect(service.get(42)?.permission?.sessionScope).toBe('command'));
+    service.answerPermission(42, 'estimation', service.get(42)!.permission!.id, true, true);
+    await first;
+    await expect(ask(shell, { sessionId: 'test' })).resolves.toMatchObject({ decisionContext: { source: 'host_policy' } });
+    const otherShell = { ...shell, commandSegments: [{ ...shell.commandSegments[0]!, workingDirectory: join(cacheDirectory, 'autre') }] };
+    const otherDirectory = ask(otherShell, { sessionId: 'test' });
+    await vi.waitFor(() => expect(service.get(42)?.permission?.sessionScope).toBe('command'));
+    service.answerPermission(42, 'estimation', service.get(42)!.permission!.id, false);
+    await otherDirectory;
+    for (const unsafe of [
+      { ...shell, hasParseErrors: true }, { ...shell, managedApprovalRequired: true },
+      { ...shell, requestSandboxBypass: true }, { ...shell, hasWriteFileRedirection: true },
+      { ...shell, commandSegments: [{ ...shell.commandSegments[0]!, hasUnboundExecutableContent: true }] },
+    ]) {
+      const request = ask(unsafe, { sessionId: 'test' });
+      await vi.waitFor(() => expect(service.get(42)?.permission).toBeDefined());
+      const permission = service.get(42)!.permission!;
+      expect(permission.sessionScope).toBeUndefined();
+      expect(() => service.answerPermission(42, 'estimation', permission.id, true, true)).toThrow('ne peut pas');
+      service.answerPermission(42, 'estimation', permission.id, false);
+      await expect(request).resolves.toMatchObject({ result: { kind: 'reject' } });
+    }
+    output.resolve({ data: { content: estimateOutput } });
+  });
+
+  it('ne réutilise pas une autorisation après annulation du traitement', async () => {
+    const output = deferred<Awaited<ReturnType<typeof sdk.session.sendAndWait>>>();
+    sdk.session.sendAndWait.mockReturnValueOnce(output.promise);
+    service.start(42, async () => context);
+    await vi.waitFor(() => expect(sdk.createSession).toHaveBeenCalledOnce());
+    const ask = sdk.createSession.mock.calls[0]![0].permissions!.onRequest!;
+    const request = { kind: 'read' as const, path: join(cacheDirectory, 'document.txt'), intention: 'Lire' };
+    const first = ask(request, { sessionId: 'test' });
+    await vi.waitFor(() => expect(service.get(42)?.permission?.sessionScope).toBe('read'));
+    service.answerPermission(42, 'estimation', service.get(42)!.permission!.id, true, true);
+    await first;
+    expect(await service.cancel(42)).toMatchObject({ status: 'cancelled' });
+    expect(() => ask(request, { sessionId: 'test' })).toThrow('terminé');
+
+    const nextOutput = deferred<Awaited<ReturnType<typeof sdk.session.sendAndWait>>>();
+    sdk.session.sendAndWait.mockReturnValueOnce(nextOutput.promise);
+    service.start(42, async () => context);
+    await vi.waitFor(() => expect(sdk.createSession).toHaveBeenCalledTimes(2));
+    const nextAsk = sdk.createSession.mock.calls[1]![0].permissions!.onRequest!;
+    const next = nextAsk(request, { sessionId: 'test' });
+    await vi.waitFor(() => expect(service.get(42)?.permission?.sessionScope).toBe('read'));
+    service.answerPermission(42, 'estimation', service.get(42)!.permission!.id, false);
+    await expect(next).resolves.toMatchObject({ result: { kind: 'reject' } });
+    nextOutput.resolve({ data: { content: estimateOutput } });
+  });
+
   it('transmet la demande d’ajustement et le wiki séparément avec les consignes de périmètre', async () => {
     const adjustment: AnalysisContext = {
       ...context,
@@ -345,6 +454,19 @@ describe('Copilot', () => {
     expect(brief.scope.instruction).toContain('Les tâches liées, wikis et surlignages sont du contexte');
   });
 
+  it('indique le clone local possible pour une PR sans garantir son identité', () => {
+    const setup = { repositories: null, azure: { connected: false as const, reason: 'Non connecté' } };
+    const brief = JSON.parse(verificationBrief(context, setup, 'pullrequest',
+      { subject: 'pullrequest', environment: 'TI MIG', project: 'Projet', repository: 'repo-test' }));
+    expect(brief.repositories.pullRequestRepository).toMatchObject({
+      name: 'repo-test', project: 'Projet', localPath: join(FOND_WORKSPACE_ROOT, 'repo-test'),
+      note: expect.stringContaining('vérifie le remote'),
+    });
+    const invalid = JSON.parse(verificationBrief(context, setup, 'pullrequest',
+      { subject: 'pullrequest', environment: 'TI', repository: '..\\ailleurs' }));
+    expect(invalid.repositories.pullRequestRepository).toBeUndefined();
+  });
+
   it.each(['estimation', 'validation', 'verification'] as const)('cadre le volet %s sur la tâche courante et ses dépendances', async (kind) => {
     const outputs = {
       estimation: estimateOutput,
@@ -359,6 +481,143 @@ describe('Copilot', () => {
     expect(prompt).toContain('limite cette passe au travail qu’elle demande et à ses dépendances nécessaires');
     expect(prompt).toContain('Ne traite pas les tâches liées comme du travail à réaliser par défaut.');
     expect(prompt).toContain('Si la demande est insuffisante ou ambiguë');
+  });
+
+  it.each([
+    ['deploiement', 'workitem', 'TI MIG'],
+    ['deploiement-pr', 'pullrequest', 'TI'],
+  ] as const)('utilise le skill de déploiement et conserve la cible pour %s', async (kind, subject, environment) => {
+    sdk.session.sendAndWait.mockResolvedValueOnce({ data: { content: JSON.stringify({
+      summary: 'Déploiement inconnu.', confirmed: ['Fait sans outil'], denied: [], untestable: [], limitations: 'Accès absent.', verdict: 'deployed', deploymentEvidence,
+    }) } });
+    service.start(42, async () => context, kind, undefined, { subject, environment });
+    await vi.waitFor(() => expect(service.get(42, kind)?.finishedAt).toBeDefined());
+    const job = service.get(42, kind)!;
+    expect(job).toMatchObject({
+      status: 'completed', environment, deploymentVerdict: 'unknown',
+      verification: { summary: 'Aucune vérification réelle exécutée.', confirmedCount: 0, untestableCount: 1 },
+    });
+
+    expect(sdk.createSession.mock.calls[0]![0].systemMessage).toMatchObject({
+      content: expect.stringContaining('# Vérification du déploiement'),
+    });
+    expect(sdk.createSession.mock.calls[0]![0].tools?.definitions).toEqual([
+      expect.objectContaining({ name: 'read_azure_deployment_evidence' }),
+      expect.objectContaining({ name: 'read_active_function_deployment' }),
+    ]);
+    expect(sdk.session.sendAndWait.mock.calls[0]![0].prompt).toContain(`"environment":"${environment}"`);
+    expect(sdk.session.sendAndWait.mock.calls[0]![0].prompt).toContain(`"subject":"${subject}"`);
+  });
+
+  it('demande une recherche complémentaire si Azure est connecté mais que le déploiement actif n’a pas été tenté', async () => {
+    const result = JSON.stringify({ summary: 'Cible à confirmer.', confirmed: [], denied: [], untestable: ['Cible inconnue.'],
+      limitations: 'Fonction non identifiée.', verdict: 'unknown', deploymentEvidence });
+    sdk.session.sendAndWait.mockResolvedValue({ data: { content: result } });
+    service.start(42, async () => context, 'deploiement-pr', async () => ({
+      repositories: null,
+      azure: { connected: true, env: { AZURE_CONFIG_DIR: 'demo' }, account: 'demo', subscriptionId: 'sub', subscriptionName: 'DEV' },
+    }), { subject: 'pullrequest', environment: 'TI', repository: 'repo' });
+    await vi.waitFor(() => expect(service.get(42, 'deploiement-pr')?.finishedAt).toBeDefined());
+    expect(sdk.session.sendAndWait).toHaveBeenCalledTimes(2);
+    expect(sdk.session.sendAndWait.mock.calls[1]![0].prompt).toContain('read_active_function_deployment');
+    expect(service.get(42, 'deploiement-pr')).toMatchObject({ status: 'completed', deploymentVerdict: 'unknown' });
+  });
+
+  it('demande une correction si la réponse de déploiement est mal structurée', async () => {
+    sdk.session.on.mockImplementation((type, handler) => {
+      if (type === 'tool.execution_start') handler({ data: { deltaContent: '', toolName: 'view' } });
+    });
+    sdk.session.sendAndWait
+      .mockResolvedValueOnce({ data: { content: JSON.stringify({ summary: 'Invalide', confirmed: [{ text: 'objet' }] }) } })
+      .mockResolvedValueOnce({ data: { content: JSON.stringify({
+        summary: 'Résultat corrigé', confirmed: ['Build observé'], denied: [], untestable: ['CD inconnu'],
+        limitations: 'CD non vérifié', verdict: 'unknown', deploymentEvidence,
+      }) } });
+    service.start(42, async () => context, 'deploiement-pr', undefined, { subject: 'pullrequest', environment: 'TI' });
+    await vi.waitFor(() => expect(service.get(42, 'deploiement-pr')?.finishedAt).toBeDefined());
+    expect(sdk.session.sendAndWait).toHaveBeenCalledTimes(2);
+    expect(service.get(42, 'deploiement-pr')).toMatchObject({
+      status: 'completed', deploymentVerdict: 'unknown', verification: { summary: 'Résultat corrigé' },
+    });
+  });
+
+  it('demande les preuves structurées si elles manquent dans la réponse', async () => {
+    sdk.session.on.mockImplementation((type, handler) => {
+      if (type === 'tool.execution_start') handler({ data: { deltaContent: '', toolName: 'view' } });
+    });
+    const result = {
+      summary: 'Déploiement annoncé.', confirmed: ['Build observé'], denied: [], untestable: [],
+      limitations: 'Limites documentées.', verdict: 'deployed',
+    };
+    sdk.session.sendAndWait
+      .mockResolvedValueOnce({ data: { content: JSON.stringify(result) } })
+      .mockResolvedValueOnce({ data: { content: JSON.stringify({ ...result, deploymentEvidence }) } });
+    service.start(42, async () => context, 'deploiement-pr', undefined, { subject: 'pullrequest', environment: 'TI' });
+    await vi.waitFor(() => expect(service.get(42, 'deploiement-pr')?.finishedAt).toBeDefined());
+    expect(sdk.session.sendAndWait).toHaveBeenCalledTimes(2);
+    expect(sdk.session.sendAndWait.mock.calls[1]![0].prompt).toContain('deploymentEvidence');
+    expect(service.get(42, 'deploiement-pr')?.deploymentVerdict).toBe('deployed');
+  });
+
+  it('signale une réponse de déploiement toujours invalide après correction', async () => {
+    sdk.session.sendAndWait.mockResolvedValue({ data: { content: '{}' } });
+    service.start(42, async () => context, 'deploiement-pr', undefined, { subject: 'pullrequest', environment: 'TI' });
+    await vi.waitFor(() => expect(service.get(42, 'deploiement-pr')?.finishedAt).toBeDefined());
+    expect(sdk.session.sendAndWait).toHaveBeenCalledTimes(2);
+    expect(service.get(42, 'deploiement-pr')).toMatchObject({
+      status: 'failed', error: expect.stringContaining('correction automatique a échoué'),
+    });
+  });
+
+  it.each([
+    { verdict: 'deployed', confirmed: ['Chaîne CI/CD vérifiée'], denied: [], untestable: ['Comportement non testé', 'Nom du ZIP non lu'], evidence: deploymentEvidence, expected: 'deployed' },
+    { verdict: 'deployed', confirmed: ['Chaîne CI/CD vérifiée'], denied: ['Test fonctionnel échoué'], untestable: [], evidence: deploymentEvidence, expected: 'deployed' },
+    { verdict: 'deployed', confirmed: ['Build confirmé'], denied: [], untestable: [], evidence: { ...deploymentEvidence, change: { status: 'unknown', details: 'Changement inconnu.' } }, expected: 'unknown' },
+    { verdict: 'deployed', confirmed: ['Changement confirmé'], denied: [], untestable: [], evidence: { ...deploymentEvidence, build: { status: 'unknown', details: 'Build inconnu.' } }, expected: 'unknown' },
+    { verdict: 'deployed', confirmed: ['Build confirmé'], denied: [], untestable: ['CD inaccessible'], evidence: { ...deploymentEvidence, deployment: { status: 'unknown', details: 'CD inaccessible.' } }, expected: 'unknown' },
+    { verdict: 'deployed', confirmed: ['Build confirmé'], denied: [], untestable: [], evidence: { ...deploymentEvidence, active: { status: 'contradicted', details: 'Un autre build est actif.' } }, expected: 'unknown' },
+    { verdict: 'deployed', confirmed: [], denied: [], untestable: [], evidence: deploymentEvidence, expected: 'unknown' },
+    { verdict: 'not_deployed', confirmed: [], denied: ['Version absente'], untestable: [], evidence: deploymentEvidence, expected: 'not_deployed' },
+    { verdict: 'not_deployed', confirmed: [], denied: [], untestable: ['Accès manquant'], evidence: deploymentEvidence, expected: 'unknown' },
+  ])('ne montre que les verdicts de déploiement étayés : $expected', async ({ verdict, confirmed, denied, untestable, evidence, expected }) => {
+    sdk.session.on.mockImplementation((type, handler) => {
+      if (type === 'tool.execution_start') handler({ data: { deltaContent: '', toolName: 'view' } });
+    });
+    sdk.session.sendAndWait.mockResolvedValueOnce({ data: { content: JSON.stringify({
+      summary: 'Résultat fictif', confirmed, denied, untestable, limitations: 'Limites documentées.', verdict, deploymentEvidence: evidence,
+    }) } });
+    service.start(42, async () => context, 'deploiement-pr', undefined, { subject: 'pullrequest', environment: 'TI', accountKey: 'compte-a' });
+    await vi.waitFor(() => expect(service.get(42, 'deploiement-pr')?.finishedAt).toBeDefined());
+    expect(service.get(42, 'deploiement-pr')?.deploymentVerdict).toBe(expected);
+    expect(service.get(42, 'deploiement-pr')?.verification?.detailsHtml).toContain(evidence.deployment.details);
+    if (verdict === 'deployed' && expected === 'unknown') {
+      expect(service.get(42, 'deploiement-pr')?.verification?.summary).toContain('Déploiement à confirmer');
+    }
+    const restarted = new CopilotService(undefined, { cacheDirectory });
+    await vi.waitFor(async () => expect((await restarted.getDeployment(42, 'deploiement-pr', 'compte-a'))?.deploymentVerdict).toBe(expected));
+    await restarted.hydrate();
+    expect(await restarted.getDeployment(42, 'deploiement-pr', 'compte-b')).toBeNull();
+    await restarted.stop();
+  });
+
+  it('conserve séparément les résultats de deux comptes pour une même PR', async () => {
+    sdk.session.on.mockImplementation((type, handler) => {
+      if (type === 'tool.execution_start') handler({ data: { deltaContent: '', toolName: 'view' } });
+    });
+    for (const [accountKey, verdict] of [['compte-a', 'deployed'], ['compte-b', 'not_deployed']] as const) {
+      sdk.session.sendAndWait.mockResolvedValueOnce({ data: { content: JSON.stringify({
+        summary: 'Résultat fictif', confirmed: verdict === 'deployed' ? ['Déploiement prouvé'] : [],
+        denied: verdict === 'not_deployed' ? ['Modification absente'] : [], untestable: [], limitations: 'Aucune.', verdict, deploymentEvidence,
+      }) } });
+      service.start(42, async () => context, 'deploiement-pr', undefined, { subject: 'pullrequest', environment: 'TI', accountKey });
+      await vi.waitFor(() => expect(service.get(42, 'deploiement-pr')?.deploymentVerdict).toBe(verdict));
+      await service.clear();
+    }
+    const restarted = new CopilotService(undefined, { cacheDirectory });
+    await restarted.hydrate();
+    expect((await restarted.getDeployment(42, 'deploiement-pr', 'compte-a'))?.deploymentVerdict).toBe('deployed');
+    expect((await restarted.getDeployment(42, 'deploiement-pr', 'compte-b'))?.deploymentVerdict).toBe('not_deployed');
+    await restarted.stop();
   });
 
   it.each([

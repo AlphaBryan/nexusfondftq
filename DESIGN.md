@@ -1,5 +1,5 @@
 ---
-name: Nexus-Fondftq
+name: Dragon Slayers Board
 description: Tableau de bord d'operations local pour Nexus Innovation / Fonds FTQ — vue Azure DevOps et actions Copilot CLI en un clic
 colors:
   ground: "#15171a"
@@ -70,13 +70,13 @@ components:
     backgroundColor: "{colors.status-new}"
 ---
 
-# Design System: Nexus-Fondftq
+# Design System: Dragon Slayers Board
 
 ## Overview
 
 **Creative North Star: "La Rangée" (The Strip Rack)**
 
-Nexus-Fondftq emprunte au rack de bandes de progression de vol des tours de contrôle aérien : chaque élément de travail est une bande dans un rack, et son état se lit à la couleur du taquet qui la tient — jamais à un badge décoratif posé dessus. Le système refuse l'arrangement par défaut des dashboards générés par IA (tuiles arrondies à icône-pastille, badges colorés flottants, un accent qui n'a aucun rapport avec les données) : ici, la couleur ne fait jamais de la décoration, elle porte toujours un sens — l'état d'un élément de travail, et rien d'autre.
+Dragon Slayers Board emprunte au rack de bandes de progression de vol des tours de contrôle aérien : chaque élément de travail est une bande dans un rack, et son état se lit à la couleur du taquet qui la tient — jamais à un badge décoratif posé dessus. Le système refuse l'arrangement par défaut des dashboards générés par IA (tuiles arrondies à icône-pastille, badges colorés flottants, un accent qui n'a aucun rapport avec les données) : ici, la couleur ne fait jamais de la décoration, elle porte toujours un sens — l'état d'un élément de travail, et rien d'autre.
 
 C'est un outil d'opérations, pas un produit de persuasion : densité et lisibilité priment sur l'expression. Surfaces plates sans ombre, chiffres réellement tabulaires, une seule famille de traits pour les icônes (dessinées à la main, jamais d'émoji). Le ton des composants est précis et sans décor — chaque élément gagne sa place par la fonction, jamais par l'ornement.
 

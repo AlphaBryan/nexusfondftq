@@ -107,7 +107,7 @@ async function runServer(cwd: string, shouldOpenBrowser: boolean, port = 6144): 
   });
   const url = `http://localhost:${port}/`;
 
-  console.log(`Nexus-Fondftq est demarre sur ${url} — Ctrl+C pour arreter.`);
+  console.log(`Dragon Slayers Board est demarre sur ${url} — Ctrl+C pour arreter.`);
   if (shouldOpenBrowser) {
     await open(url);
   }

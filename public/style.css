@@ -47,8 +47,7 @@
   --text-dim: #9b9fa6;
   --text-faint: #6c7076;
 
-  /* Reserve pour le SEUL sens des donnees (etat d'un element de travail) -
-     jamais pour une action generique, un focus ou un lien. */
+  /* Couleurs d'etat et de nouveautes, pas pour les actions ou les liens. */
   --amber: #e8a23c;
   --amber-ink: #3a2a10;
   --red: #d8604a;
@@ -166,6 +165,73 @@ p {
 .faint {
   color: var(--text-faint);
 }
+.help-page {
+  max-width: 860px;
+}
+.help-shortcut a,
+.help-feedback a {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.help-shortcut {
+  margin-bottom: 24px;
+}
+.help-topics {
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--raised);
+}
+.help-topic + .help-topic {
+  border-top: 1px solid var(--border-soft);
+}
+.help-topic summary {
+  padding: 14px 16px;
+  cursor: pointer;
+  font-weight: 600;
+}
+.help-feature-star {
+  display: inline-flex;
+  vertical-align: middle;
+  margin-left: 8px;
+  color: var(--amber);
+}
+.help-feature-new {
+  display: inline-block;
+  margin-left: 8px;
+  padding: 1px 5px;
+  border: 1px solid var(--red);
+  border-radius: 3px;
+  background: var(--raised-2);
+  color: var(--red);
+  font-size: var(--text-xs);
+  font-weight: 600;
+}
+.help-feature-new[hidden] {
+  display: none;
+}
+.help-topic ul {
+  margin: 0;
+  padding: 0 24px 16px 38px;
+  max-width: 76ch;
+}
+.help-topic li + li {
+  margin-top: 8px;
+}
+.help-feedback {
+  margin: 32px 0;
+  padding-top: 24px;
+  border-top: 1px solid var(--border);
+}
+.help-feedback .calendar-field {
+  margin: 12px 0;
+}
+.help-feedback-actions {
+  margin: 16px 0;
+}
+.help-feedback > textarea {
+  width: 100%;
+  margin-bottom: 16px;
+}
 .warn {
   color: var(--amber);
 }
@@ -174,6 +240,83 @@ p {
 }
 
 /* ---------- Shell ---------- */
+
+.startup-screen {
+  position: relative;
+  min-height: 100vh;
+  display: grid;
+  place-items: center;
+  padding: 32px 24px 88px;
+}
+.startup-content {
+  width: min(100%, 400px);
+  text-align: center;
+}
+.startup-content h1 {
+  font-size: var(--text-xl);
+}
+.startup-description {
+  margin: 8px 0 32px;
+  color: var(--text-dim);
+}
+.startup-status:not(.is-error) {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+}
+.startup-status.is-error {
+  color: var(--red);
+}
+.startup-progress {
+  height: 14px;
+  margin-top: 12px;
+  padding: 2px;
+  overflow: hidden;
+  border: 1px solid var(--blue);
+}
+.startup-progress span {
+  display: block;
+  width: 100%;
+  height: 100%;
+  background: repeating-linear-gradient(90deg, var(--blue) 0 3px, transparent 3px 8px);
+  animation: startup-progress 3s ease-in-out infinite;
+}
+.startup-content button {
+  margin-top: 24px;
+}
+.startup-content .startup-continue {
+  position: absolute;
+  bottom: 16px;
+  left: 50%;
+  transform: translateX(-50%);
+  max-width: calc(100% - 32px);
+  min-height: 44px;
+  margin: 0;
+  padding: 8px;
+  border: 0;
+  color: var(--text-dim);
+  background: transparent;
+  font-size: var(--text-xs);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.startup-content .startup-continue:hover {
+  color: var(--text);
+}
+@keyframes startup-progress {
+  from { clip-path: inset(0 100% 0 0); }
+  85%, to { clip-path: inset(0 0 0 0); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .startup-progress span {
+    animation: none;
+    clip-path: inset(0 50% 0 0);
+  }
+}
 
 .shell {
   display: flex;
@@ -259,6 +402,17 @@ p {
   justify-content: center;
   line-height: 1;
 }
+.help-nav-dot {
+  margin-left: auto;
+  width: 8px;
+  height: 8px;
+  flex: none;
+  border-radius: 50%;
+  background: var(--red);
+}
+.help-nav-dot[hidden] {
+  display: none;
+}
 .nav-badge[hidden],
 .work-item-unread[hidden] {
   display: none;
@@ -310,9 +464,12 @@ p {
 
 .tiles {
   display: grid;
-  grid-template-columns: repeat(5, minmax(0, 1fr));
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 12px;
   margin-bottom: 24px;
+}
+.tiles.work-item-tiles {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
 }
 .tile {
   background: var(--raised);
@@ -628,6 +785,12 @@ p {
   color: var(--text-dim);
   line-height: 1.6;
 }
+.verification-point-static > p {
+  margin: 0;
+  color: var(--text);
+  font-weight: 600;
+  line-height: 1.5;
+}
 .repository-match {
   display: flex;
   flex-direction: column;
@@ -855,8 +1018,6 @@ button.work-item-title-link {
   .analysis-sources { grid-column: auto; grid-row: auto; }
 }
 @media (max-width: 1100px) {
-  .work-items-overview .rack-head .c-project,
-  .work-items-overview .work-item-row .c-project,
   .work-items-overview .rack-head .c-when,
   .work-items-overview .work-item-row .c-when {
     display: none;
@@ -918,13 +1079,62 @@ button.work-item-title-link {
 }
 
 .pr-active .rack-head,
-.pr-active .strip-body,
+.pr-active .strip-body {
+  display: grid;
+  grid-template-columns: 64px minmax(0, 1.8fr) minmax(0, 1.2fr) 90px;
+  column-gap: 16px;
+  align-items: start;
+}
 .pr-history .rack-head,
 .pr-history .strip-body {
   display: grid;
-  grid-template-columns: 64px minmax(0, 1.8fr) minmax(0, 1.2fr) 100px 90px;
+  grid-template-columns: 64px minmax(0, 1.8fr) minmax(0, 1.2fr) 90px 140px;
   column-gap: 16px;
-  align-items: start;
+  align-items: center;
+}
+.pr-history .c-deployment {
+  text-align: center;
+}
+.deployment-control {
+  display: inline-flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+  font-weight: 400;
+}
+.pr-history .deployment-control {
+  align-items: center;
+}
+.deployment-status {
+  color: var(--text-dim);
+  font-size: var(--text-xs);
+  line-height: 1.35;
+}
+.deployment-status.deployed {
+  color: var(--green);
+}
+.deployment-status.not_deployed {
+  color: var(--red);
+}
+.deployment-status small {
+  display: block;
+  color: var(--text-dim);
+  font-size: inherit;
+}
+.deployment-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 40px;
+  min-height: 40px;
+  padding: 8px;
+}
+.deployment-icon-label {
+  display: none;
+}
+.deployment-icon.deployed {
+  color: var(--green);
+  border-color: var(--green);
 }
 .pr-active .rack-head,
 .pr-history .rack-head {
@@ -1018,6 +1228,16 @@ button.work-item-title-link {
   border-color: var(--interactive);
   color: var(--ground);
   font-weight: 600;
+}
+.additional-filters[hidden] {
+  display: none;
+}
+.filter-toggle::after {
+  content: '+';
+  margin-left: 8px;
+}
+.filter-toggle[aria-expanded="true"]::after {
+  content: '−';
 }
 
 /* ---------- Calendrier ---------- */
@@ -1322,6 +1542,16 @@ pre.command {
   min-width: 0;
   max-width: none;
 }
+.azure-devops-connection h3:not(:first-child) {
+  margin-top: 16px;
+}
+.connection-methods summary {
+  cursor: pointer;
+  font-weight: 600;
+}
+.connection-methods {
+  margin-bottom: 16px;
+}
 
 .azure-portal-connection {
   overflow-wrap: anywhere;
@@ -1537,7 +1767,7 @@ pre.command {
     padding-right: 0;
   }
   .has-repositories .c-workload:empty { display: none; }
-  .has-repositories .c-workload:not(:empty)::before { content: 'Type suggéré : '; }
+  .has-repositories .c-workload:not(:empty)::before { content: 'Type de tâche : '; }
 }
 
 @media (max-width: 1000px) {
@@ -1605,7 +1835,7 @@ pre.command {
     padding-right: 0;
   }
   .has-repositories .c-workload:empty { display: none; }
-  .has-repositories .c-workload:not(:empty)::before { content: 'Type suggéré : '; }
+  .has-repositories .c-workload:not(:empty)::before { content: 'Type de tâche : '; }
 
   .has-repositories .c-when {
     display: none;
@@ -1638,24 +1868,49 @@ pre.command {
     grid-column: 2 / -1;
     font-size: var(--text-xs);
   }
-  .pr-active .c-state,
-  .pr-history .c-state {
-    grid-column: 2;
-  }
-  .pr-active .c-when,
-  .pr-history .c-when {
+  .pr-active .c-when {
     display: block;
     grid-column: 3;
+  }
+  .pr-history .c-when {
+    display: block;
+    grid-column: 2;
+    text-align: left;
+  }
+  .pr-history .c-deployment {
+    grid-column: 3;
+  }
+  .deployment-icon {
+    min-width: 44px;
+    min-height: 44px;
+    gap: 6px;
+  }
+  .deployment-icon-label {
+    display: inline;
   }
   .pr-review-copy button {
     min-height: 44px;
   }
 }
 
-/* copilot-hub est un outil local ouvert sur le poste du dev (pas d'usage
+/* Dragon Slayers Board est un outil local ouvert sur le poste du dev (pas d'usage
    mobile attendu) : sous 700px on se contente d'eviter la casse en
    repliant le rail en icones seules, sans refonte mobile dediee. */
 @media (max-width: 700px) {
+  .work-items-overview .c-id {
+    width: 52px;
+  }
+  .work-items-overview .c-state {
+    width: 80px;
+  }
+  .work-items-overview .c-title {
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+  .work-items-overview .work-item-title-label {
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
   .rail {
     width: 56px;
     padding: 18px 8px;
@@ -1683,10 +1938,18 @@ pre.command {
     padding: 0 2px;
     background: var(--rail);
   }
+  .nav-item .help-nav-dot {
+    position: absolute;
+    top: 3px;
+    right: 3px;
+  }
   .main {
     padding: 18px 14px 32px;
   }
   .tiles {
+    grid-template-columns: 1fr;
+  }
+  .tiles.work-item-tiles {
     grid-template-columns: 1fr;
   }
 }

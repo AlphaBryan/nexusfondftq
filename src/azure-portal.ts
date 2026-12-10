@@ -25,7 +25,7 @@ export type AzurePortalCliAccess =
 
 const accountSchema = z.object({ id: z.string().uuid(), name: z.string().min(1), user: z.object({ name: z.string().min(1) }) });
 
-function cliEnvironment(directory: string): Record<string, string> {
+export function cliEnvironment(directory: string): Record<string, string> {
   return {
     AZURE_CONFIG_DIR: join(directory, 'cli'),
     AZURE_CORE_ENABLE_BROKER_ON_WINDOWS: 'false',
@@ -46,7 +46,7 @@ interface LoginAttempt {
 
 class AzurePortalStopError extends Error {}
 
-async function terminateCli(pid: number): Promise<void> {
+export async function terminateCli(pid: number): Promise<void> {
   if (process.platform !== 'win32') {
     try { process.kill(pid, 'SIGTERM'); }
     catch (error) {

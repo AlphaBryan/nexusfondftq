@@ -1,5 +1,5 @@
 {
-  "name": "copilot-hub",
+  "name": "dragon-slayers-board",
   "version": "0.1.0",
   "description": "Dashboard local qui transforme un ticket en bouton Copilot CLI, sans prompt a ecrire.",
   "type": "module",

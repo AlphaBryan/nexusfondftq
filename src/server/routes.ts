@@ -22,7 +22,7 @@ export interface RouteDeps {
   actionsFile: ActionsFile;
   getRepoContext: () => RepoContext;
   sessions: PtySessionManager;
-  azureConnection?: Pick<AzureConnection, 'method' | 'status' | 'connectCli' | 'connectPat' | 'disconnect'>;
+  azureConnection?: Pick<AzureConnection, 'method' | 'status' | 'connectCli' | 'connectBrowser' | 'connectPat' | 'disconnect'>;
   azurePortal?: Pick<AzurePortalConnection, 'status' | 'login' | 'cancel' | 'select' | 'disconnect' | 'cliAccess'>;
   calendar?: CalendarStore;
   azureAnalysis?: Pick<AzureAnalysis, 'getContext' | 'getImage'>;
@@ -31,7 +31,7 @@ export interface RouteDeps {
   updateEffort?: typeof updateAzureEffort;
   createSubtask?: typeof createAzureSubtask;
   repositoryAssociations?: Pick<RepositoryAssociations, 'get' | 'start' | 'clear' | 'confirm' | 'repositoriesFor'>;
-  copilot?: Pick<CopilotService, 'connectionStatus' | 'login' | 'cancelLogin' | 'get' | 'start' | 'cancel' | 'clear' | 'associateRepositories' | 'answerPermission'>;
+  copilot?: Pick<CopilotService, 'connectionStatus' | 'login' | 'cancelLogin' | 'get' | 'getDeployment' | 'start' | 'cancel' | 'clear' | 'associateRepositories' | 'answerPermission'>;
   implementation?: Pick<ImplementationService, 'get' | 'start' | 'approve' | 'answer' | 'chat' | 'close' | 'clear'>;
 }
 
@@ -59,6 +59,7 @@ export function createApiRouter(deps: RouteDeps): Router {
   const copilot = deps.copilot ?? new CopilotService();
   const implementation = deps.implementation ?? new ImplementationService();
   const repositories = deps.repositoryAssociations ?? new RepositoryAssociations((prompt, signal) => copilot.associateRepositories(prompt, signal));
+  const instanceId = randomUUID();
   let azureConnectionRevision = randomUUID();
   let latestDashboard: AzureDashboard | null = null;
   let effortWrites = 0;
@@ -111,7 +112,7 @@ export function createApiRouter(deps: RouteDeps): Router {
     const repoContext = deps.getRepoContext();
     const detectedStacks = repoContext.inGitRepo ? repoContext.detectedStacks : [];
     const resolvedActions = deps.actionsFile.actions.map((raw) => resolveAction(raw, detectedStacks));
-    res.json({ repoContext, resolvedActions, azureConnectionRevision });
+    res.json({ repoContext, resolvedActions, azureConnectionRevision, instanceId });
   });
 
   router.get('/azure-devops', async (_req, res) => {
@@ -359,7 +360,7 @@ export function createApiRouter(deps: RouteDeps): Router {
     }
     const body: unknown = req.body;
     if (!body || typeof body !== 'object' || !('method' in body)
-      || !['cli', 'pat', 'none'].includes(String(body.method))
+      || !['cli', 'browser', 'pat', 'none'].includes(String(body.method))
       || (body.method === 'pat' && (!('token' in body) || typeof body.token !== 'string'))) {
       res.status(400).json({ error: 'Méthode de connexion invalide.' });
       return;
@@ -370,12 +371,16 @@ export function createApiRouter(deps: RouteDeps): Router {
     }
     changingConnection = true;
     try {
-      await implementation.clear();
-      if (body.method === 'cli') {
+      if (body.method === 'browser') {
+        await connection.connectBrowser(() => implementation.clear());
+      } else if (body.method === 'cli') {
+        await implementation.clear();
         await connection.connectCli();
       } else if (body.method === 'pat' && 'token' in body && typeof body.token === 'string') {
+        await implementation.clear();
         await connection.connectPat(body.token);
       } else if (body.method === 'none') {
+        await implementation.clear();
         await connection.disconnect();
       } else {
         res.status(400).json({ error: 'Méthode de connexion invalide.' });
@@ -389,7 +394,7 @@ export function createApiRouter(deps: RouteDeps): Router {
       analysisRequests.clear();
       await repositories.clear();
       await copilot.clear();
-      res.json({ method: body.method, connected: body.method !== 'none', azureConnectionRevision });
+      res.json({ method: body.method === 'browser' ? 'cli' : body.method, connected: body.method !== 'none', azureConnectionRevision });
     } catch (error) {
       res.status(502).json({ error: toMessage(error) });
     } finally {
@@ -462,6 +467,34 @@ export function createApiRouter(deps: RouteDeps): Router {
       }
     }
     res.json({ estimates, azureConnectionRevision });
+  });
+
+  router.get('/copilot/deployments', async (req, res) => {
+    const raw = typeof req.query.ids === 'string' ? req.query.ids : '';
+    const ids = raw.split(',').map(Number);
+    const subject = req.query.subject;
+    if (!/^[1-9]\d*(,[1-9]\d*)*$/.test(raw) || ids.length > 200 || ids.some((id) => !Number.isSafeInteger(id))
+      || (subject !== 'workitems' && subject !== 'pullrequests')) {
+      res.status(400).json({ error: 'Liste de déploiements invalide.' }); return;
+    }
+    const account = latestDashboard?.accountKey;
+    const revision = azureConnectionRevision;
+    if (changingConnection || !account) {
+      res.status(409).json({ error: 'Actualise Azure DevOps pour identifier le compte avant de consulter les déploiements.' }); return;
+    }
+    try {
+      const kind = subject === 'workitems' ? 'deploiement' : 'deploiement-pr';
+      const entries = await Promise.all([...new Set(ids)].map(async (id) => {
+        const job = await copilot.getDeployment(id, kind, account);
+        return [id, job ? { status: job.status, environment: job.environment, finishedAt: job.finishedAt, verdict: job.deploymentVerdict } : null] as const;
+      }));
+      if (changingConnection || revision !== azureConnectionRevision || latestDashboard?.accountKey !== account) {
+        res.status(409).json({ error: 'La connexion Azure DevOps a changé. Actualise la page.' }); return;
+      }
+      res.json({ deployments: Object.fromEntries(entries), azureConnectionRevision: revision });
+    } catch (error) {
+      res.status(502).json({ error: `Impossible de lire les résultats de déploiement : ${toMessage(error)}` });
+    }
   });
 
   router.use('/copilot/workitems/:id', (req, res, next) => {
@@ -540,7 +573,7 @@ export function createApiRouter(deps: RouteDeps): Router {
   const KIND_CANCEL_LABELS = { estimation: 'l’estimation', validation: 'la validation', verification: 'la vérification active' } as const;
   for (const kind of ['estimation', 'validation', 'verification'] as const) {
     const path = `/copilot/workitems/:id${KIND_PATH_SUFFIXES[kind]}`;
-    router.get(path, (req, res) => {
+    router.get<{ id: string }>(path, (req, res) => {
       res.json({ job: copilot.get(Number(req.params.id), kind) });
     });
     router.post(path, (req, res) => {
@@ -561,9 +594,70 @@ export function createApiRouter(deps: RouteDeps): Router {
       }
     });
     router.post<{ id: string }>(`${path}/permission`, (req, res) => {
-      const body = z.object({ id: z.string().min(1), allowed: z.boolean() }).strict().safeParse(req.body as unknown);
+      const body = z.object({ id: z.string().min(1), allowed: z.boolean(), remember: z.boolean().optional() }).strict().safeParse(req.body as unknown);
       if (!body.success) { res.status(400).json({ error: 'Réponse de permission invalide.' }); return; }
-      try { res.json({ job: copilot.answerPermission(Number(req.params.id), kind, body.data.id, body.data.allowed) }); }
+      try { res.json({ job: copilot.answerPermission(Number(req.params.id), kind, body.data.id, body.data.allowed, body.data.remember) }); }
+      catch (error) { res.status(409).json({ error: toMessage(error) }); }
+    });
+  }
+
+  for (const subject of ['workitems', 'pullrequests'] as const) {
+    const path = `/copilot/${subject}/:id/deploiement`;
+    const kind = subject === 'workitems' ? 'deploiement' : 'deploiement-pr';
+    const validId = (id: string) => /^[1-9]\d*$/.test(id) && Number.isSafeInteger(Number(id));
+    router.get<{ id: string }>(path, async (req, res) => {
+      if (!validId(req.params.id)) { res.status(400).json({ error: 'Identifiant invalide.' }); return; }
+      const account = latestDashboard?.accountKey;
+      const revision = azureConnectionRevision;
+      if (changingConnection || !account) { res.status(409).json({ error: 'Actualise Azure DevOps pour identifier le compte.' }); return; }
+      try {
+        const job = await copilot.getDeployment(Number(req.params.id), kind, account);
+        if (changingConnection || revision !== azureConnectionRevision || latestDashboard?.accountKey !== account) {
+          res.status(409).json({ error: 'La connexion Azure DevOps a changé. Actualise la page.' }); return;
+        }
+        res.json({ job });
+      } catch (error) { res.status(502).json({ error: `Impossible de lire le résultat de déploiement : ${toMessage(error)}` }); }
+    });
+    router.post<{ id: string }>(path, async (req, res) => {
+      const body = z.object({
+        environment: z.enum(['TI', 'TI MIG']), azureConnectionRevision: z.string().min(1),
+      }).strict().safeParse(req.body as unknown);
+      if (!validId(req.params.id) || !body.success) { res.status(400).json({ error: 'Options de déploiement invalides.' }); return; }
+      if (changingConnection || body.data.azureConnectionRevision !== azureConnectionRevision) {
+        res.status(409).json({ error: 'La connexion Azure DevOps a changé. Actualise la page.' }); return;
+      }
+      const accountKey = latestDashboard?.accountKey;
+      if (!accountKey) { res.status(409).json({ error: 'Actualise Azure DevOps pour identifier le compte.' }); return; }
+      const id = Number(req.params.id);
+      try {
+        const pr = subject === 'pullrequests'
+          ? latestDashboard?.pullRequests.find((item) => item.id === id) ?? (await loadHistory()).pullRequests.find((item) => item.id === id)
+          : undefined;
+        if (subject === 'pullrequests' && !pr) {
+          res.status(404).json({ error: 'PR introuvable dans le tableau de bord ou l’historique. Actualise la page.' }); return;
+        }
+        if (changingConnection || body.data.azureConnectionRevision !== azureConnectionRevision) {
+          res.status(409).json({ error: 'La connexion Azure DevOps a changé. Actualise la page.' }); return;
+        }
+        const loadContext = async (): Promise<AnalysisContext> => pr
+          ? { workItemId: id, sources: [{ id, title: pr.title, url: pr.url, via: null, sections: [] }], wikis: [], warnings: [] }
+          : (await loadAnalysis(id)).context;
+        const job = copilot.start(id, loadContext, kind,
+          async () => ({ repositories: subject === 'workitems' ? repositories.repositoriesFor(id) : null, azure: await portal.cliAccess() }),
+          { environment: body.data.environment, subject: pr ? 'pullrequest' : 'workitem', accountKey,
+            ...(pr ? { project: pr.project, repository: pr.repository, url: pr.url, ...('status' in pr ? { status: pr.status } : {}) } : {}) });
+        res.status(202).json({ job });
+      } catch (error) { res.status(409).json({ error: toMessage(error) }); }
+    });
+    router.post<{ id: string }>(`${path}/cancel`, async (req, res) => {
+      if (!validId(req.params.id)) { res.status(400).json({ error: 'Identifiant invalide.' }); return; }
+      try { res.json({ job: await copilot.cancel(Number(req.params.id), kind) }); }
+      catch (error) { res.status(502).json({ error: toMessage(error) }); }
+    });
+    router.post<{ id: string }>(`${path}/permission`, (req, res) => {
+      const body = z.object({ id: z.string().min(1), allowed: z.boolean(), remember: z.boolean().optional() }).strict().safeParse(req.body as unknown);
+      if (!validId(req.params.id) || !body.success) { res.status(400).json({ error: 'Réponse de permission invalide.' }); return; }
+      try { res.json({ job: copilot.answerPermission(Number(req.params.id), kind, body.data.id, body.data.allowed, body.data.remember) }); }
       catch (error) { res.status(409).json({ error: toMessage(error) }); }
     });
   }

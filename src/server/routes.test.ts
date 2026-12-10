@@ -4,7 +4,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import type { ActionsFile } from '../actions/types.js';
 import type { RepoContext } from '../context/types.js';
 import type { AnalysisContext } from '../azure-analysis.js';
-import type { CopilotJob, CopilotJobKind, VerificationSetup } from '../copilot.js';
+import type { CopilotJob, CopilotJobKind, DeploymentContext, VerificationSetup } from '../copilot.js';
 import type { RepositoryAssociations } from '../repository-associations.js';
 import type { ImplementationJob, ImplementationService } from '../implementation.js';
 import type { updateAzureEffort } from '../azure-effort.js';
@@ -79,6 +79,7 @@ const connection = {
   method: vi.fn(async () => 'cli' as const),
   status: vi.fn(async () => ({ method: 'cli' as const, connected: true })),
   connectCli: vi.fn(async () => {}),
+  connectBrowser: vi.fn(async (closePrevious: () => Promise<void>) => { await closePrevious(); }),
   connectPat: vi.fn(async (_token: string) => {}),
   disconnect: vi.fn(async () => {}),
 };
@@ -102,9 +103,10 @@ const copilot = {
   })),
   cancelLogin: vi.fn(async () => {}),
   get: vi.fn<(_id: number, _kind?: CopilotJobKind) => CopilotJob | null>(() => null),
-  start: vi.fn((_id: number, _load: () => Promise<AnalysisContext>, _kind?: CopilotJobKind, _setup?: () => Promise<VerificationSetup>) => copilotJob),
+  getDeployment: vi.fn(async (_id: number, _kind: 'deploiement' | 'deploiement-pr', _account: string): Promise<CopilotJob | null> => null),
+  start: vi.fn((_id: number, _load: () => Promise<AnalysisContext>, _kind?: CopilotJobKind, _setup?: () => Promise<VerificationSetup>, _deployment?: DeploymentContext) => copilotJob),
   cancel: vi.fn(async (_id: number, _kind?: CopilotJobKind) => ({ ...copilotJob, status: 'cancelled' as const })),
-  answerPermission: vi.fn((_id: number, _kind: CopilotJobKind, _request: string, _allowed: boolean) => copilotJob),
+  answerPermission: vi.fn((_id: number, _kind: CopilotJobKind, _request: string, _allowed: boolean, _remember?: boolean) => copilotJob),
   clear: vi.fn(async () => {}),
   associateRepositories: vi.fn(async (_prompt: string, _signal: AbortSignal) => '{"items":[]}'),
 };
@@ -140,7 +142,8 @@ beforeAll(async () => {
 
   const app = express();
   app.use(express.json());
-  app.use('/api', createApiRouter({ actionsFile, getRepoContext: () => repoContext, sessions, azureAnalysis: analysis, azureConnection: connection, getPullRequestHistory, copilot, azurePortal: portal, repositoryAssociations: baseRepositories }));
+  app.use('/api', createApiRouter({ actionsFile, getRepoContext: () => repoContext, sessions, azureAnalysis: analysis, azureConnection: connection, getPullRequestHistory, copilot, azurePortal: portal, repositoryAssociations: baseRepositories,
+    getDashboard: async () => ({ accountKey: 'synthetic', workItems: [], contextParents: [], pullRequests: [], errors: [] }) }));
 
   server = app.listen(0, '127.0.0.1');
   await new Promise<void>((resolve) => server.once('listening', resolve));
@@ -385,10 +388,13 @@ describe('GET /api/state', () => {
   it('retourne le repoContext et les actions resolues', async () => {
     const res = await fetch(`${baseUrl}/api/state`);
     expect(res.status).toBe(200);
-    const body = (await res.json()) as ApiStateResponse;
+    const body = (await res.json()) as ApiStateResponse & { instanceId: string };
     expect(body.repoContext.inGitRepo).toBe(true);
     expect(body.resolvedActions).toHaveLength(2);
     expect(body.resolvedActions[0]?.effectiveAllowTools).toEqual(['write']);
+    expect(body.instanceId).toMatch(/^[0-9a-f-]{36}$/);
+    const again = await (await fetch(`${baseUrl}/api/state`)).json() as { instanceId: string };
+    expect(again.instanceId).toBe(body.instanceId);
   });
 
   describe('contexte d’analyse à la demande', () => {
@@ -650,7 +656,10 @@ describe('Copilot local', () => {
     expect((await post({ id: 'demande', allowed: true }, 'https://example.invalid')).status).toBe(403);
     expect((await post({ id: 'demande', allowed: 'true' })).status).toBe(400);
     expect((await post({ id: 'demande', allowed: false })).status).toBe(200);
-    expect(copilot.answerPermission).toHaveBeenLastCalledWith(95, 'validation', 'demande', false);
+    expect(copilot.answerPermission).toHaveBeenLastCalledWith(95, 'validation', 'demande', false, undefined);
+    expect((await post({ id: 'demande', allowed: true, remember: true })).status).toBe(200);
+    expect(copilot.answerPermission).toHaveBeenLastCalledWith(95, 'validation', 'demande', true, true);
+    expect((await post({ id: 'demande', allowed: true, remember: 'oui' })).status).toBe(400);
     copilot.answerPermission.mockImplementationOnce(() => { throw new Error('Demande périmée'); });
     expect((await post({ id: 'demande', allowed: true })).status).toBe(409);
   });
@@ -678,5 +687,44 @@ describe('Copilot local', () => {
     expect(cancelled.status).toBe(200);
     expect(copilot.cancel).toHaveBeenLastCalledWith(96, 'verification');
     expect((await fetch(`${baseUrl}/api/copilot/workitems/invalid/verification`)).status).toBe(400);
+  });
+
+  it('lance la vérification du déploiement avec un environnement explicite et un sujet issu du serveur', async () => {
+    await fetch(`${baseUrl}/api/azure-devops`);
+    const state = await (await fetch(`${baseUrl}/api/state`)).json() as { azureConnectionRevision: string };
+    const post = (path: string, body: object) => fetch(`${baseUrl}/api/copilot/${path}/deploiement`, {
+      method: 'POST', headers: { Origin: baseUrl, 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+    });
+    const body = { environment: 'TI MIG', azureConnectionRevision: state.azureConnectionRevision };
+    expect((await post('workitems/96', { ...body, environment: 'TA' })).status).toBe(400);
+    expect((await post('workitems/96', { ...body, azureConnectionRevision: 'ancienne' })).status).toBe(409);
+    expect((await post('pullrequests/999999', body)).status).toBe(404);
+    expect((await post('workitems/96', body)).status).toBe(202);
+    let [id, load, kind, setup, deployment] = copilot.start.mock.calls.at(-1)!;
+    expect([id, kind, deployment]).toEqual([96, 'deploiement', { environment: 'TI MIG', subject: 'workitem', accountKey: 'synthetic' }]);
+    expect(await load()).toEqual(analysisContext);
+    expect(await setup!()).toEqual({ repositories: verificationRepositories, azure: portalAccess });
+
+    expect((await post('pullrequests/1', { ...body, environment: 'TI' })).status).toBe(202);
+    [id, load, kind, setup, deployment] = copilot.start.mock.calls.at(-1)!;
+    expect([id, kind, deployment]).toEqual([1, 'deploiement-pr', {
+      environment: 'TI', subject: 'pullrequest', accountKey: 'synthetic', project: 'Projet', repository: 'Repo',
+      status: 'completed', url: history.pullRequests[0]!.url,
+    }]);
+    expect((await load()).sources[0]).toMatchObject({ id: 1, title: 'PR terminée', url: history.pullRequests[0]!.url });
+    expect(await setup!()).toEqual({ repositories: null, azure: portalAccess });
+  });
+
+  it('expose uniquement le statut et cible le compte pour les déploiements demandés', async () => {
+    await fetch(`${baseUrl}/api/azure-devops`);
+    copilot.getDeployment.mockResolvedValueOnce({ ...copilotJob, kind: 'deploiement-pr', status: 'completed',
+      environment: 'TI', finishedAt: '2026-12-02T12:15:00Z', deploymentVerdict: 'deployed', output: 'Détails privés' });
+    const result = await fetch(`${baseUrl}/api/copilot/deployments?subject=pullrequests&ids=93,94`);
+    expect(await result.json()).toMatchObject({ deployments: {
+      93: { status: 'completed', environment: 'TI', finishedAt: '2026-12-02T12:15:00Z', verdict: 'deployed' }, 94: null,
+    } });
+    expect(copilot.getDeployment).toHaveBeenCalledWith(93, 'deploiement-pr', 'synthetic');
+    expect((await fetch(`${baseUrl}/api/copilot/deployments?subject=pullrequests&ids=0`)).status).toBe(400);
+    expect((await fetch(`${baseUrl}/api/copilot/deployments?subject=autre&ids=93`)).status).toBe(400);
   });
 });

@@ -1,7 +1,7 @@
 {
   "schemaVersion": 2,
   "generatedAt": "2026-12-01T22:55:00Z",
-  "title": "Design System: copilot-hub",
+  "title": "Design System: Dragon Slayers Board",
   "extensions": {
     "colorMeta": {
       "interactive": {
@@ -106,7 +106,7 @@
   ],
   "narrative": {
     "northStar": "La Rangée (The Strip Rack)",
-    "overview": "copilot-hub emprunte au rack de bandes de progression de vol des tours de contrôle aérien : chaque élément de travail est une bande dans un rack, et son état se lit à la couleur du taquet qui la tient — jamais à un badge décoratif posé dessus. Le système refuse l'arrangement par défaut des dashboards générés par IA (tuiles arrondies à icône-pastille, badges colorés flottants, un accent qui n'a aucun rapport avec les données) : ici, la couleur ne fait jamais de la décoration, elle porte toujours un sens — l'état d'un élément de travail, et rien d'autre. C'est un outil d'opérations, pas un produit de persuasion : densité et lisibilité priment sur l'expression. Surfaces plates sans ombre, chiffres réellement tabulaires, une seule famille de traits pour les icônes. Le ton des composants est précis et sans décor.",
+    "overview": "Dragon Slayers Board emprunte au rack de bandes de progression de vol des tours de contrôle aérien : chaque élément de travail est une bande dans un rack, et son état se lit à la couleur du taquet qui la tient — jamais à un badge décoratif posé dessus. Le système refuse l'arrangement par défaut des dashboards générés par IA (tuiles arrondies à icône-pastille, badges colorés flottants, un accent qui n'a aucun rapport avec les données) : ici, la couleur ne fait jamais de la décoration, elle porte toujours un sens — l'état d'un élément de travail, et rien d'autre. C'est un outil d'opérations, pas un produit de persuasion : densité et lisibilité priment sur l'expression. Surfaces plates sans ombre, chiffres réellement tabulaires, une seule famille de traits pour les icônes. Le ton des composants est précis et sans décor.",
     "keyCharacteristics": [
       "Fond charcoal/graphite sombre, jamais de blanc pur ni de dégradé.",
       "Trois couleurs réservées exclusivement au sens des données — jamais un accent générique.",

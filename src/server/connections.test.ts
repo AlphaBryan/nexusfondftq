@@ -13,6 +13,7 @@ const connection = {
   method: vi.fn(async () => 'pat' as const),
   status: vi.fn(async () => ({ method: 'pat' as const, connected: true })),
   connectCli: vi.fn(async () => undefined),
+  connectBrowser: vi.fn(async (closePrevious: () => Promise<void>) => { await closePrevious(); }),
   connectPat: vi.fn(async (_token: string) => undefined),
   disconnect: vi.fn(async () => undefined),
 };
@@ -91,6 +92,17 @@ describe('connexions locales', () => {
     expect(await status.json()).toEqual({ error: 'Connexion Azure DevOps refusée.' });
   });
 
+  it('lance la connexion Microsoft depuis le hub et renvoie la méthode vérifiée', async () => {
+    const result = await fetch(`${base}/api/connections/azure-devops`, {
+      method: 'POST',
+      headers: { Origin: base, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ method: 'browser' }),
+    });
+    expect(result.status).toBe(200);
+    expect(await result.json()).toMatchObject({ method: 'cli', connected: true });
+    expect(connection.connectBrowser).toHaveBeenCalledOnce();
+  });
+
   describe('API calendrier locale', () => {
     it('protège les écritures et permet création, modification et suppression', async () => {
       const body = JSON.stringify({ date: '2026-12-30', title: 'Travail' });
@@ -117,7 +129,7 @@ describe('connexions locales', () => {
   });
 
   it('refuse les requêtes de modification sans origine locale et accepte un PAT local', async () => {
-    const before = await (await fetch(`${base}/api/state`)).json() as { azureConnectionRevision: string };
+    const before = await (await fetch(`${base}/api/state`)).json() as { azureConnectionRevision: string; instanceId: string };
     const request = (origin: string) => fetch(`${base}/api/connections/azure-devops`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Origin: origin },
@@ -130,8 +142,9 @@ describe('connexions locales', () => {
     const body = await result.json() as { method: string; azureConnectionRevision: string };
     expect(body.method).toBe('pat');
     expect(body.azureConnectionRevision).not.toBe(before.azureConnectionRevision);
-    const after = await (await fetch(`${base}/api/state`)).json() as { azureConnectionRevision: string };
+    const after = await (await fetch(`${base}/api/state`)).json() as { azureConnectionRevision: string; instanceId: string };
     expect(after.azureConnectionRevision).toBe(body.azureConnectionRevision);
+    expect(after.instanceId).toBe(before.instanceId);
     expect(connection.connectPat).toHaveBeenCalledWith('test-secret');
   });
 

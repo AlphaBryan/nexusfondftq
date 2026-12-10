@@ -6,6 +6,13 @@ const json = (body: object, headers?: Record<string, string>) =>
   new Response(JSON.stringify(body), { headers: { 'Content-Type': 'application/json', ...headers } });
 
 describe('Azure DevOps dashboard', () => {
+  it('indique comment se reconnecter lorsque Azure refuse l’authentification', async () => {
+    const request: typeof fetch = async () => new Response(null, { status: 401 });
+    await expect(getAzureDashboard(async () => 'Bearer test', request)).rejects.toThrow(
+      'Azure DevOps : erreur HTTP 401. Ouvre l’onglet Connexions et reconnecte-toi à Azure DevOps.',
+    );
+  });
+
   it.each([
     [new Date(2026, 11, 2, 12), new Date(2026, 10, 19)],
     [new Date(2026, 10, 30, 12), new Date(2026, 10, 17)],
