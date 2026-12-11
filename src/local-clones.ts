@@ -9,7 +9,7 @@ import type { Repository } from './repository-associations.js';
 
 const fileSchema = z.object({
   version: z.literal(1),
-  paths: z.record(z.object({ path: z.string().min(1), name: z.string(), project: z.string(), verifiedAt: z.string() }).strict()),
+  paths: z.record(z.string(), z.object({ path: z.string().min(1), name: z.string(), project: z.string(), verifiedAt: z.string() }).strict()),
 }).strict();
 type StoredPaths = z.infer<typeof fileSchema>['paths'];
 

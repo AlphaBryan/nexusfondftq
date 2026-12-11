@@ -19,14 +19,14 @@ const parentSchema = z.object({
   }),
 });
 const identitySchema = z.object({ authenticatedUser: z.object({
-  id: z.string().uuid(),
+  id: z.guid(),
   properties: z.object({ Account: z.object({ $value: z.string().trim().min(1) }) }),
 }) });
 const createdSchema = z.object({
   id: z.number().int().positive().safe(),
   fields: z.object({ 'System.AssignedTo': z.unknown().optional() }).optional(),
 });
-const assignedSchema = z.object({ id: z.string().uuid() });
+const assignedSchema = z.object({ id: z.guid() });
 
 export class AzureSubtaskError extends Error {
   constructor(message: string, public readonly status: number) { super(message); }

@@ -114,12 +114,12 @@ export async function loadRepositoryContext(
   const ids = [...new Set([...items.map((item) => item.id), ...links.flatMap((link) => link.ids)])];
   const details = new Map<number, { title: string; html: string }>();
   const artifacts: Array<{ workItemId: number; projectId: string; repositoryId: string; pullRequestId: number }> = [];
-  const artifactSchema = z.tuple([z.string().uuid(), z.string().uuid(), z.coerce.number().int().positive()]);
+  const artifactSchema = z.tuple([z.guid(), z.guid(), z.coerce.number().int().positive()]);
   for (let offset = 0; offset < ids.length; offset += 200) {
     signal.throwIfAborted();
     const result = await call('/_apis/wit/workitemsbatch?api-version=7.1',
       z.object({ value: z.array(z.object({
-        id: z.number(), fields: z.record(z.unknown()),
+        id: z.number(), fields: z.record(z.string(), z.unknown()),
         relations: z.array(z.object({ rel: z.string(), url: z.string() })).default([]),
       })) }),
       { ids: ids.slice(offset, offset + 200), '$expand': 'Relations', errorPolicy: 'Omit' });

@@ -9,7 +9,7 @@ import { AZURE_ORGANIZATION } from './config.js';
 const RESOURCE = '499b84ac-1321-427f-aa17-267ca6975798';
 const HUB_CLI_DIRECTORY = join(homedir(), '.nexus-fondftq', 'azure-devops');
 const savedConnectionSchema = z.discriminatedUnion('method', [
-  z.object({ method: z.literal('cli'), tenantId: z.string().uuid().optional() }),
+  z.object({ method: z.literal('cli'), tenantId: z.guid().optional() }),
   z.object({ method: z.literal('none') }),
   z.object({ method: z.literal('pat'), token: z.string().min(1) }),
 ]);
@@ -66,7 +66,7 @@ async function organizationTenant(signal?: AbortSignal): Promise<string> {
     signal: AbortSignal.any([AbortSignal.timeout(30000), ...(signal ? [signal] : [])]),
   });
   const tenant = response.status === 401 ? challengeTenant(response) : undefined;
-  if (!tenant || !z.string().uuid().safeParse(tenant).success) {
+  if (!tenant || !z.guid().safeParse(tenant).success) {
     throw new Error('Impossible de déterminer le tenant Microsoft de l’organisation Azure DevOps. Réessaie ou contacte ton administrateur.');
   }
   return tenant;
@@ -129,7 +129,7 @@ export async function validateAzureAuthorization(authorization: string, request:
   const contentType = response.headers.get('content-type') ?? '';
   if (!contentType.includes('application/json')) throw new Error('Connexion Azure DevOps refusée : réponse inattendue.');
   const data: unknown = await response.json();
-  if (!z.object({ authenticatedUser: z.object({ id: z.string().uuid() }) }).safeParse(data).success) {
+  if (!z.object({ authenticatedUser: z.object({ id: z.guid() }) }).safeParse(data).success) {
     throw new Error('Connexion Azure DevOps refusée : identité introuvable.');
   }
 }

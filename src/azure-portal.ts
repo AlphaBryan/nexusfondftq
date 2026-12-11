@@ -5,9 +5,9 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { z } from 'zod';
 
-const settingsSchema = z.object({ enabled: z.boolean(), subscriptionId: z.string().uuid().nullable() }).strict();
+const settingsSchema = z.object({ enabled: z.boolean(), subscriptionId: z.guid().nullable() }).strict();
 const accountsSchema = z.array(z.object({
-  id: z.string().uuid(), name: z.string().min(1), tenantId: z.string().uuid(),
+  id: z.guid(), name: z.string().min(1), tenantId: z.guid(),
   state: z.string(), user: z.object({ name: z.string().min(1) }),
 }));
 
@@ -23,7 +23,7 @@ export type AzurePortalCliAccess =
   | { connected: true; env: Record<string, string>; account: string; subscriptionId: string; subscriptionName: string }
   | { connected: false; reason: string };
 
-const accountSchema = z.object({ id: z.string().uuid(), name: z.string().min(1), user: z.object({ name: z.string().min(1) }) });
+const accountSchema = z.object({ id: z.guid(), name: z.string().min(1), user: z.object({ name: z.string().min(1) }) });
 
 export function cliEnvironment(directory: string): Record<string, string> {
   return {
@@ -253,7 +253,7 @@ export class AzurePortalConnection {
   }
 
   async select(subscriptionId: string): Promise<AzurePortalStatus> {
-    if (!z.string().uuid().safeParse(subscriptionId).success) throw new Error('Abonnement Azure invalide.');
+    if (!z.guid().safeParse(subscriptionId).success) throw new Error('Abonnement Azure invalide.');
     if (this.stopped || this.disconnecting || this.changing || this.attempt?.status === 'running') {
       throw new Error('Une modification Azure Portal est déjà en cours.');
     }

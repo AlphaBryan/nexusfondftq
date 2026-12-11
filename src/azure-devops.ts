@@ -148,7 +148,7 @@ export async function loadScope(call: Awaited<ReturnType<typeof createAzureClien
   const identity = await call(
     '/_apis/connectionData?connectOptions=none&lastChangeId=-1&lastChangeId64=-1',
     z.object({ authenticatedUser: z.object({
-      id: z.string().uuid(),
+      id: z.guid(),
       customDisplayName: z.string().nullable().optional(),
       providerDisplayName: z.string().nullable().optional(),
       displayName: z.string().nullable().optional(),
@@ -411,7 +411,7 @@ export async function getAzureDashboard(
             try {
               const updateSchema = z.object({
                 rev: z.number().int().positive(),
-                fields: z.record(z.unknown()).optional(),
+                fields: z.record(z.string(), z.unknown()).optional(),
               });
               let latestRevision = 0;
               let latestDate: string | null = null;

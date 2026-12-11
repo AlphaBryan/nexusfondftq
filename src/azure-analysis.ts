@@ -22,8 +22,8 @@ const itemSchema = z.object({
 });
 const pageSchema = z.object({ id: z.number(), path: z.string(), content: z.string(), remoteUrl: z.string().optional() });
 const wikiSchema = z.object({
-  repositoryId: z.string().uuid(),
-  projectId: z.string().uuid(),
+  repositoryId: z.guid(),
+  projectId: z.guid(),
   versions: z.array(z.object({ version: z.string() })).optional(),
 });
 const supportedRelations: Record<string, string> = {

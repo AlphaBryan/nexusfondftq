@@ -29,7 +29,7 @@ const baseSchema = z.object({
 const validReference = (value: { workItemId?: number; url?: string }) =>
   (value.workItemId === undefined) === (value.url === undefined);
 const inputSchema = baseSchema.refine(validReference);
-const entrySchema = baseSchema.extend({ id: z.string().uuid() }).refine(validReference);
+const entrySchema = baseSchema.extend({ id: z.guid() }).refine(validReference);
 const fileSchema = z.object({
   entries: z.array(entrySchema),
   autoDays: z.array(z.object({ date: dateSchema, workItemIds: z.array(z.number().int().positive()) }).strict()).default([]),
