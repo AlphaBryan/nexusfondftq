@@ -75,7 +75,7 @@ function app(fetchMock: typeof fetch, session = new Map<string, string>(), stora
   const scope = readFileSync(new URL('../public/work-items.js', import.meta.url), 'utf8').replace(/^export /gm, '');
   const source = scope + '\n' + readFileSync(new URL('../public/app.js', import.meta.url), 'utf8')
     .replace(/^import .*;\r?\n/gm, '')
-    .replace(/\r?\ninit\(\);\s*$/, '\nglobalThis.testApp = { state, navigate, renderOverview, refreshAzure, refreshPullRequestHistory, renderConnections, openCalendar, syncCalendar, openAnalysis, init, readWorkTime, workTimeTotals, renderTimeCells, effortAlerts, renderFindings, setEstimates: (estimates, loading = false, error = "") => { estimateTracking = { estimates, loading, error }; }, updateTimes: () => timeIndicators.forEach((update) => update()) };');
+    .replace(/\r?\ninit\(\);\s*$/, '\nglobalThis.testApp = { state, navigate, renderOverview, refreshAzure, refreshPullRequestHistory, renderConnections, openCalendar, syncCalendar, openAnalysis, openStatistics, init, readWorkTime, workTimeTotals, renderTimeCells, effortAlerts, renderFindings, setEstimates: (estimates, loading = false, error = "") => { estimateTracking = { estimates, loading, error }; }, updateTimes: () => timeIndicators.forEach((update) => update()) };');
   const context = {
     document: {
       get visibilityState() { return options.visibilityState?.() ?? 'visible'; },
@@ -149,6 +149,7 @@ function app(fetchMock: typeof fetch, session = new Map<string, string>(), stora
       openCalendar: () => Promise<void>;
       syncCalendar: () => Promise<void>;
       openAnalysis: (id: number, returnNav?: string, refresh?: boolean) => Promise<void>;
+      openStatistics: () => void;
       init: () => Promise<void>;
       readWorkTime: (id: number) => { estimated: number | null; spent: number | null };
       workTimeTotals: (node: object) => { ownEstimate: object | null; childrenEstimate: object | null; hasEstimate: boolean; minimum: number; maximum: number; source: string; hasSpent: boolean; spent: number };
@@ -2654,7 +2655,7 @@ describe('navigation du tableau de bord', () => {
       const path = String(input);
       if (path.endsWith('/api/state')) return Promise.resolve(response(state));
       if (path.endsWith('/api/setup')) return Promise.resolve(response({ organization: '', configPath: '', checks: [] }));
-      if (path.endsWith('/api/connections/azure-devops')) return Promise.resolve(response({ method: 'none', connected: false }));
+      if (path.endsWith('/api/connections/azure-devops')) return Promise.resolve(response({ method: 'pat', connected: true }));
       if (path.endsWith('/api/connections/copilot')) return Promise.resolve(response({ connected: false }));
       return pending.promise;
     }, session, storage);
@@ -2677,7 +2678,7 @@ describe('navigation du tableau de bord', () => {
       const path = String(input);
       if (path.endsWith('/api/state')) return Promise.resolve(response(state));
       if (path.endsWith('/api/setup')) return Promise.resolve(response({ organization: '', configPath: '', checks: [] }));
-      if (path.endsWith('/api/connections/azure-devops')) return Promise.resolve(response({ method: 'none', connected: false }));
+      if (path.endsWith('/api/connections/azure-devops')) return Promise.resolve(response({ method: 'pat', connected: true }));
       if (path.endsWith('/api/connections/copilot')) return Promise.resolve(response({ connected: false }));
       return refresh.promise;
     }, session, storage);
@@ -2906,7 +2907,7 @@ describe('navigation du tableau de bord', () => {
       const path = String(input);
       if (path.endsWith('/api/state')) return Promise.resolve(response(apiState));
       if (path.endsWith('/api/setup')) return Promise.resolve(response({ organization: '', configPath: '', checks: [] }));
-      if (path.endsWith('/api/connections/azure-devops')) return Promise.resolve(response({ method: 'none', connected: false }));
+      if (path.endsWith('/api/connections/azure-devops')) return Promise.resolve(response({ method: 'pat', connected: true }));
       if (path.endsWith('/api/connections/copilot')) return Promise.resolve(response({ connected: false }));
       return pending.promise;
     });
@@ -2935,7 +2936,7 @@ describe('navigation du tableau de bord', () => {
       const path = String(input);
       if (path.endsWith('/api/state')) return Promise.resolve(response({ repoContext: null, resolvedActions: [], azureConnectionRevision: 'nouvelle' }));
       if (path.endsWith('/api/setup')) return Promise.resolve(response({ organization: '', configPath: '', checks: [] }));
-      if (path.endsWith('/api/connections/azure-devops')) return Promise.resolve(response({ method: 'none', connected: false }));
+      if (path.endsWith('/api/connections/azure-devops')) return Promise.resolve(response({ method: 'pat', connected: true }));
       if (path.endsWith('/api/connections/copilot')) return Promise.resolve(response({ connected: false }));
       return pending.promise;
     });
@@ -2948,6 +2949,75 @@ describe('navigation du tableau de bord', () => {
     pending.resolve(response({ ...dashboard, azureConnectionRevision: 'nouvelle' }));
     await request;
     expect(find(ui.root, (element) => element.textContent === 'Test')).toBeDefined();
+  });
+
+  it('accueille un nouveau poste avec les premiers pas sans charger Azure DevOps', async () => {
+    const fetchMock = vi.fn<typeof fetch>((input) => {
+      const path = String(input);
+      if (path.endsWith('/api/state')) return Promise.resolve(response({ repoContext: null, resolvedActions: [], azureConnectionRevision: 'a', instanceId: 'neuf' }));
+      if (path.endsWith('/api/connections/azure-devops')) return Promise.resolve(response({ method: 'none', connected: false }));
+      if (path.endsWith('/api/connections/copilot')) return Promise.resolve(response({ connected: false }));
+      return Promise.resolve(response({ organization: '', configPath: '', checks: [] }));
+    });
+    const ui = app(fetchMock);
+    await ui.init();
+    await vi.waitFor(() => expect(find(ui.root, (element) => element.textContent === 'Bienvenue, Slayer')).toBeDefined());
+    expect(find(ui.root, (element) => element.className === 'startup-screen')).toBeUndefined();
+    expect(fetchMock.mock.calls.filter(([input]) => String(input).endsWith('/api/azure-devops'))).toHaveLength(0);
+    find(ui.root, (element) => element.tag === 'button'
+      && element.children.some((child) => child.textContent === 'Ouvrir Connexions et outils'))!.listeners.click!();
+    expect(ui.state.activeNav).toBe('connexions');
+  });
+
+  it('lance la collecte des statistiques, suit la progression et affiche badges et forces', async () => {
+    const workload = (missions: number) => ({ missions, hours: missions * 4, pullRequests: 1, reviews: 2 });
+    const week = (start: string, points: number) => ({ start, byWorkload: {
+      'logic-app': { points, hours: 0 }, 'azure-function': { points: 0, hours: 0 },
+      microservice: { points: 0, hours: 0 }, other: { points: 0, hours: 0 },
+    } });
+    const statistics = {
+      totals: { missions: 14, bugs: 6, hours: 56, pullRequests: 4, reviews: 8 },
+      workloads: { 'logic-app': workload(12), 'azure-function': workload(0), microservice: workload(2), other: workload(0) },
+      strengths: ['logic-app', 'microservice'], recentFocus: ['microservice'],
+      weeks: Array.from({ length: 12 }, (_, index) => week(`2026-${String(index + 1).padStart(2, '0')}-05`, index)),
+      badges: [
+        { id: 'logic-app', name: 'Dompteur de Logic Apps', unit: 'missions', tier: 3, tierName: 'Chevalier', value: 12, next: 25 },
+        { id: 'reviews', name: 'Gardien des revues', unit: 'revues', tier: 0, tierName: null, value: 0, next: 3 },
+      ],
+    };
+    const polls: Array<() => void> = [];
+    const fetchMock = vi.fn<typeof fetch>((input, init) => {
+      if (String(input).endsWith('/api/statistics') && init?.method === 'POST') {
+        return Promise.resolve(response({ status: 'running', firstSync: true, progress: 'Projet Test : 120 éléments', statistics: null }, 202));
+      }
+      return Promise.resolve(response({ status: 'completed', firstSync: false, syncedAt: '2026-12-10T15:00:00Z', warnings: [], statistics }));
+    });
+    const ui = app(fetchMock, undefined, undefined, {
+      setTimeout: (callback, delay) => { if (delay === 1500) polls.push(callback); return delay; },
+    });
+    ui.navigate('statistics');
+    await vi.waitFor(() => expect(find(ui.root, (element) => element.textContent === 'Projet Test : 120 éléments')).toBeDefined());
+    expect(find(ui.root, (element) => element.textContent === 'Première analyse de ton historique')).toBeDefined();
+    expect(JSON.parse(String(fetchMock.mock.calls[0]![1]?.body))).toEqual({ refresh: false });
+    polls.shift()!();
+    await vi.waitFor(() => expect(find(ui.root, (element) => element.textContent === 'Dompteur de Logic Apps')).toBeDefined());
+    expect(find(ui.root, (element) => element.textContent === 'Chevalier')).toBeDefined();
+    expect(find(ui.root, (element) => element.textContent === 'Ta spécialité : Logic App.')).toBeDefined();
+    expect(find(ui.root, (element) => element.textContent.startsWith('Ces 2 dernières semaines : surtout Microservice.'))).toBeDefined();
+    expect(find(ui.root, (element) => element.textContent === 'Encore 3 pour Écuyer')).toBeDefined();
+    expect(find(ui.root, (element) => element.textContent === '1/2')).toBeDefined();
+    expect(polls).toHaveLength(0);
+  });
+
+  it('invite à connecter Azure DevOps quand les statistiques le demandent', async () => {
+    const fetchMock = vi.fn<typeof fetch>(() => Promise.resolve(response(
+      { error: 'Connecte Azure DevOps dans Connexions et outils.', code: 'not-connected' }, 409)));
+    const ui = app(fetchMock);
+    ui.openStatistics();
+    await vi.waitFor(() => expect(find(ui.root, (element) => element.textContent === 'Bienvenue, Slayer')).toBeDefined());
+    expect(find(ui.root, (element) => element.tag === 'button' && element.children.some((child) => child.textContent === 'Actualiser'))?.disabled).toBe(true);
+    ui.openStatistics();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
   it('conserve le cache affiché et signale une erreur d’actualisation', async () => {

@@ -32,6 +32,8 @@ const state = {
   calendarRequests: new Map(),
   calendarRequestOpen: false,
   setupNoticeDismissed: false,
+  /** null tant que le statut n’est pas connu. */
+  azureDevOpsConnected: null,
 };
 
 let azureRequest = null;
@@ -44,6 +46,7 @@ let effortIndicators = [];
 let deploymentIndicators = [];
 let estimateTracking = null;
 let startupChecksPromise = null;
+let azureDevOpsStatusPromise = null;
 let startupChecks = null;
 const effortDrafts = new Map();
 let greetingEl = null;
@@ -122,6 +125,7 @@ const ICONS = {
   moon: '<path d="M16.8 12.5A7.4 7.4 0 0 1 7.5 3.2a7.5 7.5 0 1 0 9.3 9.3Z"/>',
   help: '<circle cx="10" cy="10" r="7.5"/><path d="M7.5 7.3a2.5 2.5 0 1 1 3.7 2.2c-.8.5-1.2.9-1.2 1.8M10 14.3v.2"/>',
   star: '<path d="m10 2.5 2.25 4.65 5.1.74-3.68 3.58.87 5.08L10 14.15l-4.54 2.4.87-5.08-3.68-3.58 5.1-.74Z"/>',
+  chart: '<path d="M3 17h14M5.5 14V9.5M10 14V4.5M14.5 14v-6"/>',
 };
 
 function icon(name, { filled = false, size = 18 } = {}) {
@@ -160,7 +164,7 @@ function loadStartupChecks() {
   if (!startupChecksPromise) {
     startupChecksPromise = Promise.allSettled([
       api('/api/setup'),
-      api('/api/connections/azure-devops'),
+      azureDevOpsStatus(),
       api('/api/connections/copilot'),
       api('/api/connections/azure-portal'),
     ]).then(([setup, azureDevOps, copilot, azurePortal]) => {
@@ -171,7 +175,23 @@ function loadStartupChecks() {
   return startupChecksPromise;
 }
 
+/** Statut Azure DevOps seul, sans attendre les autres vérifications (Azure CLI peut prendre plusieurs secondes). */
+function azureDevOpsStatus() {
+  if (!azureDevOpsStatusPromise) {
+    azureDevOpsStatusPromise = api('/api/connections/azure-devops').then((value) => {
+      if (typeof value?.connected === 'boolean') state.azureDevOpsConnected = value.connected;
+      return value;
+    });
+  }
+  return azureDevOpsStatusPromise;
+}
+
+function azureDisconnected() {
+  return state.azureDevOpsConnected === false;
+}
+
 function updateStartupCheck(key, value) {
+  if (key === 'azureDevOps' && typeof value?.connected === 'boolean') state.azureDevOpsConnected = value.connected;
   if (startupChecks) startupChecks[key] = { status: 'fulfilled', value };
 }
 
@@ -184,7 +204,11 @@ function startupCheckError(result) {
 const NAV_SECTIONS = [
   {
     group: 'Vue',
-    items: [{ id: 'overview', label: 'Overview', icon: 'overview' }, { id: 'calendar', label: 'Calendrier', icon: 'calendar' }],
+    items: [
+      { id: 'overview', label: 'Overview', icon: 'overview' },
+      { id: 'calendar', label: 'Calendrier', icon: 'calendar' },
+      { id: 'statistics', label: 'Statistiques', icon: 'chart' },
+    ],
   },
   {
     group: 'Azure DevOps',
@@ -316,9 +340,266 @@ function navigate(navId) {
   if (navId === 'connexions' || navId === 'configuration') return renderConnections();
   if (navId === 'help') return renderHelp();
   if (navId === 'calendar') return openCalendar();
+  if (navId === 'statistics') return openStatistics();
   if (navId === 'workitems') return renderOverview({ focus: 'workitems' });
   if (navId === 'pullrequests') return renderOverview({ focus: 'pullrequests' });
   return renderOverview({});
+}
+
+// ---------- premiers pas ----------
+
+function renderConnectFirst(purpose) {
+  const connected = (key) => startupChecks?.[key]?.status === 'fulfilled' && startupChecks[key].value?.connected === true;
+  const steps = [
+    { name: 'Azure DevOps', detail: 'Requis. Tes tâches, tes pull requests et tes statistiques en dépendent.', done: false, required: true },
+    { name: 'GitHub Copilot', detail: 'Optionnel. Préparation, investigation et vérification des déploiements.', done: connected('copilot') },
+    { name: 'Azure Portal', detail: 'Optionnel. Lecture des exécutions Azure pendant une investigation.', done: connected('azurePortal') },
+  ];
+  return h('section', { class: 'onboarding', 'aria-labelledby': 'onboarding-title' }, [
+    h('img', { class: 'onboarding-logo', src: '/assets/dragon-slayers-logo.png', alt: '', width: '96', height: '144' }),
+    h('div', { class: 'onboarding-body' }, [
+      h('h2', { id: 'onboarding-title' }, 'Bienvenue, Slayer'),
+      h('p', { class: 'onboarding-lead' }, `Connecte d’abord Azure DevOps : ${purpose}`),
+      h('ol', { class: 'onboarding-steps' }, steps.map((step, index) => h('li', { class: step.done ? 'done' : step.required ? 'required' : '' }, [
+        h('span', { class: 'onboarding-step-mark', 'aria-hidden': 'true' }, step.done ? icon('check', { size: 16 }) : String(index + 1)),
+        h('strong', {}, step.name),
+        h('span', { class: 'onboarding-step-detail' }, step.done ? `${step.detail} Connecté.` : step.detail),
+      ]))),
+      h('button', { type: 'button', class: 'onboarding-action', onclick: () => navigate('connexions') }, 'Ouvrir Connexions et outils'),
+    ]),
+  ]);
+}
+
+// ---------- statistiques ----------
+
+const STAT_WORKLOADS = ['logic-app', 'azure-function', 'microservice', 'other'];
+const STAT_LABELS = { ...WORKLOAD_LABELS, other: 'Autres' };
+const STAT_TIERS = ['Apprenti', 'Écuyer', 'Chevalier', 'Tueur de dragons', 'Légende'];
+const BADGE_TEXT = { 'logic-app': 'LA', 'azure-function': 'AF', microservice: 'MS' };
+const BADGE_ICON = { bugs: 'bug', 'pull-requests': 'pull', reviews: 'comment', hours: 'clock', versatile: 'spark', rank: 'star' };
+const STATISTICS_POLL_MS = 1500;
+let statisticsView = { data: null, error: null, notConnected: false, request: null, timer: null };
+
+function resetStatistics() {
+  window.clearTimeout(statisticsView.timer);
+  statisticsView = { data: null, error: null, notConnected: false, request: null, timer: null };
+}
+
+function formatStatNumber(value) {
+  return new Intl.NumberFormat('fr-CA', { maximumFractionDigits: 1 }).format(value);
+}
+
+function validStatistics(data) {
+  if (!data || !['idle', 'running', 'completed', 'failed'].includes(data.status)) return false;
+  const stats = data.statistics;
+  return stats === null || (Array.isArray(stats.weeks) && Array.isArray(stats.badges) && Array.isArray(stats.strengths)
+    && Array.isArray(stats.recentFocus) && stats.totals && STAT_WORKLOADS.every((workload) => stats.workloads?.[workload]));
+}
+
+function applyStatistics(data) {
+  if (!validStatistics(data)) throw new Error('Statistiques invalides. Réessaie avec Actualiser.');
+  statisticsView.data = data;
+  statisticsView.notConnected = false;
+}
+
+function rerenderStatistics() {
+  if (state.activeNav === 'statistics') renderStatistics();
+}
+
+function scheduleStatisticsPoll() {
+  window.clearTimeout(statisticsView.timer);
+  if (statisticsView.data?.status !== 'running' || state.activeNav !== 'statistics') return;
+  const view = statisticsView;
+  view.timer = window.setTimeout(() => {
+    api('/api/statistics').then((data) => { if (view === statisticsView) applyStatistics(data); })
+      .catch((error) => { if (view === statisticsView) view.error = error.message; })
+      .finally(() => { if (view !== statisticsView) return; rerenderStatistics(); scheduleStatisticsPoll(); });
+  }, STATISTICS_POLL_MS);
+}
+
+/** Demande au serveur de rafraîchir l’historique ; il ne relit Azure que si le cache est absent ou ancien, sauf `refresh`. */
+function startStatistics(refresh = false) {
+  if (statisticsView.request) return statisticsView.request;
+  const view = statisticsView;
+  view.error = null;
+  view.request = api('/api/statistics', { method: 'POST', body: { refresh } })
+    .then((data) => { if (view === statisticsView) applyStatistics(data); })
+    .catch((error) => {
+      if (view !== statisticsView) return;
+      if (error.code === 'not-connected') {
+        view.notConnected = true;
+        updateStartupCheck('azureDevOps', { method: 'none', connected: false });
+      } else view.error = error.message;
+    })
+    .finally(() => {
+      if (view !== statisticsView) return;
+      view.request = null;
+      rerenderStatistics();
+      scheduleStatisticsPoll();
+    });
+  rerenderStatistics();
+  return view.request;
+}
+
+function openStatistics() {
+  renderStatistics();
+  if (!azureDisconnected()) startStatistics(false);
+}
+
+function renderEmblem(id, tier, size = 48) {
+  const wrap = h('span', { class: 'stats-emblem', 'data-tier': String(tier), 'aria-hidden': 'true' });
+  const glyph = BADGE_TEXT[id]
+    ? `<text x="20" y="25.5" text-anchor="middle">${BADGE_TEXT[id]}</text>`
+    : `<g class="glyph" transform="translate(10 10.5)" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">${ICONS[BADGE_ICON[id]] ?? ''}</g>`;
+  wrap.innerHTML = `<svg width="${size}" height="${Math.round(size * 1.1)}" viewBox="0 0 40 44"><path class="shield" d="M20 2.5 35.5 8v11.5c0 10.6-6.6 17.8-15.5 21.8C11.1 37.3 4.5 30.1 4.5 19.5V8Z"/>${glyph}</svg>`;
+  return wrap;
+}
+
+function renderStatsLoading(data) {
+  return h('section', { class: 'stats-loading', role: 'status', 'aria-live': 'polite' }, [
+    renderEmblem('rank', 0, 56),
+    h('div', {}, [
+      h('h2', {}, data?.firstSync === false ? 'Analyse en cours' : 'Première analyse de ton historique'),
+      h('p', { class: 'muted' }, 'Dragon Board lit tes 12 derniers mois dans Azure DevOps, en lecture seule. Cette première collecte peut prendre une minute ; ensuite, seules les nouveautés sont relues et la page s’ouvre aussitôt.'),
+      h('div', { class: 'stats-loading-bar', 'aria-hidden': 'true' }, h('span')),
+      h('p', { class: 'stats-loading-step' }, data?.progress ?? 'Préparation…'),
+    ]),
+  ]);
+}
+
+function renderStatsHero(stats) {
+  const best = Math.max(0, ...stats.badges.map((badge) => badge.tier));
+  const strength = stats.strengths[0];
+  const focus = stats.recentFocus[0];
+  const earned = stats.badges.filter((badge) => badge.tier > 0).length;
+  const focusText = !focus ? 'Aucune mission classée ces 2 dernières semaines.'
+    : strength && focus !== strength ? `Ces 2 dernières semaines : surtout ${STAT_LABELS[focus]}. Tu élargis ton terrain de chasse.`
+      : `Ces 2 dernières semaines : surtout ${STAT_LABELS[focus]}.`;
+  return h('section', { class: 'stats-hero', 'aria-label': 'Ton rang' }, [
+    renderEmblem('rank', best, 64),
+    h('div', { class: 'stats-hero-text' }, [
+      h('span', { class: 'stats-eyebrow' }, 'Rang actuel'),
+      h('h2', {}, STAT_TIERS[best]),
+      h('p', {}, strength ? `Ta spécialité : ${STAT_LABELS[strength]}.` : 'Termine des missions Logic App, Azure Function ou microservice pour révéler ta spécialité.'),
+      h('p', { class: 'stats-focus' }, focusText),
+    ]),
+    h('div', { class: 'stats-hero-count' }, [h('strong', {}, `${earned}/${stats.badges.length}`), h('span', {}, 'badges obtenus')]),
+  ]);
+}
+
+function renderStrengths(stats) {
+  const rows = STAT_WORKLOADS.map((workload) => {
+    const totals = stats.workloads[workload];
+    return { workload, totals, score: totals.missions * 3 + totals.pullRequests * 2 + totals.reviews };
+  });
+  const max = Math.max(1, ...rows.map((row) => row.score));
+  return h('section', { class: 'stats-panel', 'aria-labelledby': 'stats-strengths-title' }, [
+    h('h2', { id: 'stats-strengths-title' }, 'Forces sur 12 mois'),
+    h('p', { class: 'stats-panel-sub' }, '3 points par mission terminée, 2 par PR fusionnée, 1 par revue.'),
+    h('ul', { class: 'stats-strengths' }, rows.map(({ workload, totals, score }) => h('li', {}, [
+      h('span', { class: 'stats-workload' }, [h('span', { class: `stats-swatch w-${workload}`, 'aria-hidden': 'true' }), STAT_LABELS[workload]]),
+      h('span', { class: 'stats-score' }, formatStatNumber(score)),
+      h('span', { class: 'stats-bar', 'aria-hidden': 'true' }, h('span', { class: `w-${workload}`, style: `width:${Math.round(score / max * 100)}%` })),
+      h('span', { class: 'stats-strength-detail' },
+        `${formatStatNumber(totals.missions)} missions · ${formatStatNumber(totals.pullRequests)} PR · ${formatStatNumber(totals.reviews)} revues · ${formatStatNumber(totals.hours)} h`),
+    ]))),
+  ]);
+}
+
+function renderWeeks(stats) {
+  const totals = stats.weeks.map((week) => STAT_WORKLOADS.reduce((sum, workload) => sum + week.byWorkload[workload].points, 0));
+  const max = Math.max(1, ...totals);
+  const format = new Intl.DateTimeFormat('fr-CA', { day: 'numeric', month: 'short' });
+  const recentFrom = stats.weeks.length - 2;
+  const summary = stats.weeks.map((week, index) => `semaine du ${format.format(new Date(`${week.start}T12:00:00`))} : ${totals[index]}`).join(', ');
+  return h('section', { class: 'stats-panel', 'aria-labelledby': 'stats-weeks-title' }, [
+    h('h2', { id: 'stats-weeks-title' }, 'Activité des 12 dernières semaines'),
+    h('p', { class: 'stats-panel-sub' }, 'Missions terminées, PR fusionnées et revues, par semaine et par domaine.'),
+    h('div', { class: 'stats-weeks', role: 'img', 'aria-label': `Activité par semaine, ${summary}.` }, stats.weeks.map((week, index) => h('div', {
+      class: `stats-week${index >= recentFrom ? ' recent' : ''}`,
+    }, [
+      h('span', { class: 'stats-week-total' }, totals[index] ? String(totals[index]) : ''),
+      h('div', { class: 'stats-week-bar' }, STAT_WORKLOADS.filter((workload) => week.byWorkload[workload].points).map((workload) => h('span', {
+        class: `w-${workload}`, style: `height:${week.byWorkload[workload].points / max * 100}%`,
+      }))),
+      h('span', { class: 'stats-week-label' }, format.format(new Date(`${week.start}T12:00:00`))),
+    ]))),
+    h('ul', { class: 'stats-legend' }, [
+      ...STAT_WORKLOADS.map((workload) => h('li', {}, [h('span', { class: `stats-swatch w-${workload}`, 'aria-hidden': 'true' }), STAT_LABELS[workload]])),
+      h('li', { class: 'stats-legend-recent' }, [h('span', { class: 'stats-swatch recent', 'aria-hidden': 'true' }), '2 dernières semaines']),
+    ]),
+  ]);
+}
+
+function renderBadge(badge) {
+  const progress = badge.next ? Math.min(100, Math.round(badge.value / badge.next * 100)) : 100;
+  return h('li', { class: `stats-badge${badge.tier ? '' : ' locked'}`, 'data-tier': String(badge.tier) }, [
+    renderEmblem(badge.id, badge.tier),
+    h('div', { class: 'stats-badge-body' }, [
+      h('strong', {}, badge.name),
+      h('span', { class: 'stats-badge-tier' }, badge.tier ? badge.tierName : 'À débloquer'),
+      h('span', { class: 'stats-badge-value' }, `${formatStatNumber(badge.value)} ${badge.unit}`),
+      h('span', {
+        class: 'stats-progress', role: 'progressbar', 'aria-label': `Progression : ${badge.name}`,
+        'aria-valuemin': '0', 'aria-valuemax': String(badge.next ?? badge.value), 'aria-valuenow': String(badge.value),
+      }, h('span', { style: `width:${progress}%` })),
+      h('span', { class: 'stats-badge-next' }, badge.next
+        ? `Encore ${formatStatNumber(badge.next - badge.value)} pour ${STAT_TIERS[badge.tier + 1]}`
+        : 'Palier maximal atteint'),
+    ]),
+  ]);
+}
+
+function renderStatistics() {
+  const data = statisticsView.data;
+  const running = data?.status === 'running' || Boolean(statisticsView.request);
+  const disconnected = azureDisconnected() || statisticsView.notConnected;
+  const refreshIcon = icon('refresh', { size: 14 });
+  refreshIcon.setAttribute('aria-hidden', 'true');
+  const refreshButton = h('button', {
+    type: 'button', class: 'refresh-button', 'aria-busy': running ? 'true' : 'false', onclick: () => startStatistics(true),
+  }, [refreshIcon, running ? 'Synchronisation…' : 'Actualiser']);
+  refreshButton.disabled = running || disconnected;
+  const content = h('div', { class: 'stats-page' }, h('div', { class: 'page-header' }, [
+    h('div', {}, [h('h1', {}, 'Statistiques'), h('div', { class: 'sub' }, 'Ton tableau de chasse des 12 derniers mois')]),
+    refreshButton,
+  ]));
+  if (disconnected) {
+    content.appendChild(renderConnectFirst('Dragon Board lira ensuite ton historique pour révéler tes forces et tes badges.'));
+    renderShell('statistics', content);
+    return;
+  }
+  if (statisticsView.error) content.appendChild(h('p', { class: 'error', role: 'alert' }, statisticsView.error));
+  if (data?.status === 'failed' && data.error) {
+    content.appendChild(h('p', { class: 'error', role: 'alert' }, `La synchronisation a échoué : ${data.error}`));
+  }
+  const stats = data?.statistics;
+  if (!stats) {
+    if (running || !data) content.appendChild(renderStatsLoading(data));
+    else content.appendChild(h('button', { type: 'button', onclick: () => startStatistics(true) }, 'Relancer l’analyse'));
+    renderShell('statistics', content);
+    return;
+  }
+  if (data.status === 'running') {
+    content.appendChild(h('p', { class: 'stats-sync', role: 'status' }, `Mise à jour en arrière-plan · ${data.progress ?? 'Préparation…'}`));
+  }
+  content.appendChild(renderStatsHero(stats));
+  content.appendChild(h('div', { class: 'tiles stats-tiles' }, [
+    ['Missions terminées', stats.totals.missions],
+    ['Bugs et issues résolus', stats.totals.bugs],
+    ['Heures déclarées', stats.totals.hours],
+    ['PR fusionnées', stats.totals.pullRequests],
+    ['PR révisées', stats.totals.reviews],
+  ].map(([label, value]) => h('div', { class: 'tile' }, [h('div', { class: 'n' }, formatStatNumber(value)), h('div', { class: 'l' }, label)]))));
+  content.appendChild(h('div', { class: 'stats-grid' }, [renderStrengths(stats), renderWeeks(stats)]));
+  content.appendChild(h('section', { class: 'stats-badges-section', 'aria-labelledby': 'stats-badges-title' }, [
+    h('h2', { id: 'stats-badges-title' }, 'Badges'),
+    h('ul', { class: 'stats-badges' }, stats.badges.map(renderBadge)),
+  ]));
+  const synced = data.syncedAt ? new Intl.DateTimeFormat('fr-CA', { dateStyle: 'long', timeStyle: 'short' }).format(new Date(data.syncedAt)) : null;
+  content.appendChild(h('p', { class: 'stats-footnote' }, `${synced ? `Synchronisé le ${synced}. ` : ''}Historique conservé sur ce poste ; seules les nouveautés sont relues dans Azure DevOps.`));
+  for (const warning of data.warnings ?? []) content.appendChild(h('p', { class: 'stats-footnote warning' }, `Projet non lu : ${warning}`));
+  renderShell('statistics', content);
 }
 
 // ---------- aide et retours ----------
@@ -3137,7 +3418,8 @@ function renderOverview({ focus, refresh = true } = {}) {
   repositoryIndicators = [];
   effortIndicators = [];
   deploymentIndicators = [];
-  if (refresh && !azureRequest && (!state.azureLoadedAt || Date.now() - state.azureLoadedAt >= AZURE_REFRESH_INTERVAL)) {
+  const disconnected = azureDisconnected();
+  if (refresh && !disconnected && !azureRequest && (!state.azureLoadedAt || Date.now() - state.azureLoadedAt >= AZURE_REFRESH_INTERVAL)) {
     refreshAzure();
   }
   const d = state.azure;
@@ -3149,7 +3431,7 @@ function renderOverview({ focus, refresh = true } = {}) {
     'aria-busy': manualAzureRequest ? 'true' : 'false',
     onclick: () => refreshManually(focus),
   }, [refreshIcon, manualAzureRequest ? 'Actualisation…' : 'Actualiser']);
-  refreshButton.disabled = Boolean(manualAzureRequest);
+  refreshButton.disabled = Boolean(manualAzureRequest) || (disconnected && !d);
   const title = h('h1', {}, focus === 'pullrequests' ? 'Pull requests' : focus === 'workitems' ? 'Éléments de travail' : 'Overview');
   greetingEl = focus ? null : title;
   updateGreeting();
@@ -3163,6 +3445,12 @@ function renderOverview({ focus, refresh = true } = {}) {
   ]);
 
   const content = h('div', {}, [header]);
+
+  if (disconnected && !d) {
+    content.appendChild(renderConnectFirst('Dragon Board pourra alors charger tes tâches et tes pull requests.'));
+    renderShell(focus ?? 'overview', content, true);
+    return;
+  }
 
   if (!state.setupNoticeDismissed && !setupNoticeDismissed()) {
     content.appendChild(h('section', { class: 'setup-notice', 'aria-label': 'Premiers pas' }, [
@@ -4106,6 +4394,7 @@ async function renderConnections() {
     try {
       const result = await api('/api/connections/azure-devops', { method: 'POST', body });
       azureGeneration++;
+      resetStatistics();
       pullRequestHistory = null;
       clearRepositoryTracking();
       analysisCache.clear();
@@ -4551,10 +4840,21 @@ async function init() {
   const previousInstance = startupInstance();
   if (!previousInstance) startAnimation();
   void loadStartupChecks();
+  // Un nouveau poste n’a encore aucune connexion : on remplace le chargement voué à l’échec par les premiers pas.
+  const showConnectFirst = () => {
+    if (generation !== startupGeneration || state.azure || !azureDisconnected()) return false;
+    startupVisible = false;
+    clearStartupTimers();
+    renderOverview({ refresh: false });
+    return true;
+  };
+  azureDevOpsStatus().then(() => { if (startupVisible) showConnectFirst(); }, () => {});
   try {
     const data = await loadState();
     if (generation !== startupGeneration) return;
-    if (typeof data.instanceId === 'string' && data.instanceId !== previousInstance) {
+    if (showConnectFirst()) {
+      // Rien d’autre à charger tant qu’Azure DevOps n’est pas connecté.
+    } else if (typeof data.instanceId === 'string' && data.instanceId !== previousInstance) {
       instanceId = data.instanceId;
       if (!startupVisible) startAnimation();
       stateReady = true;
@@ -4565,7 +4865,7 @@ async function init() {
         rememberStartup(data.instanceId);
         if (minimumElapsed) finishStartup();
       }).catch((error) => {
-        if (generation === startupGeneration && startupVisible) {
+        if (generation === startupGeneration && startupVisible && !showConnectFirst()) {
           clearStartupTimers();
           renderStartup(`Erreur de chargement : ${error.message}`, true);
         }

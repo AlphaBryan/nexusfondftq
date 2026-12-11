@@ -131,6 +131,12 @@ const portal = {
   disconnect: vi.fn(async () => ({ connected: false, subscriptionId: null, subscriptions: [] })),
   cliAccess: vi.fn(async () => portalAccess),
 };
+const statisticsState = { status: 'idle' as const, firstSync: false, progress: null, syncedAt: null, warnings: [], statistics: null };
+const statistics = {
+  get: vi.fn(async () => statisticsState),
+  start: vi.fn(async (_account?: string, _refresh?: boolean) => ({ ...statisticsState, status: 'running' as const, firstSync: true })),
+  clear: vi.fn(async () => {}),
+};
 const baseRepositories = {
   get: vi.fn(() => ({ status: 'idle' as const, total: 0, processed: 0, copilotCalls: 0, cacheHits: 0, items: {}, warnings: [] })),
   start: vi.fn<RepositoryAssociations['start']>(),
@@ -155,7 +161,7 @@ beforeAll(async () => {
   app.use(express.json());
   app.use('/api', createApiRouter({ actionsFile, getRepoContext: () => repoContext, sessions, azureAnalysis: analysis, azureConnection: connection, getPullRequestHistory, copilot, azurePortal: portal, repositoryAssociations: baseRepositories,
     getDashboard: async () => ({ accountKey: 'synthetic', workItems: [], contextParents: [], pullRequests: [], errors: [] }),
-    getSetupStatus: async () => setupStatus }));
+    getSetupStatus: async () => setupStatus, statistics }));
 
   server = app.listen(0, '127.0.0.1');
   await new Promise<void>((resolve) => server.once('listening', resolve));
@@ -297,7 +303,7 @@ describe('GET /api/state', () => {
     app.use(express.json());
     app.use('/api', createApiRouter({ actionsFile, getRepoContext: () => repoContext, sessions, azureAnalysis: analysis,
       azureConnection: connection, copilot: { ...copilot, start }, azurePortal: portal, repositoryAssociations: repositories,
-      getDashboard: async () => dashboard, localClones, loadBugReport, logicAppWorkflows: async () => ['Source/Wf/workflow.json'] }));
+      getDashboard: async () => dashboard, localClones, loadBugReport, logicAppWorkflows: async () => ['Source/Wf/workflow.json'], statistics }));
     const local = app.listen(0, '127.0.0.1');
     await new Promise<void>((resolve) => local.once('listening', resolve));
     const address = local.address();
@@ -396,7 +402,7 @@ describe('GET /api/state', () => {
     app.use('/api', createApiRouter({
       actionsFile, getRepoContext: () => repoContext, sessions, copilot,
       azureConnection: connection, repositoryAssociations: repositories, getDashboard: async () => dashboard,
-      getPullRequestHistory: async () => history,
+      getPullRequestHistory: async () => history, statistics,
     }));
     const local = app.listen(0, '127.0.0.1');
     await new Promise<void>((resolve) => local.once('listening', resolve));
@@ -462,12 +468,31 @@ describe('GET /api/state', () => {
       body: JSON.stringify({ method: 'none' }),
     });
     expect(changed.status).toBe(200);
+    expect(statistics.clear).toHaveBeenCalled();
     release(history);
     const result = await request;
     expect(result.status).toBe(502);
     expect(await result.json()).toEqual({
       error: 'Impossible de charger l’historique des PR : La connexion Azure DevOps a changé pendant le chargement. Réessaie.',
     });
+  });
+
+  it('sert les statistiques en cache et ne lance la collecte que pour une requête locale connectée', async () => {
+    expect(await (await fetch(`${baseUrl}/api/statistics`)).json()).toMatchObject({ status: 'idle', statistics: null });
+    const post = (body: unknown, origin = baseUrl) => fetch(`${baseUrl}/api/statistics`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json', Origin: origin }, body: JSON.stringify(body),
+    });
+    expect((await post({}, 'https://example.invalid')).status).toBe(403);
+    expect((await post({ refresh: 'oui' })).status).toBe(400);
+    connection.status.mockResolvedValueOnce({ method: 'none' as never, connected: false });
+    const disconnected = await post({});
+    expect(disconnected.status).toBe(409);
+    expect(await disconnected.json()).toMatchObject({ code: 'not-connected' });
+    expect(statistics.start).not.toHaveBeenCalled();
+    const started = await post({ refresh: true });
+    expect(started.status).toBe(202);
+    expect(await started.json()).toMatchObject({ status: 'running', firstSync: true });
+    expect(statistics.start).toHaveBeenCalledWith(undefined, true);
   });
 
   it('retourne le repoContext et les actions resolues', async () => {

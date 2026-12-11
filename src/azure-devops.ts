@@ -144,7 +144,7 @@ export interface AzureDashboard {
   errors: Array<{ project: string; section: string; message: string }>;
 }
 
-async function loadScope(call: Awaited<ReturnType<typeof createAzureClient>>['call']) {
+export async function loadScope(call: Awaited<ReturnType<typeof createAzureClient>>['call']) {
   const identity = await call(
     '/_apis/connectionData?connectOptions=none&lastChangeId=-1&lastChangeId64=-1',
     z.object({ authenticatedUser: z.object({

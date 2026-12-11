@@ -18,6 +18,7 @@ import { LocalClones, type CloneResolution } from '../local-clones.js';
 import { compareWorkflowTool, createEvidenceDirectory, isInvestigableType, loadBugReport, logicAppWorkflows, removeEvidenceDirectory } from '../bug-investigation.js';
 import { isLocalJsonRequest } from './local-origin.js';
 import { getSetupStatus } from '../setup.js';
+import { StatisticsService } from '../statistics.js';
 import type { ActionsFile, FormValues, ResolvedAction } from '../actions/types.js';
 import type { RepoContext } from '../context/types.js';
 import type { PtySessionManager } from './pty-session-manager.js';
@@ -41,6 +42,7 @@ export interface RouteDeps {
   loadBugReport?: typeof loadBugReport;
   logicAppWorkflows?: typeof logicAppWorkflows;
   getSetupStatus?: typeof getSetupStatus;
+  statistics?: Pick<StatisticsService, 'get' | 'start' | 'clear'>;
 }
 
 function cloneView(resolution: CloneResolution) {
@@ -74,6 +76,7 @@ export function createApiRouter(deps: RouteDeps): Router {
   const implementation = deps.implementation ?? new ImplementationService();
   const repositories = deps.repositoryAssociations ?? new RepositoryAssociations((prompt, signal) => copilot.associateRepositories(prompt, signal));
   const localClones = deps.localClones ?? new LocalClones();
+  const statistics = deps.statistics ?? new StatisticsService();
   const knownRepository = (repositoryId: string): Repository | undefined => {
     for (const association of Object.values(repositories.get().items)) {
       const match = [...association.matches, ...(association.suggestions ?? [])].find((entry) => entry.repository.id === repositoryId);
@@ -169,6 +172,26 @@ export function createApiRouter(deps: RouteDeps): Router {
     } catch (error) {
       res.status(502).json({ error: `Impossible de charger l’historique des PR : ${toMessage(error)}` });
     }
+  });
+
+  router.get('/statistics', async (_req, res) => {
+    res.set('Cache-Control', 'no-store');
+    try { res.json({ ...(await statistics.get()), azureConnectionRevision }); }
+    catch (error) { res.status(500).json({ error: `Impossible de lire les statistiques : ${toMessage(error)}` }); }
+  });
+
+  router.post('/statistics', async (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    if (!isLocalJsonRequest(req)) { res.status(403).json({ error: 'Requête locale invalide.' }); return; }
+    const body = z.object({ refresh: z.boolean().optional() }).strict().safeParse(req.body as unknown);
+    if (!body.success) { res.status(400).json({ error: 'Options de statistiques invalides.' }); return; }
+    try {
+      if (!(await connection.status()).connected) {
+        res.status(409).json({ error: 'Connecte Azure DevOps dans Connexions et outils.', code: 'not-connected' });
+        return;
+      }
+      res.status(202).json({ ...(await statistics.start(undefined, body.data.refresh === true)), azureConnectionRevision });
+    } catch (error) { res.status(500).json({ error: toMessage(error) }); }
   });
 
   router.get('/azure-devops/repositories', (_req, res) => {
@@ -443,6 +466,7 @@ export function createApiRouter(deps: RouteDeps): Router {
       analysisCache.clear();
       analysisRequests.clear();
       await repositories.clear();
+      await statistics.clear();
       await copilot.clear();
       res.json({ method: body.method === 'browser' ? 'cli' : body.method, connected: body.method !== 'none', azureConnectionRevision });
     } catch (error) {
