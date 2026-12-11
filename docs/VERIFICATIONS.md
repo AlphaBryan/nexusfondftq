@@ -128,7 +128,7 @@ officiel)** :
 `source` est soit un chemin local relatif (plugin vendu dans le même repo que la
 marketplace), soit un objet `{ "source": "github", "repo": "owner/repo", "path": "..." }`
 pour un plugin hébergé ailleurs. **Les deux options nous intéressent** : pour
-Dragon Slayers Board, le plus simple est que `marketplace.json` et le plugin
+Dragon Board, le plus simple est que `marketplace.json` et le plugin
 `team-toolkit` vivent dans le même repo (`source: "./plugins/team-toolkit"`).
 
 **Format `SKILL.md` confirmé (lu directement depuis le vrai fichier installé)** :

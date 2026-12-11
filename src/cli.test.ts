@@ -50,7 +50,7 @@ describe('adresse locale du hub', () => {
     const second = await launch(['--no-open']);
     expect(first.listen).toHaveBeenCalledWith(6144, '127.0.0.1');
     expect(second.listen).toHaveBeenCalledWith(6144, '127.0.0.1');
-    expect(console.log).toHaveBeenCalledWith(expect.stringContaining('Dragon Slayers Board est demarre'));
+    expect(console.log).toHaveBeenCalledWith(expect.stringContaining('Dragon Board est demarre'));
     expect(console.log).toHaveBeenCalledWith(expect.stringContaining('http://localhost:6144/'));
     expect(open).not.toHaveBeenCalled();
   });

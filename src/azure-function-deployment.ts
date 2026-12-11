@@ -17,9 +17,9 @@ const metadataSchema = z.object({
   slotName: z.string().max(200).optional(), repository: z.string().max(200).optional(),
 });
 
-type AzureCommand = (args: string[], env: Record<string, string>, signal: AbortSignal) => Promise<string>;
+export type AzureCommand = (args: string[], env: Record<string, string>, signal: AbortSignal) => Promise<string>;
 
-const runAzure: AzureCommand = async (args, env, signal) => {
+export const runAzure: AzureCommand = async (args, env, signal) => {
   try {
     const result = await execa('az', args, { env, cancelSignal: signal, timeout: 30000, windowsHide: true });
     return result.stdout;

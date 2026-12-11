@@ -94,7 +94,7 @@ async function runServer(cwd: string, shouldOpenBrowser: boolean, port = 6144): 
     const onError = (error: NodeJS.ErrnoException) => {
       server.off('listening', onListening);
       reject(error.code === 'EADDRINUSE'
-        ? new Error(`Le port ${port} est déjà utilisé. Ferme l'autre instance de Dragon Slayers Board ou utilise --port <numéro> pour choisir un autre port.`, { cause: error })
+        ? new Error(`Le port ${port} est déjà utilisé. Ferme l'autre instance de Dragon Board ou utilise --port <numéro> pour choisir un autre port.`, { cause: error })
         : error);
     };
     const onListening = () => {
@@ -107,7 +107,7 @@ async function runServer(cwd: string, shouldOpenBrowser: boolean, port = 6144): 
   });
   const url = `http://localhost:${port}/`;
 
-  console.log(`Dragon Slayers Board est demarre sur ${url} — Ctrl+C pour arreter.`);
+  console.log(`Dragon Board est demarre sur ${url} — Ctrl+C pour arreter.`);
   if (shouldOpenBrowser) {
     await open(url);
   }

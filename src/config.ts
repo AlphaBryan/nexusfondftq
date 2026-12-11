@@ -50,18 +50,18 @@ function readOrganization(): string {
     contents = readFileSync(HUB_CONFIG_PATH, 'utf8');
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return 'https://fstq.visualstudio.com';
-    throw new Error(`Impossible de lire la configuration de Dragon Slayers Board (${HUB_CONFIG_PATH}).`, { cause: error });
+    throw new Error(`Impossible de lire la configuration de Dragon Board (${HUB_CONFIG_PATH}).`, { cause: error });
   }
   let parsed: unknown;
   try {
     parsed = JSON.parse(contents) as unknown;
   } catch (error) {
-    throw new Error(`Le fichier de configuration de Dragon Slayers Board n’est pas un JSON valide (${HUB_CONFIG_PATH}).`, { cause: error });
+    throw new Error(`Le fichier de configuration de Dragon Board n’est pas un JSON valide (${HUB_CONFIG_PATH}).`, { cause: error });
   }
   try {
     return parseHubConfig(parsed);
   } catch (error) {
-    throw new Error(`Configuration de Dragon Slayers Board invalide (${HUB_CONFIG_PATH}) : ${error instanceof Error ? error.message : String(error)}`);
+    throw new Error(`Configuration de Dragon Board invalide (${HUB_CONFIG_PATH}) : ${error instanceof Error ? error.message : String(error)}`);
   }
 }
 

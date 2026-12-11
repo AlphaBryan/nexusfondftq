@@ -97,7 +97,7 @@ export class CalendarStore {
         await new Promise((resolve) => setTimeout(resolve, 50));
       }
     }
-    if (!lock) throw new CalendarError(`Le calendrier est occupé. Ferme les autres instances de Dragon Slayers Board ; si le problème persiste après un arrêt inattendu, supprime le fichier ${lockPath}.`, 503);
+    if (!lock) throw new CalendarError(`Le calendrier est occupé. Ferme les autres instances de Dragon Board ; si le problème persiste après un arrêt inattendu, supprime le fichier ${lockPath}.`, 503);
     try {
       return await operation();
     } finally {
