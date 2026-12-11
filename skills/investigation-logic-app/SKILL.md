@@ -167,6 +167,26 @@ $r.value | ForEach-Object { "$($_.name) | $($_.properties.status) | $($_.propert
   le code l'établit réellement ; sinon `hypothesis`. Si une catégorie de
   preuve manque, écris ce qui manque. `fix` : correctif proposé (expression
   Logic Apps) **non appliqué**, avec ses limites.
+- `codeReview` : les fichiers du clone **réellement ouverts avec `view`** et
+  ce qu'ils montrent. Le hub mesure les lectures : un fichier cité sans avoir
+  été lu est une erreur.
+- `proposedFix` : le correctif concret de la cause principale, **non
+  appliqué**. Avant de le rédiger, relis les fichiers à modifier et vérifie
+  que la modification est cohérente avec le reste du workflow (types,
+  paramètres par environnement, actions qui en dépendent).
+  - `changes` : une entrée par fichier, avec la modification exacte
+    (expression, action, paramètre). Liste vide si le correctif n'est pas
+    dans le code (secret, accès, décision d'une autre équipe).
+  - `baseBranch` : la branche par défaut (souvent `main`) ; ou la branche
+    concernée si le ticket, le commit fautif ou l'environnement l'indique
+    (ex. correctif attendu sur une branche de version). Vérifie qu'elle
+    existe (`git branch -a`).
+  - `tests` : comment valider (test unitaire ou build local, comparaison du
+    workflow, exécution ciblée, message de test hors production via
+    `send-logic-app-test-message` avec consentement).
+  - `confidence` : `high` seulement si le code et Azure établissent la cause.
+  Le développeur peut ensuite demander au hub d'implémenter ce correctif dans
+  une branche séparée ; l'investigation elle-même ne modifie rien.
 - `decisions` : ce qui dépend d'une autre équipe (ex. API en aval exigeant
   encore un champ que l'analyse disait de retirer).
 - `unverified` : ce qui n'a pas pu être vérifié (entrées sécurisées, accès

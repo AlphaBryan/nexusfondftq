@@ -44,6 +44,8 @@ let repositoryIndicators = [];
 let timeIndicators = [];
 let effortIndicators = [];
 let deploymentIndicators = [];
+let investigationIndicators = [];
+let investigationTimer = null;
 let estimateTracking = null;
 let startupChecksPromise = null;
 let azureDevOpsStatusPromise = null;
@@ -230,6 +232,8 @@ const NAV_SECTIONS = [
 ];
 
 function renderShell(activeNavId, contentEl, dashboardVisible = false) {
+  if (activeNavId !== 'statistics') dismissStatisticsReward?.();
+  if (activeNavId !== 'workitems') clearInvestigationPolling();
   state.activeNav = activeNavId;
   state.dashboardVisible = dashboardVisible;
   if (activeNavId !== 'overview' || !dashboardVisible) greetingEl = null;
@@ -260,6 +264,12 @@ function renderShell(activeNavId, contentEl, dashboardVisible = false) {
         const badge = h('span', { class: 'nav-badge', role: 'status', 'aria-live': 'polite' });
         notificationBadges[item.id] = badge;
         button.appendChild(badge);
+      }
+      if (item.id === 'statistics') {
+        statisticsNavButton = button;
+        statisticsNavDot = h('span', { class: 'help-nav-dot stats-nav-dot', 'aria-hidden': 'true' });
+        button.appendChild(statisticsNavDot);
+        updateStatisticsIndicator();
       }
       if (item.id === 'help') {
         helpNavButton = button;
@@ -330,6 +340,7 @@ function dismissSetupNotice() {
 }
 
 function renderScreen(screenEl) {
+  dismissStatisticsTooltip?.();
   disposeCopilotView?.();
   disposeCopilotView = null;
   appEl.innerHTML = '';
@@ -337,6 +348,7 @@ function renderScreen(screenEl) {
 }
 
 function navigate(navId) {
+  if (state.azureDevOpsConnected === true && navId !== 'statistics') void loadStatisticsCache();
   if (navId === 'connexions' || navId === 'configuration') return renderConnections();
   if (navId === 'help') return renderHelp();
   if (navId === 'calendar') return openCalendar();
@@ -378,11 +390,101 @@ const STAT_TIERS = ['Apprenti', 'Écuyer', 'Chevalier', 'Tueur de dragons', 'Lé
 const BADGE_TEXT = { 'logic-app': 'LA', 'azure-function': 'AF', microservice: 'MS' };
 const BADGE_ICON = { bugs: 'bug', 'pull-requests': 'pull', reviews: 'comment', hours: 'clock', versatile: 'spark', rank: 'star' };
 const STATISTICS_POLL_MS = 1500;
-let statisticsView = { data: null, error: null, notConnected: false, request: null, timer: null };
+let dismissStatisticsTooltip = null;
+let statisticsNavButton = null;
+let statisticsNavDot = null;
+const statisticsSeen = new Map();
+let dismissStatisticsReward = null;
+const newStatisticsView = () => ({ data: null, error: null, notConnected: false, request: null, cacheRequest: null, revision: 0, timer: null, pending: [], storageError: false });
+let statisticsView = newStatisticsView();
 
 function resetStatistics() {
+  dismissStatisticsReward?.();
   window.clearTimeout(statisticsView.timer);
-  statisticsView = { data: null, error: null, notConnected: false, request: null, timer: null };
+  statisticsView = newStatisticsView();
+  updateStatisticsIndicator();
+}
+
+// Les nouveaux caches fournissent le rang global par XP; les anciens gardent leur repli historique.
+function statisticsRank(stats) {
+  return stats.rank ? stats.rank.tier : Math.max(0, ...(stats.badges ?? []).map((badge) => badge.tier));
+}
+
+function statisticsSeenKey(account) {
+  return 'nexus-fondftq:statistics-seen:' + account;
+}
+
+function saveStatisticsSeen(account, seen) {
+  statisticsSeen.set(account, seen);
+  try { localStorage.setItem(statisticsSeenKey(account), JSON.stringify(seen)); }
+  catch { statisticsView.storageError = true; }
+}
+
+function detectStatisticsRewards(data) {
+  const account = data.accountKey;
+  statisticsView.pending = [];
+  if (!account || !data.statistics) return;
+  let seen = statisticsSeen.get(account);
+  if (!seen) {
+    try {
+      const saved = JSON.parse(localStorage.getItem(statisticsSeenKey(account)) ?? 'null');
+      if (saved && typeof saved === 'object' && !Array.isArray(saved)
+        && Object.values(saved).every((tier) => Number.isInteger(tier) && tier >= 0 && tier <= 4)) seen = saved;
+    } catch { statisticsView.storageError = true; }
+  }
+  // Premier passage : référence silencieuse, sans avalanche de récompenses historiques.
+  if (!seen) {
+    seen = Object.fromEntries(data.statistics.badges.map((badge) => [badge.id, badge.tier]));
+    saveStatisticsSeen(account, seen);
+  }
+  statisticsSeen.set(account, seen);
+  statisticsView.pending = data.statistics.badges.filter((badge) => badge.tier > (seen[badge.id] ?? 0));
+}
+
+function updateStatisticsIndicator() {
+  const pending = statisticsView.pending.length > 0;
+  if (statisticsNavDot) statisticsNavDot.hidden = !pending;
+  if (statisticsNavButton) {
+    statisticsNavButton.setAttribute('aria-label', pending ? 'Statistiques — nouveaux paliers de badges' : 'Statistiques');
+    statisticsNavButton.setAttribute('title', pending ? 'Nouveaux paliers de badges à découvrir' : 'Statistiques');
+  }
+}
+
+// GET lit seulement le cache local. Aucun démarrage de collecte hors de la section.
+function loadStatisticsCache() {
+  const view = statisticsView;
+  if (azureDisconnected() || view.request) return Promise.resolve();
+  if (view.cacheRequest) return view.cacheRequest;
+  const revision = ++view.revision;
+  const connection = state.azureConnectionRevision;
+  view.cacheRequest = api('/api/statistics').then((data) => {
+    if (view !== statisticsView || revision !== view.revision
+      || (connection && connection !== state.azureConnectionRevision)) return;
+    const changed = Boolean(view.error) || JSON.stringify(view.data) !== JSON.stringify(data);
+    applyStatistics(data);
+    view.error = null;
+    if (changed) rerenderStatistics();
+  }).catch((error) => {
+    if (view === statisticsView && revision === view.revision) {
+      view.error = 'Cache des statistiques indisponible : ' + error.message;
+      rerenderStatistics();
+    }
+  }).finally(() => {
+    if (view !== statisticsView) return;
+    view.cacheRequest = null;
+    scheduleStatisticsPoll();
+  });
+  return view.cacheRequest;
+}
+
+// Ne mémoriser que le badge effectivement présenté, jamais toute la file en attente.
+function acknowledgeStatisticsReward(view, badge, account) {
+  if (view !== statisticsView || !account) return;
+  const seen = { ...statisticsSeen.get(account) };
+  seen[badge.id] = Math.max(seen[badge.id] ?? 0, badge.tier);
+  saveStatisticsSeen(account, seen);
+  detectStatisticsRewards(view.data);
+  updateStatisticsIndicator();
 }
 
 function formatStatNumber(value) {
@@ -398,8 +500,11 @@ function validStatistics(data) {
 
 function applyStatistics(data) {
   if (!validStatistics(data)) throw new Error('Statistiques invalides. Réessaie avec Actualiser.');
+  if (statisticsView.data?.accountKey !== data.accountKey) dismissStatisticsReward?.();
   statisticsView.data = data;
   statisticsView.notConnected = false;
+  detectStatisticsRewards(data);
+  updateStatisticsIndicator();
 }
 
 function rerenderStatistics() {
@@ -407,21 +512,31 @@ function rerenderStatistics() {
 }
 
 function scheduleStatisticsPoll() {
-  window.clearTimeout(statisticsView.timer);
-  if (statisticsView.data?.status !== 'running' || state.activeNav !== 'statistics') return;
   const view = statisticsView;
+  window.clearTimeout(view.timer);
+  if (azureDisconnected()) return;
+  // GET ne lance aucune collecte Azure. Continuer hors section, même si le
+  // premier cache est vide : un calcul peut finir en arrière-plan.
   view.timer = window.setTimeout(() => {
-    api('/api/statistics').then((data) => { if (view === statisticsView) applyStatistics(data); })
-      .catch((error) => { if (view === statisticsView) view.error = error.message; })
-      .finally(() => { if (view !== statisticsView) return; rerenderStatistics(); scheduleStatisticsPoll(); });
-  }, STATISTICS_POLL_MS);
+    if (view !== statisticsView) return;
+    if (document.visibilityState === 'hidden') scheduleStatisticsPoll();
+    else void loadStatisticsCache();
+  }, view.data?.status === 'running' ? STATISTICS_POLL_MS : 5000);
 }
+
+window.addEventListener('focus', () => {
+  if (state.azureDevOpsConnected === true) void loadStatisticsCache();
+});
+document.addEventListener?.('visibilitychange', () => {
+  if (document.visibilityState !== 'hidden' && state.azureDevOpsConnected === true) void loadStatisticsCache();
+});
 
 /** Demande au serveur de rafraîchir l’historique ; il ne relit Azure que si le cache est absent ou ancien, sauf `refresh`. */
 function startStatistics(refresh = false) {
   if (statisticsView.request) return statisticsView.request;
   const view = statisticsView;
   view.error = null;
+  ++view.revision; // Une ancienne lecture GET ne doit pas écraser le POST.
   view.request = api('/api/statistics', { method: 'POST', body: { refresh } })
     .then((data) => { if (view === statisticsView) applyStatistics(data); })
     .catch((error) => {
@@ -468,7 +583,7 @@ function renderStatsLoading(data) {
 }
 
 function renderStatsHero(stats) {
-  const best = Math.max(0, ...stats.badges.map((badge) => badge.tier));
+  const best = statisticsRank(stats);
   const strength = stats.strengths[0];
   const focus = stats.recentFocus[0];
   const earned = stats.badges.filter((badge) => badge.tier > 0).length;
@@ -485,6 +600,182 @@ function renderStatsHero(stats) {
     ]),
     h('div', { class: 'stats-hero-count' }, [h('strong', {}, `${earned}/${stats.badges.length}`), h('span', {}, 'badges obtenus')]),
   ]);
+}
+
+function renderStatsRanks(stats) {
+  const best = statisticsRank(stats);
+  const rank = stats.rank;
+  const thresholds = rank?.thresholds ?? [0, 150, 400, 1300, 2500];
+  // Repli de présentation pour les anciens caches qui ne contiennent pas encore le détail XP.
+  const candidates = rank ? [] : stats.badges.filter((badge) => badge.thresholds?.[best] > 0)
+    .map((badge) => ({ badge, target: badge.thresholds[best], ratio: badge.value / badge.thresholds[best] }))
+    .sort((a, b) => b.ratio - a.ratio);
+  const closest = candidates[0];
+  const sourceNames = { missions: 'Missions', bugs: 'Bugs et issues résolus', pullRequests: 'PR fusionnées', reviews: 'PR révisées', hours: 'Heures déclarées' };
+  const sourceWeights = { missions: 10, bugs: 5, pullRequests: 4, reviews: 3, hours: 1 };
+  const progress = rank ? Math.max(0, Math.min(1, rank.progress)) : 0;
+  const remaining = rank?.next == null ? 0 : Math.max(0, rank.next - rank.xp);
+  const xpDetails = rank ? [
+    h('div', { class: 'stats-xp-total' }, [h('strong', {}, formatStatNumber(rank.xp) + ' XP'), h('span', {}, 'XP cumulée')]),
+    rank.next !== null
+      ? h('div', { class: 'stats-xp-next' }, [
+        h('p', {}, 'Encore ' + formatStatNumber(remaining) + ' XP pour ' + STAT_TIERS[best + 1] + '.'),
+        h('div', { class: 'stats-progress stats-rank-progress', role: 'progressbar', 'aria-label': 'Progression vers ' + STAT_TIERS[best + 1],
+          'aria-valuemin': '0', 'aria-valuemax': '100', 'aria-valuenow': String(Math.round(progress * 100)) },
+        h('span', { style: 'width:' + Math.round(progress * 100) + '%' })),
+      ])
+      : h('p', { class: 'stats-xp-next' }, 'Rang maximal atteint : aucune étape XP suivante.'),
+    Array.isArray(rank.sources) && rank.sources.length
+      ? h('ul', { class: 'stats-xp-sources', 'aria-label': 'Répartition des XP par source' }, rank.sources.map((source) => {
+        const name = sourceNames[source.source] ?? source.source;
+        const weight = sourceWeights[source.source];
+        return h('li', {}, name + ' : ' + formatStatNumber(source.count) + (weight ? ' × ' + weight : '') + ' = ' + formatStatNumber(source.xp) + ' XP');
+      }))
+      : h('p', { class: 'muted' }, 'Détail des XP par source indisponible.'),
+  ] : [h('p', { class: 'stats-xp-unavailable' }, 'Le rang global se calcule avec l’XP cumulée. Ce cache ancien ne contient pas encore le détail XP; actualise les statistiques pour le consulter.')];
+  const details = h('details', { class: 'stats-ranks stats-panel', ontoggle: () => { statisticsView.ranksOpen = details.open; } }, [
+    h('summary', {}, 'Échelle des rangs'),
+    h('p', { class: 'stats-panel-sub' }, 'Le rang global dépend de l’XP cumulée; les paliers de chaque badge restent indépendants.'),
+    ...xpDetails,
+    h('ol', { class: 'stats-rank-list' }, STAT_TIERS.map((name, tier) => h('li', {
+      class: tier === best ? 'current' : '', ...(tier === best ? { 'aria-current': 'step' } : {}),
+    }, [renderEmblem('rank', tier, 32), h('strong', {}, name), h('span', { class: 'stats-rank-threshold' }, formatStatNumber(thresholds[tier] ?? [0, 150, 400, 1300, 2500][tier]) + ' XP'), h('span', { class: 'stats-rank-status' }, tier === best ? 'Tu es ici' : tier < best ? 'Rang franchi' : 'À atteindre')]))),
+    ...(!rank ? [h('p', {}, best === 4 ? 'Légende : rang maximal atteint.' : closest
+      ? 'Vers ' + STAT_TIERS[best + 1] + ' : encore ' + formatStatNumber(Math.max(0, closest.target - closest.badge.value)) + ' pour « ' + closest.badge.name + ' » (' + formatStatNumber(closest.badge.value) + ' / ' + formatStatNumber(closest.target) + ' ' + closest.badge.unit + ').'
+      : 'Consulte les prochains paliers des badges pour progresser. Les seuils détaillés ne sont pas disponibles dans ce cache.')]
+      : best === 4 ? [h('p', {}, 'Légende : rang maximal atteint.')]
+        : [h('p', {}, 'Ton rang actuel est ' + (rank.name ?? STAT_TIERS[best]) + ', au seuil de ' + formatStatNumber(rank.floor) + ' XP.')]),
+    ...(!rank && best < 4 && closest ? [h('div', {
+      class: 'stats-progress', role: 'progressbar', 'aria-label': 'Vers ' + STAT_TIERS[best + 1] + ' avec ' + closest.badge.name,
+      'aria-valuemin': '0', 'aria-valuemax': String(closest.target), 'aria-valuenow': String(Math.min(closest.target, closest.badge.value)),
+    }, h('span', { style: 'width:' + Math.min(100, closest.ratio * 100) + '%' }))] : []),
+  ]);
+  details.open = Boolean(statisticsView.ranksOpen);
+  return details;
+}
+
+// Hors du shell : un rafraîchissement ne redémarre ni la scène ni le focus.
+function revealStatisticsRewards() {
+  const view = statisticsView;
+  if (dismissStatisticsReward || !view.pending.length || state.activeNav !== 'statistics') return;
+  const account = view.data?.accountKey;
+  const previousFocus = document.activeElement;
+  const reduced = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+  const dialog = h('dialog', { class: 'stats-reveal-dialog stats-page', 'aria-label': 'Récompenses', 'aria-describedby': 'stats-reveal-announcement' });
+  const announcement = h('div', { id: 'stats-reveal-announcement', class: 'stats-reveal-announcement', 'aria-live': 'polite', 'aria-atomic': 'true' });
+  const stage = h('div', { class: 'stats-reveal-stage' });
+  let timer = null;
+  let active = true;
+  let flying = false;
+  let badge;
+  let medal;
+  let flight;
+  const presented = new Set();
+  const later = (callback, delay) => {
+    window.clearTimeout(timer);
+    timer = window.setTimeout(callback, delay);
+  };
+  const finish = () => {
+    if (!active) return;
+    active = false;
+    window.clearTimeout(timer);
+    flight?.cancel();
+    dialog.close();
+    dialog.remove();
+    dismissStatisticsReward = null;
+    if (previousFocus?.isConnected && previousFocus !== document.body && previousFocus !== document.documentElement && !previousFocus.disabled) previousFocus.focus({ preventScroll: true });
+    else if (state.activeNav === 'statistics') document.querySelector?.('.refresh-button')?.focus({ preventScroll: true });
+  };
+  dismissStatisticsReward = finish;
+  const next = () => {
+    if (!active || view !== statisticsView || state.activeNav !== 'statistics') { finish(); return; }
+    badge = view.pending.find((candidate) => !presented.has(candidate.id + ':' + candidate.tier));
+    if (!badge) { finish(); return; }
+    presented.add(badge.id + ':' + badge.tier);
+    flying = false;
+    dialog.setAttribute('data-phase', 'reveal');
+    stage.innerHTML = '';
+    announcement.innerHTML = '';
+    medal = h('div', { class: 'stats-reveal-medal', 'aria-hidden': 'true' });
+    const coin = h('div', { class: 'stats-medal-coin', 'data-tier': String(badge.tier) }, [
+      ...Array.from({ length: 9 }, (_, i) => h('span', { class: 'stats-medal-layer', style: 'transform:translateZ(' + (i * 2 - 8) + 'px)' })),
+      h('span', { class: 'stats-medal-face stats-medal-back' }, renderEmblem(badge.id, badge.tier, 138)),
+      h('span', { class: 'stats-medal-face stats-medal-front' }, [renderEmblem(badge.id, badge.tier, 138), h('i', { class: 'stats-medal-shine' })]),
+    ]);
+    medal.appendChild(coin);
+    stage.appendChild(h('div', { class: 'stats-reveal-rays', 'aria-hidden': 'true' }));
+    stage.appendChild(h('div', { class: 'stats-reveal-particles', 'aria-hidden': 'true' }, Array.from({ length: 12 }, (_, i) => h('i', { style: '--angle:' + i * 30 + 'deg;--delay:' + (i % 3) * 70 + 'ms' }))));
+    stage.appendChild(medal);
+    announcement.appendChild(h('p', { class: 'stats-eyebrow' }, 'Palier obtenu'));
+    announcement.appendChild(h('h2', {}, badge.name));
+    announcement.appendChild(h('p', { class: 'stats-reveal-tier' }, badge.tierName));
+    announcement.appendChild(h('p', {}, formatStatNumber(badge.value) + ' ' + badge.unit));
+    button.focus({ preventScroll: true });
+    later(arrive, reduced ? 1800 : 2700);
+  };
+  const complete = () => {
+    if (!active) return;
+    acknowledgeStatisticsReward(view, badge, account);
+    renderStatistics();
+    const target = document.querySelector?.('[data-badge-id="' + badge.id + '"]');
+    if (!reduced) target?.animate?.([
+      { transform: 'scale(1)', borderColor: 'var(--brand-orange)' },
+      { transform: 'scale(1.035)', offset: 0.4, borderColor: 'var(--brand-orange)' },
+      { transform: 'scale(1)' },
+    ], { duration: 450, easing: 'cubic-bezier(0.2,0,0,1)' });
+    dialog.setAttribute('data-phase', 'arrival');
+    later(next, reduced ? 180 : 450);
+  };
+  const arrive = () => {
+    if (!active || flying) return;
+    flying = true;
+    window.clearTimeout(timer);
+    // Garder le focus dans la modale, pas sur le bouton qui devient invisible.
+    dialog.focus({ preventScroll: true });
+    dialog.setAttribute('data-phase', 'flight');
+    const target = document.querySelector?.('[data-badge-id="' + badge.id + '"] > .stats-emblem');
+    // La vraie carte entre dans la fenêtre AVANT la mesure des rectangles (FLIP).
+    if (!reduced && target && medal.animate) {
+      target.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' });
+      const from = medal.getBoundingClientRect();
+      const to = target.getBoundingClientRect();
+      const dx = to.left + to.width / 2 - from.left - from.width / 2;
+      const dy = to.top + to.height / 2 - from.top - from.height / 2;
+      const scale = to.width / from.width;
+      const transform = (x, y, k) => 'translate(' + x + 'px, ' + y + 'px) scale(' + k + ')';
+      flight = medal.animate([
+        { transform: transform(0, 0, 1) },
+        { transform: transform(dx * 0.32, dy * 0.22 - 24, 0.78), offset: 0.32 },
+        { transform: transform(dx * 0.7, dy * 0.62 - 16, 0.43), offset: 0.68 },
+        { transform: transform(dx, dy, scale) },
+      ], { duration: 650, easing: 'cubic-bezier(0.4,0,0.2,1)', fill: 'forwards' });
+      later(complete, 650);
+    } else later(complete, reduced ? 180 : 0);
+  };
+  const skip = () => {
+    if (flying) {
+      flight?.finish();
+      window.clearTimeout(timer);
+      if (dialog.getAttribute('data-phase') === 'arrival') next();
+      else complete();
+    } else arrive();
+  };
+  const button = h('button', { type: 'button', class: 'stats-reveal-skip', onclick: (event) => { event.stopPropagation(); skip(); } }, 'Passer');
+  dialog.appendChild(h('p', { class: 'stats-reveal-caption' }, 'Ton tableau de chasse s’agrandit'));
+  dialog.appendChild(stage);
+  dialog.appendChild(announcement);
+  dialog.appendChild(button);
+  dialog.addEventListener('keydown', (event) => {
+    if (event.key === 'Tab') { event.preventDefault(); (flying ? dialog : button).focus({ preventScroll: true }); }
+    if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); skip(); }
+  });
+  dialog.addEventListener('click', skip);
+  dialog.addEventListener('cancel', (event) => { event.preventDefault(); skip(); });
+  dialog.addEventListener('close', finish);
+  document.body.appendChild(dialog);
+  dialog.showModal();
+  button.focus();
+  next();
 }
 
 function renderStrengths(stats) {
@@ -510,20 +801,83 @@ function renderWeeks(stats) {
   const totals = stats.weeks.map((week) => STAT_WORKLOADS.reduce((sum, workload) => sum + week.byWorkload[workload].points, 0));
   const max = Math.max(1, ...totals);
   const format = new Intl.DateTimeFormat('fr-CA', { day: 'numeric', month: 'short' });
+  const weekFormat = new Intl.DateTimeFormat('fr-CA', { day: 'numeric', month: 'long', year: 'numeric' });
   const recentFrom = stats.weeks.length - 2;
-  const summary = stats.weeks.map((week, index) => `semaine du ${format.format(new Date(`${week.start}T12:00:00`))} : ${totals[index]}`).join(', ');
   return h('section', { class: 'stats-panel', 'aria-labelledby': 'stats-weeks-title' }, [
     h('h2', { id: 'stats-weeks-title' }, 'Activité des 12 dernières semaines'),
-    h('p', { class: 'stats-panel-sub' }, 'Missions terminées, PR fusionnées et revues, par semaine et par domaine.'),
-    h('div', { class: 'stats-weeks', role: 'img', 'aria-label': `Activité par semaine, ${summary}.` }, stats.weeks.map((week, index) => h('div', {
-      class: `stats-week${index >= recentFrom ? ' recent' : ''}`,
-    }, [
-      h('span', { class: 'stats-week-total' }, totals[index] ? String(totals[index]) : ''),
-      h('div', { class: 'stats-week-bar' }, STAT_WORKLOADS.filter((workload) => week.byWorkload[workload].points).map((workload) => h('span', {
-        class: `w-${workload}`, style: `height:${week.byWorkload[workload].points / max * 100}%`,
-      }))),
-      h('span', { class: 'stats-week-label' }, format.format(new Date(`${week.start}T12:00:00`))),
-    ]))),
+    h('p', { class: 'stats-panel-sub' }, 'Survole une semaine ou utilise Tab pour son détail. Un point = une mission terminée, une PR fusionnée ou une revue.'),
+    h('div', { class: 'stats-weeks', role: 'group', 'aria-label': 'Activité par semaine et par domaine' }, stats.weeks.map((week, index) => {
+      const label = 'Semaine du ' + weekFormat.format(new Date(week.start + 'T12:00:00'));
+      const tooltip = h('div', { class: 'stats-week-tooltip', id: 'stats-week-tip-' + index, role: 'tooltip' }, [
+        h('strong', {}, label),
+        h('table', {}, [
+          h('thead', {}, h('tr', {}, ['Domaine', 'Points', 'Heures'].map((text) => h('th', { scope: 'col' }, text)))),
+          h('tbody', {}, STAT_WORKLOADS.map((workload) => h('tr', {}, [
+            h('th', { scope: 'row' }, STAT_LABELS[workload]),
+            h('td', {}, formatStatNumber(week.byWorkload[workload].points)),
+            h('td', {}, formatStatNumber(week.byWorkload[workload].hours) + ' h'),
+          ]))),
+        ]),
+      ]);
+      tooltip.hidden = true;
+      let hovered = false;
+      let focused = false;
+      const escape = (event) => { if (event.key === 'Escape') hide(); };
+      const hide = () => {
+        tooltip.hidden = true;
+        window.removeEventListener('keydown', escape);
+        window.removeEventListener('scroll', position, true);
+        window.removeEventListener('resize', position);
+        if (dismissStatisticsTooltip === hide) dismissStatisticsTooltip = null;
+      };
+      const position = () => {
+        // Keep the tooltip near the bar, within the panel and viewport.
+        const panel = column.parentElement?.parentElement;
+        if (panel) {
+          const box = panel.getBoundingClientRect();
+          const bar = column.querySelector('.stats-week-bar');
+          const anchor = (bar.lastElementChild ?? bar).getBoundingClientRect();
+          const left = Math.max(box.left + 8, 8);
+          const right = Math.min(box.right - 8, document.documentElement.clientWidth - 8);
+          tooltip.style.width = Math.max(0, Math.min(340, right - left)) + 'px';
+          const width = tooltip.offsetWidth;
+          const height = tooltip.offsetHeight;
+          const x = anchor.right + 8 + width <= right ? anchor.right + 8
+            : anchor.left - 8 - width >= left ? anchor.left - 8 - width
+              : Math.max(left, Math.min((anchor.left + anchor.right - width) / 2, right - width));
+          const top = Math.max(box.top + 8, 8);
+          const bottom = Math.min(box.bottom - 8, window.innerHeight - 8);
+          const minY = bottom - top >= height ? top : 8;
+          const maxY = bottom - top >= height ? bottom - height : Math.max(8, window.innerHeight - height - 8);
+          const y = Math.max(minY, Math.min(anchor.top - height - 8, maxY));
+          tooltip.style.left = (x - box.left - panel.clientLeft) + 'px';
+          tooltip.style.top = (y - box.top - panel.clientTop) + 'px';
+        }
+      };
+      const show = () => {
+        dismissStatisticsTooltip?.();
+        dismissStatisticsTooltip = hide;
+        window.addEventListener('keydown', escape);
+        window.addEventListener('scroll', position, true);
+        window.addEventListener('resize', position);
+        tooltip.hidden = false;
+        position();
+      };
+      const column = h('div', {
+        class: 'stats-week' + (index >= recentFrom ? ' recent' : ''), tabindex: '0', role: 'group',
+        'aria-label': label + ' : ' + totals[index] + ' points', 'aria-describedby': 'stats-week-tip-' + index,
+        onmouseenter: () => { hovered = true; show(); }, onmouseleave: () => { hovered = false; if (!focused) hide(); },
+        onfocus: () => { focused = true; show(); }, onblur: () => { focused = false; if (!hovered) hide(); },
+        onkeydown: (event) => { if (event.key === 'Escape') { hide(); event.stopPropagation(); } },
+      }, [
+        h('span', { class: 'stats-week-total' }, totals[index] ? String(totals[index]) : ''),
+        h('div', { class: 'stats-week-bar', 'aria-hidden': 'true' }, STAT_WORKLOADS.filter((workload) => week.byWorkload[workload].points).map((workload) => h('span', {
+          class: 'w-' + workload, style: 'height:' + week.byWorkload[workload].points / max * 100 + '%',
+        }))),
+        h('span', { class: 'stats-week-label' }, format.format(new Date(week.start + 'T12:00:00'))), tooltip,
+      ]);
+      return column;
+    })),
     h('ul', { class: 'stats-legend' }, [
       ...STAT_WORKLOADS.map((workload) => h('li', {}, [h('span', { class: `stats-swatch w-${workload}`, 'aria-hidden': 'true' }), STAT_LABELS[workload]])),
       h('li', { class: 'stats-legend-recent' }, [h('span', { class: 'stats-swatch recent', 'aria-hidden': 'true' }), '2 dernières semaines']),
@@ -531,26 +885,53 @@ function renderWeeks(stats) {
   ]);
 }
 
-function renderBadge(badge) {
-  const progress = badge.next ? Math.min(100, Math.round(badge.value / badge.next * 100)) : 100;
-  return h('li', { class: `stats-badge${badge.tier ? '' : ' locked'}`, 'data-tier': String(badge.tier) }, [
+function renderBadge(badge, stats) {
+  const versatileDomains = ['logic-app', 'azure-function', 'microservice'];
+  const domainMissions = badge.id === 'versatile' ? versatileDomains.map((key) => stats?.workloads?.[key]?.missions) : [];
+  const hasDomainMissions = domainMissions.length === 3 && domainMissions.every(Number.isFinite);
+  const versatileXp = hasDomainMissions ? domainMissions.reduce((sum, count) => sum + Math.min(10, count), 0) : 0;
+  const versatileProgress = badge.id === 'versatile' && badge.tier === 3 && hasDomainMissions
+    ? Math.round(versatileXp / 30 * 100) : null;
+  const progress = versatileProgress ?? (badge.next ? Math.min(100, Math.round(badge.value / badge.next * 100)) : 100);
+  const progressMax = versatileProgress === null ? (badge.next ?? badge.value) : 30;
+  const progressNow = versatileProgress === null ? badge.value : versatileXp;
+  const nextText = badge.id === 'versatile' && badge.tier === 3
+    ? hasDomainMissions
+      ? 'Encore ' + formatStatNumber(30 - versatileXp) + ' mission' + (30 - versatileXp === 1 ? '' : 's') + ' dans les trois domaines pour Légende'
+      : 'Légende : 10 missions ou plus dans chacun des trois domaines'
+    : badge.next ? 'Encore ' + formatStatNumber(badge.next - badge.value) + ' pour ' + STAT_TIERS[badge.tier + 1] : 'Palier maximal atteint';
+  const versatileThresholds = [
+    'Écuyer : 1 domaine à 3 missions ou plus',
+    'Chevalier : 2 domaines à 3 missions ou plus',
+    'Tueur de dragons : 3 domaines à 3 missions ou plus',
+    'Légende : 10 missions ou plus dans chacun des trois domaines',
+  ];
+  return h('li', { class: 'stats-badge' + (badge.tier ? '' : ' locked'), 'data-tier': String(badge.tier), 'data-badge-id': badge.id }, [
     renderEmblem(badge.id, badge.tier),
     h('div', { class: 'stats-badge-body' }, [
       h('strong', {}, badge.name),
-      h('span', { class: 'stats-badge-tier' }, badge.tier ? badge.tierName : 'À débloquer'),
-      h('span', { class: 'stats-badge-value' }, `${formatStatNumber(badge.value)} ${badge.unit}`),
+      h('span', { class: 'stats-badge-tier' }, badge.tier ? badge.tierName : 'Verrouillé · À débloquer'),
+      h('span', { class: 'stats-badge-value' }, formatStatNumber(badge.value) + ' ' + badge.unit),
       h('span', {
-        class: 'stats-progress', role: 'progressbar', 'aria-label': `Progression : ${badge.name}`,
-        'aria-valuemin': '0', 'aria-valuemax': String(badge.next ?? badge.value), 'aria-valuenow': String(badge.value),
-      }, h('span', { style: `width:${progress}%` })),
-      h('span', { class: 'stats-badge-next' }, badge.next
-        ? `Encore ${formatStatNumber(badge.next - badge.value)} pour ${STAT_TIERS[badge.tier + 1]}`
-        : 'Palier maximal atteint'),
+        class: 'stats-progress', role: 'progressbar', 'aria-label': 'Progression : ' + badge.name,
+        'aria-valuemin': '0', 'aria-valuemax': String(progressMax), 'aria-valuenow': String(Math.min(progressMax, progressNow)),
+      }, h('span', { style: 'width:' + progress + '%' })),
+      h('span', { class: 'stats-badge-next' }, nextText),
+      h('details', { class: 'stats-badge-thresholds' }, [
+        h('summary', { 'aria-label': 'Paliers et objectifs — ' + badge.name }, 'Paliers et objectifs'),
+        h('p', {}, 'Objectif : ' + badge.unit + '.'),
+        badge.id === 'versatile'
+          ? h('ol', {}, versatileThresholds.map((label, index) => h('li', {}, label + (badge.tier >= index + 1 ? ' · Atteint' : ''))))
+          : badge.thresholds?.length === 4
+            ? h('ol', {}, badge.thresholds.map((threshold, index) => h('li', {}, STAT_TIERS[index + 1] + ' : ' + formatStatNumber(threshold) + ' ' + badge.unit + (badge.value >= threshold ? ' · Atteint' : ''))))
+            : h('p', {}, 'Seuils détaillés indisponibles dans ce cache. Actualise les statistiques.'),
+        badge.id === 'versatile' ? h('p', {}, 'Les domaines concernés sont Logic App, Azure Function et microservice.') : null,
+      ]),
     ]),
   ]);
 }
 
-function renderStatistics() {
+function renderStatistics(focusRefresh = false) {
   const data = statisticsView.data;
   const running = data?.status === 'running' || Boolean(statisticsView.request);
   const disconnected = azureDisconnected() || statisticsView.notConnected;
@@ -584,6 +965,7 @@ function renderStatistics() {
     content.appendChild(h('p', { class: 'stats-sync', role: 'status' }, `Mise à jour en arrière-plan · ${data.progress ?? 'Préparation…'}`));
   }
   content.appendChild(renderStatsHero(stats));
+  content.appendChild(renderStatsRanks(stats));
   content.appendChild(h('div', { class: 'tiles stats-tiles' }, [
     ['Missions terminées', stats.totals.missions],
     ['Bugs et issues résolus', stats.totals.bugs],
@@ -594,12 +976,15 @@ function renderStatistics() {
   content.appendChild(h('div', { class: 'stats-grid' }, [renderStrengths(stats), renderWeeks(stats)]));
   content.appendChild(h('section', { class: 'stats-badges-section', 'aria-labelledby': 'stats-badges-title' }, [
     h('h2', { id: 'stats-badges-title' }, 'Badges'),
-    h('ul', { class: 'stats-badges' }, stats.badges.map(renderBadge)),
+    h('ul', { class: 'stats-badges' }, stats.badges.map((badge) => renderBadge(badge, stats))),
   ]));
   const synced = data.syncedAt ? new Intl.DateTimeFormat('fr-CA', { dateStyle: 'long', timeStyle: 'short' }).format(new Date(data.syncedAt)) : null;
   content.appendChild(h('p', { class: 'stats-footnote' }, `${synced ? `Synchronisé le ${synced}. ` : ''}Historique conservé sur ce poste ; seules les nouveautés sont relues dans Azure DevOps.`));
   for (const warning of data.warnings ?? []) content.appendChild(h('p', { class: 'stats-footnote warning' }, `Projet non lu : ${warning}`));
   renderShell('statistics', content);
+  revealStatisticsRewards();
+  if (focusRefresh) refreshButton.focus();
+  if (statisticsView.storageError) content.appendChild(h('p', { class: 'stats-footnote warning', role: 'status' }, 'Les paliers vus sont mémorisés pour cette session seulement : le stockage local est indisponible.'));
 }
 
 // ---------- aide et retours ----------
@@ -1066,24 +1451,48 @@ async function openAnalysis(id, returnNav = state.activeNav, refresh = false) {
 
 // ---------- actions documentaires Copilot ----------
 
-function renderImplementation(id) {
+function renderImplementationText(text) {
+  const lines = String(text || '').split('\n');
+  const result = h('div', {});
+  let body = [];
+  let fence = null;
+  const flush = () => { if (body.length) { result.appendChild(h('p', { class: 'implementation-text' }, body.join('\n'))); body = []; } };
+  for (const line of lines) {
+    const marker = line.match(/^ {0,3}(`{3,}|~{3,})/);
+    if (marker) {
+      if (!fence) fence = marker[1];
+      else if (marker[1][0] === fence[0] && marker[1].length >= fence.length) fence = null;
+      body.push(line);
+      continue;
+    }
+    const heading = !fence && line.match(/^##\s+(.+?)\s*$/);
+    if (heading) { flush(); result.appendChild(h('h4', {}, heading[1])); }
+    else body.push(line);
+  }
+  flush();
+  return result;
+}
+
+function renderImplementation(id, options = {}) {
   const endpoint = `/api/copilot/workitems/${id}/implementation`;
   let disposed = false;
   let job = null;
   let busy = false;
   let polling = null;
   let snapshot = '';
+  let refreshVersion = 0;
   let chatDraft = '';
   let answerDraft = '';
   const trigger = h('button', { type: 'button', class: 'primary' }, 'Implémenter avec Copilot');
-  const content = h('div', { class: 'implementation-content' });
-  content.hidden = true;
+  const content = h('div', { class: 'implementation-content', 'aria-live': 'polite' });
+  content.hidden = !options.investigation;
   const dialog = h('dialog', { class: 'implementation-dialog', 'aria-labelledby': 'implementation-dialog-heading' });
   const panel = h('section', { class: 'copilot-panel implementation-panel' }, [
     h('div', { class: 'copilot-heading' }, [h('h2', {}, 'Implémentation'), trigger]),
     h('p', { class: 'muted' }, 'Analyse du code, plan ou investigation, puis validation avant toute modification.'),
     content, dialog,
   ]);
+  if (options.investigation) { trigger.hidden = true; panel.hidden = true; }
   const stopPolling = () => {
     if (polling !== null) window.clearInterval(polling);
     polling = null;
@@ -1091,23 +1500,30 @@ function renderImplementation(id) {
   const error = h('p', { class: 'error', role: 'alert' });
   error.hidden = true;
   panel.appendChild(error);
-  const showError = (reason) => { if (!disposed) { error.textContent = reason.message; error.hidden = false; } };
+  const retryTracking = h('button', { type: 'button', onclick: () => refresh() }, 'Réessayer le suivi du correctif');
+  retryTracking.hidden = true;
+  if (options.investigation) panel.appendChild(retryTracking);
+  const showError = (reason) => { if (!disposed) { if (options.investigation) { panel.hidden = false; retryTracking.hidden = false; } error.textContent = reason.message; error.hidden = false; } };
   const checkRevision = (data) => {
     if (data.azureConnectionRevision !== state.azureConnectionRevision) throw new Error('La connexion Azure DevOps a changé. Actualise les tâches.');
   };
   const refresh = async () => {
     if (busy || disposed) return;
+    const version = ++refreshVersion;
     try {
       const data = await api(endpoint);
-      if (disposed) return;
+      if (disposed || version !== refreshVersion) return;
       checkRevision(data);
       job = data.job;
+      error.hidden = true;
+      retryTracking.hidden = true;
       update();
-    } catch (reason) { stopPolling(); showError(reason); }
+    } catch (reason) { if (version === refreshVersion) { stopPolling(); showError(reason); } }
   };
   const action = async (name, body = {}) => {
     if (busy || disposed) return;
     busy = true;
+    refreshVersion++;
     error.hidden = true;
     update();
     try {
@@ -1195,6 +1611,7 @@ function renderImplementation(id) {
   };
   const update = () => {
     if (disposed) return;
+    if (options.investigation) panel.hidden = !job;
     trigger.disabled = busy;
     trigger.textContent = job ? 'Afficher le parcours' : 'Implémenter avec Copilot';
     const key = JSON.stringify([job, busy]);
@@ -1207,15 +1624,30 @@ function renderImplementation(id) {
       stopPolling();
       return;
     }
+    const main = h('div', { class: 'inv-col' });
+    const dossier = h('div', {});
     const running = ['preparing', 'planning', 'implementing', 'reviewing'].includes(job.phase);
-    content.appendChild(h('p', { class: job.phase === 'failed' ? 'error' : 'muted', role: job.phase === 'failed' ? 'alert' : 'status' },
+    const phases = { preparing: 'Préparation', planning: 'Planification', approval: 'Validation du plan', implementing: 'Implémentation', reviewing: 'Revue', ready: 'Terminé', failed: 'Échec', cancelled: 'Annulé' };
+    const phase = phases[job.phase] || job.phase;
+    content.appendChild(h('div', { class: 'implementation-report' }, [
+      h('div', { class: 'inv-head' }, h('div', {}, [h('div', { class: 'inv-pretitle' }, 'Implémentation'),
+        h('h3', {}, ['Phase : ', h('span', { class: 'inv-pill inv-pill-muted' }, phase)])])),
+      h('div', { class: 'inv-grid' }, [main, h('aside', { class: 'inv-col' }, [renderInvestigationCard('Dossier', dossier)])]),
+    ]));
+    if (job.outcome) {
+      const o = job.outcome;
+      const label = !o.implemented ? 'Aucun changement' : o.tested === 'passed' ? 'Implémenté et testé ✓' : o.tested === 'failed' ? 'Implémenté, tests échoués' : 'Implémenté, non testé — voir Comment tester';
+      main.appendChild(h('section', { class: 'implementation-verdict', 'aria-label': 'Verdict du correctif' }, [h('strong', {}, label), h('p', {}, o.summary)]));
+    }
+    main.appendChild(h('p', { class: job.phase === 'failed' ? 'error' : 'muted', role: job.phase === 'failed' ? 'alert' : 'status' },
       job.error ? `${job.progress} ${job.error}` : job.progress));
-    content.appendChild(h('p', { class: 'muted' }, `Dépôt : ${job.repository.name} · ${job.repository.project}`));
-    if (job.baseBranch) content.appendChild(h('p', { class: 'muted' }, `Branche de départ : ${job.baseBranch}`));
-    if (job.workload !== undefined) content.appendChild(h('p', { class: 'muted' }, job.workload && WORKLOAD_LABELS[job.workload]
+    dossier.appendChild(h('p', { class: 'muted' }, `Dépôt : ${job.repository.name} · ${job.repository.project}`));
+    if (job.baseBranch) dossier.appendChild(h('p', { class: 'muted' }, 'Branche de départ : ' + job.baseBranch + (job.baseRevision ? ' · révision ' + job.baseRevision : '') + (job.baseFetched ? ' · à jour d’origin' : '')));
+    if (job.baseWarning) dossier.appendChild(h('p', { class: 'error', role: 'alert' }, job.baseWarning));
+    if (job.workload !== undefined) dossier.appendChild(h('p', { class: 'muted' }, job.workload && WORKLOAD_LABELS[job.workload]
       ? `Consignes ${WORKLOAD_LABELS[job.workload]} chargées d’après le titre ; type à vérifier dans le code.`
       : 'Type technique non déterminé ou ambigu : consignes générales uniquement.'));
-    if (job.branch && job.worktree) content.appendChild(h('div', { class: 'implementation-location' }, [
+    if (job.branch && job.worktree) dossier.appendChild(h('div', { class: 'implementation-location' }, [
       h('p', {}, `Branche : ${job.branch}`), h('p', {}, `Worktree : ${job.worktree}`),
       h('p', { class: 'muted' }, 'Les changements du clone d’origine ne sont pas inclus. Le worktree est conservé si tu fermes le parcours ; les filtres Git, notamment LFS, ne sont pas exécutés automatiquement.'),
     ]));
@@ -1223,14 +1655,14 @@ function renderImplementation(id) {
     for (const entry of job.messages) transcript.appendChild(h('section', { class: 'implementation-message' }, [
       h('h3', {}, entry.role === 'user' ? 'Toi' : entry.role === 'review' ? 'Revue indépendante' : 'Copilot'),
       entry.html ? renderAnalysisHtml(entry.html, 'https://fstq.visualstudio.com', [])
-        : h('p', { class: 'implementation-text' }, entry.text),
+        : renderImplementationText(entry.text),
     ]));
-    content.appendChild(transcript);
-    if (job.inspectedFiles?.length) content.appendChild(h('details', { class: 'implementation-tests' }, [
+    main.appendChild(transcript);
+    if (job.inspectedFiles?.length) main.appendChild(h('details', { class: 'implementation-tests' }, [
       h('summary', {}, `Fichiers consultés par Dragon Board · ${job.inspectedFiles.length}`),
       h('pre', {}, job.inspectedFiles.join('\n')),
     ]));
-    if (job.toolFailures?.length) content.appendChild(h('details', { class: 'implementation-tests' }, [
+    if (job.toolFailures?.length) main.appendChild(h('details', { class: 'implementation-tests' }, [
       h('summary', {}, `Appels d’outil échoués · ${job.toolFailures.length}`),
       ...job.toolFailures.map((failure) => h('p', { class: 'error' }, failure)),
     ]));
@@ -1240,9 +1672,9 @@ function renderImplementation(id) {
         h('h3', {}, test.status === 'passed' ? 'Réussi' : test.status === 'failed' ? 'Échoué' : 'Non exécuté'),
         h('pre', {}, test.command), h('pre', {}, test.output),
       ]));
-      content.appendChild(tests);
+      main.appendChild(tests);
     }
-    if (job.changes !== undefined) content.appendChild(h('details', { class: 'implementation-tests' }, [
+    if (job.changes !== undefined) main.appendChild(h('details', { class: 'implementation-tests' }, [
       h('summary', {}, 'Fichiers modifiés selon Git'), h('pre', {}, job.changes || 'Aucune modification détectée.'),
     ]));
     if (job.question) {
@@ -1263,12 +1695,12 @@ function renderImplementation(id) {
           onclick: () => action('answer', { questionId: job.question.id, answer: answer.value }),
         }, 'Répondre'));
       }
-      content.appendChild(question);
+      main.appendChild(question);
     } else if (job.phase === 'approval' || job.phase === 'ready') {
       const message = h('textarea', { rows: '3', 'aria-label': 'Message à Copilot', placeholder: 'Pose une question ou demande un changement…' });
       message.value = chatDraft;
       message.addEventListener('input', () => { chatDraft = message.value; });
-      content.appendChild(message);
+      main.appendChild(message);
       const buttons = h('div', { class: 'row' }, [
         h('button', { type: 'button', ...(busy ? { disabled: 'true' } : {}), onclick: () => action('chat', { prompt: message.value, apply: false }) }, 'Poser une question'),
       ]);
@@ -1279,14 +1711,14 @@ function renderImplementation(id) {
         type: 'button', class: 'primary', ...(busy ? { disabled: 'true' } : {}),
         onclick: () => action('chat', { prompt: message.value, apply: true }),
       }, 'Demander et autoriser les changements'));
-      content.appendChild(buttons);
+      main.appendChild(buttons);
     }
     if (job.phase === 'ready' && job.branch && /^https:\/\/fstq\.visualstudio\.com\/[^?#]+\/_git\/[^/?#]+$/.test(job.repository.url)) {
       const url = `${job.repository.url}/pullrequestcreate?sourceRef=${encodeURIComponent(`refs/heads/${job.branch}`)}`;
-      content.appendChild(h('p', { class: 'muted' }, 'Après avoir créé ton commit et poussé ta branche, ouvre Azure DevOps pour créer la PR.'));
-      content.appendChild(h('a', { href: url, target: '_blank', rel: 'noopener noreferrer' }, 'Ouvrir la création de PR'));
+      main.appendChild(h('p', { class: 'muted' }, 'Après avoir créé ton commit et poussé ta branche, ouvre Azure DevOps pour créer la PR.'));
+      main.appendChild(h('a', { href: url, target: '_blank', rel: 'noopener noreferrer' }, 'Ouvrir la création de PR'));
     }
-    content.appendChild(h('button', {
+    main.appendChild(h('button', {
       type: 'button', ...(busy ? { disabled: 'true' } : {}),
       onclick: () => {
         if (window.confirm('Fermer ce parcours ? Le worktree et ses modifications seront conservés.')) action('close');
@@ -1300,7 +1732,8 @@ function renderImplementation(id) {
     if (!content.hidden) await refresh();
   });
   update();
-  return { panel, dispose: () => { disposed = true; stopPolling(); if (dialog.open) dialog.close(); } };
+  if (options.investigation) void refresh();
+  return { panel, refresh, setJob: (value) => { refreshVersion++; job = value; error.hidden = true; retryTracking.hidden = true; content.hidden = false; update(); }, dispose: () => { disposed = true; stopPolling(); if (dialog.open) dialog.close(); } };
 }
 
 function showCopilotTerminal() {
@@ -1452,71 +1885,72 @@ function renderCopilotActions(id, title) {
   return panel;
 }
 
-function renderEstimateSummary(estimate) {
-  const range = (minimum, maximum) => `${minimum.toLocaleString('fr-CA')} – ${maximum.toLocaleString('fr-CA')} h`;
-  const summary = h('div', { class: 'copilot-estimate-summary' });
-  if (estimate.canEstimate) {
-    summary.appendChild(h('table', { class: 'copilot-summary-table copilot-estimate-table' }, [
-      h('caption', {}, 'Estimation en heures de travail'),
-      h('thead', {}, h('tr', {}, [
-        h('th', { scope: 'col' }, 'Étape'), h('th', { scope: 'col' }, 'Fourchette'),
-      ])),
-      h('tbody', {}, estimate.steps.map((step) => h('tr', {}, [
-        h('th', { scope: 'row' }, step.label), h('td', {}, range(step.minimumHours, step.maximumHours)),
-      ]))),
-      h('tfoot', {}, h('tr', {}, [
-        h('th', { scope: 'row' }, 'Total'), h('td', {}, range(estimate.totalMinimumHours, estimate.totalMaximumHours)),
-      ])),
-    ]));
-  } else summary.appendChild(h('p', { class: 'muted' }, 'Contexte insuffisant pour proposer une fourchette fiable.'));
-  summary.appendChild(h('details', { class: 'copilot-summary-details copilot-estimate-details' }, [
-    h('summary', {}, [icon('info', { size: 16 }), 'Hypothèses et explications']),
-    renderAnalysisHtml(estimate.detailsHtml, 'https://fstq.visualstudio.com', []),
+function renderTaskReport(className, title, main, side) {
+  return h('div', { class: className }, h('div', { class: 'copilot-task-report' }, [
+    h('div', { class: 'inv-head' }, h('div', {}, [
+      h('div', { class: 'inv-pretitle' }, title),
+      h('h3', {}, ['Synthèse', h('span', { class: 'inv-pill inv-pill-green' }, 'Terminé')]),
+    ])),
+    h('div', { class: side.length ? 'inv-grid' : 'inv-grid inv-grid-single' }, [
+      h('div', { class: 'inv-col' }, main), ...(side.length ? [h('aside', { class: 'inv-col' }, side)] : []),
+    ]),
   ]));
-  return summary;
+}
+
+function renderEstimateSummary(estimate) {
+  const range = (minimum, maximum) => minimum.toLocaleString('fr-CA') + ' – ' + maximum.toLocaleString('fr-CA') + ' h';
+  const table = estimate.canEstimate ? h('table', { class: 'copilot-summary-table copilot-estimate-table' }, [
+    h('caption', {}, 'Estimation en heures de travail'),
+    h('thead', {}, h('tr', {}, [h('th', { scope: 'col' }, 'Étape'), h('th', { scope: 'col' }, 'Fourchette')])),
+    h('tbody', {}, estimate.steps.map((step) => h('tr', {}, [
+      h('th', { scope: 'row' }, step.label), h('td', {}, range(step.minimumHours, step.maximumHours)),
+    ]))),
+    h('tfoot', {}, h('tr', {}, [
+      h('th', { scope: 'row' }, 'Total'), h('td', {}, range(estimate.totalMinimumHours, estimate.totalMaximumHours)),
+    ])),
+  ]) : h('p', { class: 'muted' }, 'Contexte insuffisant pour proposer une fourchette fiable.');
+  return renderTaskReport('copilot-estimate-summary', 'Estimation', [
+    renderInvestigationCard('Estimation en heures de travail', table),
+    renderInvestigationCard('Hypothèses et explications', h('details', { class: 'copilot-summary-details copilot-estimate-details' }, [
+      h('summary', {}, [icon('info', { size: 16 }), 'Hypothèses et explications']),
+      renderAnalysisHtml(estimate.detailsHtml, 'https://fstq.visualstudio.com', []),
+    ])),
+  ], estimate.canEstimate ? [renderInvestigationCard('Bilan', h('p', {}, ['Total : ', h('strong', {}, range(estimate.totalMinimumHours, estimate.totalMaximumHours))]))] : []);
 }
 
 function renderReviewSummary(review) {
-  return h('div', { class: 'copilot-review-summary' }, [
-    h('h3', {}, 'Synthèse'),
-    h('p', {}, review.summary),
-    h('table', { class: 'copilot-summary-table copilot-review-table' }, [
-      h('caption', {}, 'Points à clarifier'),
-      h('thead', {}, h('tr', {}, [
-        h('th', { scope: 'col' }, 'Catégorie'), h('th', { scope: 'col' }, 'Nombre'),
-      ])),
-      h('tbody', {}, [
-        ['Incohérences', review.inconsistencyCount.toLocaleString('fr-CA')],
-        ['Trous et cas manquants', review.gapCount.toLocaleString('fr-CA')],
-      ].map(([label, count]) => h('tr', {}, [
-        h('th', { scope: 'row' }, label), h('td', {}, count),
-      ]))),
-    ]),
-    h('p', { class: 'muted' }, 'Les remarques restent à confirmer. Aucun point relevé ne garantit l’absence d’erreur.'),
-    renderFindingDetails(review.detailsHtml),
+  const table = h('table', { class: 'copilot-summary-table copilot-review-table' }, [
+    h('caption', {}, 'Points à clarifier'),
+    h('thead', {}, h('tr', {}, [h('th', { scope: 'col' }, 'Catégorie'), h('th', { scope: 'col' }, 'Nombre')])),
+    h('tbody', {}, [
+      ['Incohérences', review.inconsistencyCount.toLocaleString('fr-CA')],
+      ['Trous et cas manquants', review.gapCount.toLocaleString('fr-CA')],
+    ].map(([label, count]) => h('tr', {}, [h('th', { scope: 'row' }, label), h('td', {}, count)]))),
   ]);
+  return renderTaskReport('copilot-review-summary', 'Relecture de la tâche', [
+    renderInvestigationCard('Synthèse', h('p', {}, review.summary)),
+    renderInvestigationCard('Points à clarifier', renderFindingDetails(review.detailsHtml)),
+  ], [renderInvestigationCard('Bilan', [table,
+    h('p', { class: 'muted' }, 'Les remarques restent à confirmer. Aucun point relevé ne garantit l’absence d’erreur.'),
+  ])]);
 }
 
-function renderVerificationSummary(verification) {
-  return h('div', { class: 'copilot-verification-summary' }, [
-    h('h3', {}, 'Synthèse'),
-    h('p', {}, verification.summary),
-    h('table', { class: 'copilot-summary-table copilot-verification-table' }, [
-      h('caption', {}, 'Résultats et limites des vérifications'),
-      h('thead', {}, h('tr', {}, [
-        h('th', { scope: 'col' }, 'Catégorie'), h('th', { scope: 'col' }, 'Nombre'),
-      ])),
-      h('tbody', {}, [
-        ['Confirmés', verification.confirmedCount.toLocaleString('fr-CA')],
-        ['Infirmés', verification.deniedCount.toLocaleString('fr-CA')],
-        ['Non testables', verification.untestableCount.toLocaleString('fr-CA')],
-      ].map(([label, count]) => h('tr', {}, [
-        h('th', { scope: 'row' }, label), h('td', {}, count),
-      ]))),
-    ]),
-    h('p', { class: 'muted' }, 'Les éléments non testables n’ont été ni confirmés ni infirmés. Consulte les preuves et limites ci-dessous.'),
-    renderFindingDetails(verification.detailsHtml),
+function renderVerificationSummary(verification, title = 'Vérifications techniques réelles') {
+  const table = h('table', { class: 'copilot-summary-table copilot-verification-table' }, [
+    h('caption', {}, 'Résultats et limites des vérifications'),
+    h('thead', {}, h('tr', {}, [h('th', { scope: 'col' }, 'Catégorie'), h('th', { scope: 'col' }, 'Nombre')])),
+    h('tbody', {}, [
+      ['Confirmés', verification.confirmedCount.toLocaleString('fr-CA')],
+      ['Infirmés', verification.deniedCount.toLocaleString('fr-CA')],
+      ['Non testables', verification.untestableCount.toLocaleString('fr-CA')],
+    ].map(([label, count]) => h('tr', {}, [h('th', { scope: 'row' }, label), h('td', {}, count)]))),
   ]);
+  return renderTaskReport('copilot-verification-summary', title, [
+    renderInvestigationCard('Synthèse', h('p', {}, verification.summary)),
+    renderInvestigationCard('Résultats et limites des vérifications', renderFindingDetails(verification.detailsHtml)),
+  ], [renderInvestigationCard('Bilan', [table,
+    h('p', { class: 'muted' }, 'Les éléments non testables n’ont été ni confirmés ni infirmés. Consulte les preuves et limites ci-dessous.'),
+  ])]);
 }
 
 function renderFindingDetails(html, options) {
@@ -1683,9 +2117,9 @@ function renderCopilotAction(id, kind, onChange, options = {}) {
           output.appendChild(renderEstimateSummary(job.estimate));
         }
         else if (kind === 'validation' && job.status === 'completed' && job.review) output.appendChild(renderReviewSummary(job.review));
-        else if ((kind === 'verification' || kind === 'deploiement') && job.status === 'completed' && job.verification) output.appendChild(renderVerificationSummary(job.verification));
-        else if (kind === 'investigation' && job.status === 'completed' && job.investigation) output.appendChild(renderInvestigationSummary(job.investigation, id));
-        else if (job.status === 'completed' && job.html) output.appendChild(renderAnalysisHtml(job.html, 'https://fstq.visualstudio.com', []));
+        else if ((kind === 'verification' || kind === 'deploiement') && job.status === 'completed' && job.verification) output.appendChild(renderVerificationSummary(job.verification, config.heading));
+        else if (kind === 'investigation' && job.status === 'completed' && job.investigation) output.appendChild(renderInvestigationSummary(job.investigation, id, options.onFix));
+        else if (job.status === 'completed' && job.html) output.appendChild(renderTaskReport('copilot-generic-summary', config.heading, [renderInvestigationCard(config.heading, renderAnalysisHtml(job.html, 'https://fstq.visualstudio.com', []))], []));
         lastOutput = currentOutput;
       }
       if (term) {
@@ -1903,7 +2337,39 @@ function renderInvestigationQuests(steps, workItemId, onProgress) {
   return { card, refresh };
 }
 
-function renderInvestigationReport(investigation, workItemId) {
+function renderInvestigationCode(investigation) {
+  const files = investigation.filesRead;
+  const review = Array.isArray(investigation.report.codeReview) ? investigation.report.codeReview : [];
+  const entries = new Map();
+  if (Array.isArray(files)) for (const path of files) {
+    if (!entries.has(path)) entries.set(path, []);
+  }
+  for (const finding of review) {
+    if (!entries.has(finding.path)) entries.set(finding.path, []);
+    if (finding.finding) entries.get(finding.path).push(finding.finding);
+  }
+  const rows = [...entries].map(([path, findings]) => h('div', {}, [
+    h('dt', {}, h('code', {}, path)),
+    ...(findings.length ? [h('dd', {}, [...new Set(findings)].join(' · '))] : []),
+  ]));
+  return renderInvestigationCard('Code lu', [
+    h('p', { class: 'muted' }, !Array.isArray(files) ? 'Fichiers lus non disponibles pour ce rapport.' : files.length ? files.length + ' fichier(s) du clone réellement lu(s).' : 'Aucun fichier du clone n’a été lu.'),
+    ...(rows.length ? [h('dl', { class: 'inv-file-review' }, rows)] : []),
+    ...(!review.length ? [h('p', { class: 'muted' }, 'Aucun constat de code disponible.')] : []),
+  ]);
+}
+function renderInvestigationFix(fix, onFix) {
+  if (!fix) return renderInvestigationCard('Correctif proposé', h('p', { class: 'muted' }, 'Aucun correctif proposé dans ce rapport. Relance l’investigation pour en obtenir un.'));
+  const confidence = { high: 'Élevée', medium: 'Moyenne', low: 'Faible' }[fix.confidence] || 'Inconnue';
+  return renderInvestigationCard([h('span', {}, 'Correctif proposé'), h('span', { class: 'inv-pill inv-pill-muted' }, 'Non appliqué')], [
+    h('p', {}, fix.summary), h('p', {}, ['Confiance : ', h('span', { class: 'inv-pill inv-pill-blue' }, confidence), ' · Branche cible : ', h('code', {}, fix.baseBranch || 'Non précisée')]),
+    h('h4', {}, 'Changements proposés'), fix.changes?.length ? h('dl', { class: 'inv-file-review' }, fix.changes.map((entry) => h('div', {}, [h('dt', {}, h('code', {}, entry.path)), h('dd', {}, entry.change)]))) : h('p', { class: 'muted' }, 'Aucun changement précisé.'),
+    h('h4', {}, 'Tests proposés'), fix.tests?.length ? h('ul', { class: 'inv-file-list' }, fix.tests.map((test) => h('li', {}, test))) : h('p', { class: 'muted' }, 'Aucun test précisé.'),
+    h('h4', {}, 'Risques'), h('p', {}, fix.risks || 'Non précisés.'), onFix ? h('button', { type: 'button', class: 'primary', onclick: onFix }, 'Valider et implémenter le correctif') : null,
+  ], 'inv-proposed-fix');
+}
+
+function renderInvestigationReport(investigation, workItemId, onFix) {
   const report = investigation.report;
   const confirmed = investigation.confirmedCount;
   const hypotheses = investigation.causeCount - confirmed;
@@ -1915,7 +2381,7 @@ function renderInvestigationReport(investigation, workItemId) {
 
   const timelineSteps = [
     { label: 'Ticket lu', meta: 'Ticket et captures', state: 'done' },
-    { label: 'Code analysé', meta: `${investigation.causeCount} piste${investigation.causeCount > 1 ? 's' : ''}`, state: report.causes.some((cause) => cause.codeEvidence) ? 'done' : 'todo' },
+    { label: 'Code analysé', meta: `${investigation.causeCount} piste${investigation.causeCount > 1 ? 's' : ''}`, state: (Array.isArray(investigation.filesRead) ? investigation.filesRead.length > 0 : report.causes.some((cause) => cause.codeEvidence)) ? 'done' : 'todo' },
     { label: 'Azure interrogé', meta: report.failures.length ? `${investigation.failureCount} échec${investigation.failureCount > 1 ? 's' : ''} observé${investigation.failureCount > 1 ? 's' : ''}` : 'Rien d’observé', state: report.failures.length ? 'done' : 'todo' },
     { label: 'Cause confirmée', meta: `${confirmed}/${investigation.causeCount}`, state: confirmed ? 'done' : 'active' },
     { label: 'Étapes suivies', meta: '', state: 'todo' },
@@ -1960,6 +2426,8 @@ function renderInvestigationReport(investigation, workItemId) {
       h('div', { class: 'inv-col' }, [
         report.causes.length ? renderInvestigationCard([h('span', {}, 'Pistes'), h('span', { class: 'inv-card-count' }, String(report.causes.length))],
           h('ol', { class: 'inv-causes' }, report.causes.map(renderInvestigationCause))) : null,
+        renderInvestigationCode(investigation),
+        renderInvestigationFix(report.proposedFix, onFix),
         quests?.card ?? null,
         h('div', { class: 'inv-mores' }, [
           report.context ? more('Contexte', null, [h('p', {}, report.context)]) : null,
@@ -1999,8 +2467,8 @@ function renderInvestigationReport(investigation, workItemId) {
   ]);
 }
 
-function renderInvestigationSummary(investigation, workItemId) {
-  if (investigation.report) return renderInvestigationReport(investigation, workItemId);
+function renderInvestigationSummary(investigation, workItemId, onFix) {
+  if (investigation.report) return renderInvestigationReport(investigation, workItemId, onFix);
   return h('div', { class: 'copilot-verification-summary investigation-summary' }, [
     h('h3', {}, 'Synthèse'),
     h('p', {}, investigation.summary),
@@ -2014,7 +2482,7 @@ function renderInvestigationSummary(investigation, workItemId) {
       ].map(([label, count]) => h('tr', {}, [h('th', { scope: 'row' }, label), h('td', {}, count.toLocaleString('fr-CA'))]))),
     ]),
     h('p', { class: 'muted' }, `Clone : ${investigation.clonePath} · ${investigation.head.slice(0, 10)} · ${investigation.repository.name}`),
-    h('p', { class: 'muted' }, 'Aucun correctif n’a été appliqué. Les hypothèses restent à confirmer.'),
+    h('p', { class: 'muted' }, 'Aucun correctif n’a été appliqué. Les hypothèses restent à confirmer. Relance l’investigation pour obtenir un correctif proposé.'),
     renderFindingDetails(investigation.detailsHtml, { headingSummary: true }),
   ]);
 }
@@ -2042,7 +2510,12 @@ function openInvestigation(item) {
   ]);
   renderShell(`investigation:${id}`, content);
   const ready = () => !!repositoryId && clone.data?.status === 'found' && clone.data.repository.id === repositoryId;
+  let retryFixBranches = false;
+  let fixCloneError = '';
+  const implementation = renderImplementation(id, { investigation: true });
+  const fixDialog = h('dialog', { class: 'implementation-dialog', 'aria-labelledby': 'fix-dialog-heading' });
   const action = renderCopilotAction(id, 'investigation', () => {}, {
+    onFix: openFixDialog,
     canStart: ready,
     startBody: () => ready()
       ? { azureConnectionRevision: state.azureConnectionRevision, repositoryId, includeImages: includeImages.checked } : null,
@@ -2059,7 +2532,8 @@ function openInvestigation(item) {
     try {
       const data = await api(`/api/azure-devops/repositories/${encodeURIComponent(repositoryId)}/clone`);
       if (disposed || request !== cloneRequest) return;
-      clone = { loading: false, data, error: '' };
+      clone = { loading: false, data, error: fixCloneError };
+      fixCloneError = '';
       editingPath = data.status !== 'found';
       if (data.previousPath && !pathDraft) pathDraft = data.previousPath;
     } catch (error) {
@@ -2067,6 +2541,7 @@ function openInvestigation(item) {
       clone = { loading: false, data: null, error: error.message };
     }
     renderClone();
+    if (retryFixBranches) cloneContent.querySelector?.('input, button')?.focus();
   }
 
   async function savePath(notice) {
@@ -2085,6 +2560,7 @@ function openInvestigation(item) {
       clone = { ...clone, error: error.message };
     } finally { savingPath = false; }
     renderClone();
+    if (retryFixBranches && clone.data?.status === 'found') { retryFixBranches = false; void openFixDialog(); }
   }
 
   function renderClone() {
@@ -2098,6 +2574,7 @@ function openInvestigation(item) {
       cloneContent.appendChild(h('p', {}, [h('strong', {}, 'Clone vérifié : '), data.path]));
       cloneContent.appendChild(h('p', { class: 'muted' }, `HEAD ${data.head.slice(0, 10)} · remote conforme à ${data.repository.name}${data.dirty ? ' · changements locaux non commités' : ''}${data.source === 'saved' ? ' · chemin mémorisé' : ' · trouvé dans le dossier des dépôts'}`));
       if (!editingPath) cloneContent.appendChild(h('button', { type: 'button', onclick: () => { editingPath = true; pathDraft = data.path; renderClone(); } }, 'Utiliser un autre chemin'));
+      if (retryFixBranches) cloneContent.appendChild(h('button', { type: 'button', onclick: () => { retryFixBranches = false; void openFixDialog(); } }, 'Réessayer le chargement des branches'));
     } else if (data?.status === 'missing') {
       cloneContent.appendChild(h('p', { class: 'error', role: 'alert' }, data.reason));
     }
@@ -2117,6 +2594,57 @@ function openInvestigation(item) {
         ...(data?.status === 'found' ? [h('button', { type: 'button', onclick: () => { editingPath = false; renderClone(); } }, 'Annuler')] : []),
       ]));
     }
+  }
+
+  async function openFixDialog() {
+    if (disposed) return;
+    fixDialog.innerHTML = '';
+    const notice = h('p', { class: 'error', role: 'alert' }); notice.hidden = true;
+    const status = h('p', { class: 'muted', role: 'status' }, 'Chargement des branches…');
+    const select = h('select', { 'aria-label': 'Branche de base' });
+    const image = h('input', { type: 'text', autocomplete: 'off', 'aria-label': 'Image Docker optionnelle' });
+    const confirm = h('button', { type: 'button', class: 'primary', disabled: 'true' }, 'Implémenter le correctif');
+    const close = h('button', { type: 'button', onclick: () => fixDialog.close() }, 'Annuler');
+    fixDialog.appendChild(h('h2', { id: 'fix-dialog-heading' }, 'Valider le correctif'));
+    fixDialog.appendChild(h('label', { class: 'implementation-image' }, [h('span', {}, 'Branche de base'), select]));
+    fixDialog.appendChild(status);
+    fixDialog.appendChild(h('label', { class: 'implementation-image' }, [h('span', {}, 'Image Docker optionnelle'), image]));
+    fixDialog.appendChild(h('p', { class: 'muted' }, 'Sans image, les tests tournent localement après ton accord pour chaque commande.'));
+    fixDialog.appendChild(h('p', { class: 'muted' }, 'Nouvelle branche bugfix/… à jour de la base si la mise à jour réussit ; ton clone n’est pas modifié, rien n’est commité ni poussé.'));
+    fixDialog.appendChild(notice); fixDialog.appendChild(h('div', { class: 'row' }, [confirm, close]));
+    if (!fixDialog.open) fixDialog.showModal();
+    const failure = (error) => {
+      if (disposed) return;
+      status.textContent = ''; notice.textContent = error.message; notice.hidden = false;
+      if (error.code === 'clone-required') { retryFixBranches = true; fixCloneError = error.message; fixDialog.close(); void loadClone(); cloneContent.scrollIntoView?.({ block: 'center' }); }
+    };
+    try {
+      const data = await api('/api/copilot/workitems/' + id + '/investigation/branches');
+      if (disposed || !fixDialog.open) return;
+      if (data.azureConnectionRevision !== state.azureConnectionRevision) throw new Error('La connexion Azure DevOps a changé. Actualise les tâches.');
+      for (const branch of data.branches) select.appendChild(h('option', { value: branch }, branch));
+      const equivalent = (ref) => String(ref || '').replace(/^origin\//, '');
+      const selected = data.branches.find((branch) => branch === data.suggested) || data.branches.find((branch) => equivalent(branch) === equivalent(data.suggested)) || data.branches.find((branch) => branch === data.defaultBranch) || data.branches.find((branch) => equivalent(branch) === equivalent(data.defaultBranch));
+      if (selected) select.value = selected;
+      else if (data.branches.length) {
+        const placeholder = h('option', { value: '' }, 'Choisir une branche');
+        select.prepend(placeholder);
+        select.value = '';
+      }
+      status.textContent = data.branches.length ? (selected ? 'Clone : ' + data.clonePath : 'Branche suggérée et branche par défaut indisponibles. Choisis une branche.') : 'Aucune branche disponible. Vérifie le clone et réessaie.';
+      confirm.disabled = !data.branches.length;
+      confirm.addEventListener('click', async () => {
+        if (!select.value) { notice.textContent = 'Choisis une branche de base.'; notice.hidden = false; return; }
+        confirm.disabled = true; notice.hidden = true;
+        try {
+          const result = await api('/api/copilot/workitems/' + id + '/investigation/fix', { method: 'POST', body: { azureConnectionRevision: data.azureConnectionRevision, baseBranch: select.value, ...(image.value.trim() ? { image: image.value.trim() } : {}) } });
+          if (disposed) return;
+          if (result.azureConnectionRevision !== state.azureConnectionRevision) throw new Error('La connexion Azure DevOps a changé. Actualise les tâches.');
+          fixDialog.close(); implementation.setJob(result.job); implementation.panel.scrollIntoView?.({ block: 'start' });
+        } catch (error) { failure(error); } finally { confirm.disabled = false; }
+      });
+      select.focus();
+    } catch (error) { failure(error); }
   }
 
   function selectRepository(value) {
@@ -2203,7 +2731,9 @@ function openInvestigation(item) {
       ]),
     ]),
     action.panel,
+    fixDialog,
   ]));
+  content.appendChild(implementation.panel);
   repositoryIndicators.push(renderRepositories);
   renderRepositories();
   renderClone();
@@ -2213,6 +2743,8 @@ function openInvestigation(item) {
     disposed = true;
     repositoryIndicators = repositoryIndicators.filter((entry) => entry !== renderRepositories);
     action.dispose();
+    implementation.dispose();
+    if (fixDialog.open) fixDialog.close();
   };
 }
 
@@ -2719,8 +3251,8 @@ function renderRackRow(item, contextOnly = false, toggle = null, group = { item,
   });
   const workload = showRepositories && !isSubtask ? detectWorkload(item.title) : null;
   const titleContent = [titleLink, ...(toggle ? [toggle] : []), ...(showRepositories && !isSubtask && item.type ? [renderSubtaskCreator(item)] : []),
-    ...(showRepositories && !isSubtask && !contextOnly && isInvestigableType(item.type) ? [renderInvestigateButton(item)] : []), effortIndicator];
-  return strip({
+    effortIndicator];
+  const row = strip({
     clipFlag: flag === 'quiet' ? null : flag,
     href: null,
     cells: [
@@ -2731,10 +3263,18 @@ function renderRackRow(item, contextOnly = false, toggle = null, group = { item,
       ...(showRepositories ? [h('span', { class: 'c-workload', ...(!isSubtask ? { title: 'Suggestion basée uniquement sur le titre' } : {}) },
         isSubtask ? '' : workload ? WORKLOAD_LABELS[workload] : 'Non déterminé')] : []),
       h('span', { class: 'c-state' }, item.state),
+      ...(showRepositories ? [h('span', { class: 'c-investigation' }, isInvestigableType(item.type) ? renderInvestigationControl(item) : '')] : []),
       ...(showRepositories ? renderTimeCells(group, isSubtask) : []),
       h('span', { class: 'c-when' }, relativeTime(item.changedDate)),
     ],
   });
+  if (showRepositories) {
+    row.setAttribute('role', 'row');
+    row.children[0].setAttribute('aria-hidden', 'true');
+    row.children[1].setAttribute('role', 'presentation');
+    for (const cell of row.children[1].children) cell.setAttribute('role', 'cell');
+  }
+  return row;
 }
 
 function renderSubtaskCreator(item) {
@@ -3418,6 +3958,8 @@ function renderOverview({ focus, refresh = true } = {}) {
   repositoryIndicators = [];
   effortIndicators = [];
   deploymentIndicators = [];
+  clearInvestigationPolling();
+  investigationIndicators = [];
   const disconnected = azureDisconnected();
   if (refresh && !disconnected && !azureRequest && (!state.azureLoadedAt || Date.now() - state.azureLoadedAt >= AZURE_REFRESH_INTERVAL)) {
     refreshAzure();
@@ -3814,6 +4356,7 @@ function renderOverview({ focus, refresh = true } = {}) {
   for (const update of effortIndicators) update();
   renderShell(focus ?? 'overview', content, true);
   void refreshDeploymentIndicators();
+  void refreshInvestigationIndicators();
 }
 
 function renderDeploymentControl(subject, item) {
@@ -3881,29 +4424,80 @@ async function refreshDeploymentIndicators() {
   }
 }
 
+function clearInvestigationPolling() {
+  if (investigationTimer !== null) window.clearTimeout(investigationTimer);
+  investigationTimer = null;
+}
+function renderInvestigationControl(item) {
+  const button = renderInvestigateButton(item);
+  button.className = 'investigation-status';
+  investigationIndicators.push({ id: item.id, button });
+  return button;
+}
+async function refreshInvestigationIndicators() {
+  const indicators = investigationIndicators, revision = state.azureConnectionRevision, account = state.azure?.accountKey;
+  if (!indicators.length) return;
+  const current = () => indicators === investigationIndicators && revision === state.azureConnectionRevision && account === state.azure?.accountKey && state.activeNav === 'workitems';
+  const update = (entry, value, error = '') => {
+    const job = value?.job, auto = value?.auto;
+    let label = 'Investiguer', detail = 'Investiguer ce bug en lecture seule.', kind = 'unknown';
+    if (error) { label = 'Statut indisponible'; detail = error + ' Actualise les tâches pour réessayer.'; }
+    else if (job?.status === 'running') { label = job.waitingPermission ? 'Autorisation requise' : 'En cours'; detail = job.progress || label; kind = 'pending'; }
+    else if (job?.status === 'completed') {
+      label = (Number.isSafeInteger(job.causeCount) ? job.causeCount : '—') + ' causes · ' + (Number.isSafeInteger(job.confirmedCount) ? job.confirmedCount : '—') + ' confirmées' + (job.fixAvailable ? ' · Correctif proposé' : '');
+      detail = 'Ouvre l’investigation pour consulter les résultats et leurs limites.'; kind = 'passed';
+    } else if (job?.status === 'failed' || job?.status === 'cancelled') { label = job.status === 'failed' ? 'Échec' : 'Annulée'; detail = label; kind = job.status === 'failed' ? 'failed' : 'unknown'; }
+    else if (auto?.state === 'blocked') { label = 'Bloquée'; detail = auto.reason || 'Raison indisponible'; kind = 'failed'; }
+    else if (auto?.state === 'queued' || auto?.state === 'started') { label = auto.state === 'queued' ? 'En file' : 'Démarrée'; detail = auto.reason || label; kind = 'pending'; }
+    else if (job || auto) { label = 'État inconnu'; detail = 'Ouvre l’investigation pour vérifier son état.'; }
+    entry.button.className = 'investigation-status ' + kind + (job?.waitingPermission ? ' permission' : '');
+    entry.button.innerHTML = '';
+    const glyph = icon({ passed: 'check', failed: 'cross', pending: 'clock' }[kind] ?? 'info', { size: 14 }); glyph.setAttribute('aria-hidden', 'true');
+    entry.button.appendChild(glyph); entry.button.appendChild(document.createTextNode(label));
+    entry.button.setAttribute('title', detail);
+    entry.button.setAttribute('aria-label', label === 'Investiguer' ? 'Investiguer #' + entry.id : 'Investigation #' + entry.id + ' : ' + label + '. ' + detail);
+  };
+  if (!account || !revision) { for (const entry of indicators) update(entry, null, 'Connexion Azure DevOps indisponible.'); return; }
+  let pending = false;
+  try {
+    const ids = [...new Set(indicators.map((entry) => entry.id))];
+    for (let index = 0; index < ids.length; index += 200) {
+      const batch = ids.slice(index, index + 200);
+      const result = await api('/api/copilot/investigations?ids=' + batch.join(','));
+      if (!current()) return;
+      if (result.azureConnectionRevision !== revision || !result.investigations || typeof result.investigations !== 'object') throw new Error('Réponse invalide ou connexion modifiée.');
+      for (const entry of indicators.filter((item) => batch.includes(item.id))) {
+        if (!Object.hasOwn(result.investigations, entry.id)) throw new Error('Résultat manquant.');
+        const value = result.investigations[entry.id]; update(entry, value);
+        if (value?.job?.status === 'running' || ['queued', 'started'].includes(value?.auto?.state)) pending = true;
+      }
+    }
+  } catch (error) { if (current()) for (const entry of indicators) update(entry, null, 'Impossible de charger le statut : ' + error.message); return; }
+  if (current() && pending) investigationTimer = window.setTimeout(() => { investigationTimer = null; void refreshInvestigationIndicators(); }, 10000);
+}
+
 function buildRackBody(rows, { dateLabel = '', projectLabel = 'Projet', showTimes = false, showDeployment = false, showState = true, showPrDetails = false, prColumns = ['Commentaires', 'Fusion'] } = {}) {
-  const rack = h('div', showPrDetails ? { class: 'rack', role: 'region', 'aria-label': 'Tableau des pull requests', tabindex: '0' } : { class: 'rack' }, [
-    h('div', { class: 'rack-head' }, [
+  const rack = h('div', showPrDetails || showTimes ? { class: 'rack', role: 'region', 'aria-label': showTimes ? 'Tableau des éléments de travail, défilement horizontal' : 'Tableau des pull requests', tabindex: '0' } : { class: 'rack' });
+  const header = h('div', { class: 'rack-head' }, [
       h('span', { class: 'c-id' }, 'ID'),
       h('span', { class: 'c-title' }, 'Titre'),
       ...(projectLabel ? [h('span', { class: 'c-project' }, projectLabel)] : []),
       ...(showTimes ? [h('span', { class: 'c-analyst', title: 'Créateur de l’élément dans Azure DevOps' }, 'Analyste (créateur)')] : []),
       ...(showTimes ? [h('span', { class: 'c-workload' }, 'Type de tâche')] : []),
       ...(showState ? [h('span', { class: 'c-state' }, 'État')] : []),
+      ...(showTimes ? [h('span', { class: 'c-investigation' }, 'Investigation')] : []),
       ...(showTimes ? [h('span', { class: 'c-time-estimate' }, 'Estimation'), h('span', { class: 'c-subtask-estimate', title: 'Valeurs disponibles, Azure sauf indication contraire' }, 'Estimé sous-tâches'), h('span', { class: 'c-remaining' }, 'Restant (Azure)'), h('span', { class: 'c-spent' }, 'Complété (Azure)')] : []),
       ...(showPrDetails ? prColumns.map((label) => h('span', {}, label)) : [h('span', { class: 'c-when' }, dateLabel)]),
       ...(showDeployment ? [h('span', { class: 'c-deployment' }, 'Déploiement')] : []),
-    ]),
   ]);
   let body = rack;
-  if (showPrDetails) {
-    const header = rack.children[0];
+  if (showPrDetails || showTimes) {
     header.setAttribute('role', 'row');
     for (const cell of header.children) cell.setAttribute('role', 'columnheader');
-    body = h('div', { role: 'table', 'aria-label': 'Pull requests' });
+    body = h('div', { role: 'table', 'aria-label': showTimes ? 'Éléments de travail' : 'Pull requests' });
     body.appendChild(header);
     rack.appendChild(body);
-  }
+  } else rack.appendChild(header);
   if (rows.length === 0) {
     body.appendChild(h('div', { class: 'empty' }, 'Rien ici pour le moment.'));
   } else {
@@ -4003,6 +4597,7 @@ function renderWorkItemsSection(groups, focus) {
   const predicate = state[filterKey] === MY_COURT_FILTER ? isInMyCourt
     : state[filterKey] === ANALYST_FILTER ? isTestableByAnalyst
     : state[filterKey] === 'all' ? () => true : (i) => i.state === state[filterKey];
+  if (showRepositories) wrap.appendChild(h('p', { class: 'pr-scroll-hint muted' }, 'Défile horizontalement pour voir les autres colonnes.'));
   wrap.appendChild(buildRackBody(grouped(predicate).map((group) => renderWorkItemGroup(group, showRepositories)), { projectLabel: showRepositories ? 'Dépôts concernés' : null, showTimes: showRepositories }));
   if (showRepositories) for (const update of timeIndicators) update();
   return wrap;
@@ -4268,6 +4863,39 @@ function renderRepositoryCell(item) {
 
 // ---------- connexions ----------
 
+function renderFeaturesCard() {
+  const list = h('div', { class: 'features-list' });
+  const status = h('p', { class: 'muted', role: 'status', 'aria-live': 'polite' }, 'Chargement des fonctionnalités…');
+  const retry = h('button', { type: 'button', onclick: () => load() }, 'Réessayer'); retry.hidden = true;
+  const card = h('section', { class: 'card features-card', 'aria-labelledby': 'features-heading' }, [h('h2', { id: 'features-heading' }, 'Fonctionnalités'), list, status, retry]);
+  let busy = false, controls = [];
+  const render = (data) => {
+    if (!Array.isArray(data.features) || !data.features.every((f) => typeof f.id === 'string' && typeof f.name === 'string' && typeof f.description === 'string' && typeof f.enabled === 'boolean')) throw new Error('Réponse de fonctionnalités invalide.');
+    list.innerHTML = ''; controls = [];
+    for (const feature of data.features) {
+      const input = h('input', { type: 'checkbox', role: 'switch', 'aria-label': feature.name }); input.checked = feature.enabled; controls.push(input);
+      input.addEventListener('change', async () => {
+        if (busy) return;
+        const restoreFocus = document.activeElement === input;
+        const controlIndex = controls.indexOf(input);
+        busy = true; controls.forEach((c) => { c.disabled = true; });
+        status.className = 'muted'; status.textContent = 'Enregistrement…'; retry.hidden = true;
+        try { const result = await api('/api/features', { method: 'PUT', body: { [feature.id]: input.checked } }); render(result); status.textContent = 'Enregistré.'; }
+        catch (error) { input.checked = feature.enabled; status.className = 'error'; status.textContent = 'Enregistrement impossible : ' + error.message + '. Réessaie.'; }
+        finally { busy = false; controls.forEach((c) => { c.disabled = false; }); if (restoreFocus) controls[controlIndex]?.focus(); }
+      });
+      list.appendChild(h('label', { class: 'feature-option' }, [h('span', {}, [h('strong', {}, feature.name), h('span', { class: 'muted feature-description' }, feature.description)]), input]));
+    }
+    if (!data.features.length) status.textContent = 'Aucune fonctionnalité disponible.';
+  };
+  async function load() {
+    retry.hidden = true; status.className = 'muted'; status.textContent = 'Chargement des fonctionnalités…';
+    try { const data = await api('/api/features'); render(data); if (data.features.length) status.textContent = ''; }
+    catch (error) { status.className = 'error'; status.textContent = 'Fonctionnalités indisponibles : ' + error.message + '.'; retry.hidden = false; }
+  }
+  void load(); return card;
+}
+
 async function renderConnections() {
   const startupPromise = loadStartupChecks();
   const content = h('div', {});
@@ -4324,6 +4952,7 @@ async function renderConnections() {
     h('h2', { id: 'connections-heading' }, 'Connexions'),
     h('div', { class: 'connections-grid' }, [card, copilotConnection.card, portalConnection.card]),
   ]));
+  content.appendChild(renderFeaturesCard());
   const checks = h('div', { class: 'setup-checks', 'aria-live': 'polite' }, h('p', { class: 'muted' }, 'Vérification des outils locaux…'));
   const organization = h('p', { class: 'muted' }, 'Chargement…');
   const configPath = h('p', { class: 'muted' }, '');
@@ -4412,6 +5041,7 @@ async function renderConnections() {
       updateNotificationBadges();
       token.value = '';
       showMethod(result.method, result.connected);
+      if (result.connected === true) void loadStatisticsCache();
       message.textContent = result.method === 'none' ? 'Connexion supprimée.' : 'Connexion vérifiée et enregistrée.';
       if (result.method !== 'none') {
         const revision = result.azureConnectionRevision;
@@ -4848,7 +5478,10 @@ async function init() {
     renderOverview({ refresh: false });
     return true;
   };
-  azureDevOpsStatus().then(() => { if (startupVisible) showConnectFirst(); }, () => {});
+  azureDevOpsStatus().then((connection) => {
+    if (startupVisible) showConnectFirst();
+    if (connection.connected === true) void loadStatisticsCache();
+  }, () => {});
   try {
     const data = await loadState();
     if (generation !== startupGeneration) return;

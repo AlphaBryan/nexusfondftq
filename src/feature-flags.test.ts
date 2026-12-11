@@ -1,0 +1,26 @@
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, describe, expect, it } from 'vitest';
+import { FeatureFlags } from './feature-flags.js';
+
+let directory: string | undefined;
+afterEach(async () => { if (directory) await rm(directory, { recursive: true, force: true }); directory = undefined; });
+
+describe('FeatureFlags', () => {
+  it('désactive par défaut, persiste le choix et ignore les fonctionnalités inconnues', async () => {
+    directory = await mkdtemp(join(tmpdir(), 'features-'));
+    const file = join(directory, 'nested', 'features.json');
+    expect(await new FeatureFlags(file).get()).toEqual({ autoInvestigation: false });
+    await new FeatureFlags(file).set({ autoInvestigation: true, inconnue: true } as never);
+    expect(await new FeatureFlags(file).enabled('autoInvestigation')).toBe(true);
+    expect(JSON.parse(await readFile(file, 'utf8'))).toEqual({ version: 1, features: { autoInvestigation: true } });
+  });
+
+  it('revient aux valeurs par défaut si le fichier est corrompu', async () => {
+    directory = await mkdtemp(join(tmpdir(), 'features-'));
+    const file = join(directory, 'features.json');
+    await writeFile(file, '{oops');
+    expect(await new FeatureFlags(file).get()).toEqual({ autoInvestigation: false });
+  });
+});

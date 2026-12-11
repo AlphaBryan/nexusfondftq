@@ -13,12 +13,14 @@ import { AzureEffortError, effortChangesSchema, updateAzureEffort } from '../azu
 import { AzureSubtaskError, createAzureSubtask, subtaskSchema } from '../azure-subtask.js';
 import { CopilotService } from '../copilot.js';
 import { ImplementationService } from '../implementation.js';
+import { defaultBaseBranch, listBaseBranches } from '../implementation-repository.js';
 import { RepositoryAssociations, type Repository } from '../repository-associations.js';
 import { LocalClones, type CloneResolution } from '../local-clones.js';
 import { compareWorkflowTool, createEvidenceDirectory, isInvestigableType, loadBugReport, logicAppWorkflows, removeEvidenceDirectory } from '../bug-investigation.js';
 import { isLocalJsonRequest } from './local-origin.js';
 import { getSetupStatus } from '../setup.js';
 import { StatisticsService } from '../statistics.js';
+import { FEATURES, FeatureFlags, type FeatureValues } from '../feature-flags.js';
 import type { ActionsFile, FormValues, ResolvedAction } from '../actions/types.js';
 import type { RepoContext } from '../context/types.js';
 import type { PtySessionManager } from './pty-session-manager.js';
@@ -37,13 +39,27 @@ export interface RouteDeps {
   createSubtask?: typeof createAzureSubtask;
   repositoryAssociations?: Pick<RepositoryAssociations, 'get' | 'start' | 'clear' | 'confirm' | 'repositoriesFor'>;
   copilot?: Pick<CopilotService, 'connectionStatus' | 'login' | 'cancelLogin' | 'get' | 'getDeployment' | 'start' | 'cancel' | 'clear' | 'associateRepositories' | 'answerPermission'>;
-  implementation?: Pick<ImplementationService, 'get' | 'start' | 'approve' | 'answer' | 'chat' | 'close' | 'clear'>;
+  implementation?: Pick<ImplementationService, 'get' | 'start' | 'startFix' | 'approve' | 'answer' | 'chat' | 'close' | 'clear'>;
   localClones?: Pick<LocalClones, 'resolve' | 'remember'>;
   loadBugReport?: typeof loadBugReport;
   logicAppWorkflows?: typeof logicAppWorkflows;
   getSetupStatus?: typeof getSetupStatus;
   statistics?: Pick<StatisticsService, 'get' | 'start' | 'clear'>;
+  features?: Pick<FeatureFlags, 'get' | 'enabled' | 'set'>;
+  autoInvestigationPollMs?: number;
 }
+
+class InvestigationRefused extends Error {
+  constructor(message: string, readonly status = 409, readonly code?: string) { super(message); }
+}
+
+interface AutoInvestigationState { state: 'queued' | 'blocked' | 'started'; reason: string; code?: string; updatedAt: string }
+
+function autoState(state: AutoInvestigationState['state'], reason: string, code?: string): AutoInvestigationState {
+  return { state, reason, ...(code ? { code } : {}), updatedAt: new Date().toISOString() };
+}
+
+const CLOSED_STATES = /^(closed|done|resolved|removed|fermé|terminé|résolu)$/i;
 
 function cloneView(resolution: CloneResolution) {
   return resolution.status === 'found'
@@ -77,6 +93,8 @@ export function createApiRouter(deps: RouteDeps): Router {
   const repositories = deps.repositoryAssociations ?? new RepositoryAssociations((prompt, signal) => copilot.associateRepositories(prompt, signal));
   const localClones = deps.localClones ?? new LocalClones();
   const statistics = deps.statistics ?? new StatisticsService();
+  const features = deps.features ?? new FeatureFlags();
+  const AUTO_INVESTIGATION_POLL_MS = deps.autoInvestigationPollMs ?? 15_000;
   const knownRepository = (repositoryId: string): Repository | undefined => {
     for (const association of Object.values(repositories.get().items)) {
       const match = [...association.matches, ...(association.suggestions ?? [])].find((entry) => entry.repository.id === repositoryId);
@@ -156,6 +174,7 @@ export function createApiRouter(deps: RouteDeps): Router {
       const dashboard = await (deps.getDashboard ?? getAzureDashboard)();
       if (revision !== azureConnectionRevision) throw new Error('La connexion Azure DevOps a changé pendant le chargement. Réessaie.');
       latestDashboard = dashboard;
+      pumpAutoInvestigations();
       res.json({ ...dashboard, azureConnectionRevision: revision });
     } catch (error) {
       res.status(502).json({ error: toMessage(error) });
@@ -241,7 +260,9 @@ export function createApiRouter(deps: RouteDeps): Router {
       return;
     }
     try {
-      res.json({ ...(await repositories.confirm(id, repositoryIds as string[] | null)), azureConnectionRevision });
+      const confirmed = await repositories.confirm(id, repositoryIds as string[] | null);
+      pumpAutoInvestigations();
+      res.json({ ...confirmed, azureConnectionRevision });
     } catch (error) {
       res.status(409).json({ error: toMessage(error) });
     }
@@ -262,7 +283,11 @@ export function createApiRouter(deps: RouteDeps): Router {
     if (!body.success) { res.status(400).json({ error: 'Chemin du clone invalide.' }); return; }
     const repository = knownRepository(req.params.repositoryId);
     if (!repository) { res.status(404).json({ error: 'Dépôt inconnu. Actualise la recherche des dépôts.' }); return; }
-    try { res.json({ ...cloneView(await localClones.remember(repository, body.data.path)), azureConnectionRevision }); }
+    try {
+      const remembered = cloneView(await localClones.remember(repository, body.data.path));
+      pumpAutoInvestigations();
+      res.json({ ...remembered, azureConnectionRevision });
+    }
     catch (error) { res.status(400).json({ error: toMessage(error) }); }
   });
 
@@ -461,6 +486,7 @@ export function createApiRouter(deps: RouteDeps): Router {
       }
       azureConnectionRevision = randomUUID();
       latestDashboard = null;
+      autoStates.clear();
       historyCache = null;
       historyRequest = null;
       analysisCache.clear();
@@ -653,60 +679,230 @@ export function createApiRouter(deps: RouteDeps): Router {
       azureConnectionRevision: z.string().min(1), repositoryId: z.string().min(1).max(200), includeImages: z.boolean(),
     }).strict().safeParse(req.body as unknown);
     if (!body.success) { res.status(400).json({ error: 'Options d’investigation invalides.' }); return; }
+    try {
+      const job = await launchInvestigation(Number(req.params.id), body.data.repositoryId, body.data.includeImages, body.data.azureConnectionRevision);
+      res.status(202).json({ job, azureConnectionRevision });
+    } catch (error) {
+      const status = error instanceof InvestigationRefused ? error.status : 409;
+      res.status(status).json({ error: toMessage(error), ...(error instanceof InvestigationRefused && error.code ? { code: error.code } : {}) });
+    }
+  });
+
+  /**
+   * Lance une investigation en lecture seule après les mêmes contrôles que le
+   * bouton : bug chargé, dépôt confirmé, clone vérifié et workflows Logic App.
+   */
+  async function launchInvestigation(id: number, repositoryId: string, includeImages: boolean, revision: string) {
+    const stale = () => changingConnection || revision !== azureConnectionRevision;
+    if (stale()) throw new InvestigationRefused('La connexion Azure DevOps a changé. Actualise les tâches.');
+    const item = [...(latestDashboard?.workItems ?? []), ...(latestDashboard?.contextParents ?? [])].find((entry) => entry.id === id);
+    if (!item || !isInvestigableType(item.type)) {
+      throw new InvestigationRefused('Seuls les bugs et issues chargés dans le tableau de bord peuvent être investigués.', 403);
+    }
+    const association = repositories.repositoriesFor(id);
+    const repository = association?.confirmed ? association.repositories.find((entry) => entry.id === repositoryId) : undefined;
+    if (!association || !repository) throw new InvestigationRefused('Confirme le dépôt associé à ce bug avant de l’investiguer.', 409, 'repository-required');
+    const resolution = await localClones.resolve(repository);
+    if (resolution.status !== 'found') throw new InvestigationRefused(resolution.reason, 409, 'clone-required');
+    const workflows = await (deps.logicAppWorkflows ?? logicAppWorkflows)(resolution.clone);
+    if (!workflows.length) {
+      throw new InvestigationRefused(`Aucun workflow Logic App (workflow.json) dans ${repository.name}. Pour l’instant, l’investigation couvre uniquement les bugs Logic App.`, 409, 'not-logic-app');
+    }
+    if (stale()) throw new InvestigationRefused('La connexion Azure DevOps a changé. Actualise les tâches.');
+    return copilot.start(id, async () => (await loadAnalysis(id)).context, 'investigation',
+      async () => ({ repositories: association, azure: await portal.cliAccess() }), undefined,
+      async (azure, signal) => {
+        const current = await localClones.resolve(repository);
+        if (current.status !== 'found') throw new Error(current.reason);
+        const evidenceDirectory = await createEvidenceDirectory();
+        try {
+          const report = await (deps.loadBugReport ?? loadBugReport)(id, {
+            authorization: () => azureConnection.authorization(), getImage: (url) => analysis.getImage(url),
+            evidenceDirectory, includeImages,
+          });
+          signal.throwIfAborted();
+          return {
+            brief: {
+              workItem: report, logicAppWorkflows: workflows,
+              cloneState: current.clone.dirty ? 'Le clone contient des changements locaux non commités : distingue-les de la révision HEAD.' : 'Clone propre.',
+            },
+            clonePath: current.clone.path, head: current.clone.head,
+            repository: { name: repository.name, project: repository.project },
+            evidenceDirectory, readRoots: [current.clone.path, evidenceDirectory],
+            tools: [compareWorkflowTool(current.clone.path, azure, signal)],
+          };
+        } catch (error) {
+          await removeEvidenceDirectory(evidenceDirectory);
+          throw error;
+        }
+      });
+  }
+
+  /**
+   * Investigation automatique : après chaque chargement du tableau de bord,
+   * les bugs assignés sans investigation sont lancés un par un. Un bug bloqué
+   * (dépôt non confirmé, clone absent, pas de Logic App) est réévalué au
+   * chargement suivant ; un bug déjà investigué (même en échec) n'est jamais
+   * relancé automatiquement. Les captures ne sont pas transmises.
+   */
+  const autoStates = new Map<number, AutoInvestigationState>();
+  let autoPumping = false;
+  let autoAgain = false;
+  let autoTimer: ReturnType<typeof setTimeout> | null = null;
+
+  function pumpAutoInvestigations() {
+    if (autoPumping) { autoAgain = true; return; }
+    autoPumping = true;
+    void (async () => {
+      try {
+        do { autoAgain = false; await autoInvestigationStep(); } while (autoAgain);
+      } catch (error) { console.error('Investigation automatique :', toMessage(error)); }
+      finally { autoPumping = false; }
+    })();
+  }
+
+  function retryAutoInvestigations() {
+    if (autoTimer) return;
+    autoTimer = setTimeout(() => { autoTimer = null; pumpAutoInvestigations(); }, AUTO_INVESTIGATION_POLL_MS);
+    autoTimer.unref?.();
+  }
+
+  async function autoInvestigationStep() {
+    const dashboard = latestDashboard;
+    const revision = azureConnectionRevision;
+    if (!dashboard || changingConnection || !(await features.enabled('autoInvestigation'))) { autoStates.clear(); return; }
+    const loaded = [...dashboard.workItems, ...dashboard.contextParents];
+    const candidates = dashboard.workItems.filter((item) => isInvestigableType(item.type) && !CLOSED_STATES.test(item.state));
+    const candidateIds = new Set(candidates.map((item) => item.id));
+    for (const id of autoStates.keys()) if (!candidateIds.has(id)) autoStates.delete(id);
+    const pending = candidates.filter((item) => !copilot.get(item.id, 'investigation'));
+    if (!pending.length) return;
+    if (loaded.some((item) => copilot.get(item.id, 'investigation')?.status === 'running')) {
+      for (const item of pending) if (autoStates.get(item.id)?.state !== 'blocked') autoStates.set(item.id, autoState('queued', 'En attente de la fin de l’investigation en cours.'));
+      retryAutoInvestigations();
+      return;
+    }
+    let copilotReady: boolean | null = null;
+    for (const item of pending) {
+      if (revision !== azureConnectionRevision || changingConnection) return;
+      const association = repositories.repositoriesFor(item.id);
+      if (!association?.confirmed || association.repositories.length !== 1) {
+        autoStates.set(item.id, autoState('blocked', association?.confirmed
+          ? 'Plusieurs dépôts sont confirmés : lance l’investigation manuellement en choisissant le dépôt.'
+          : 'Confirme le dépôt associé à ce bug pour qu’il soit investigué automatiquement.', 'repository-required'));
+        continue;
+      }
+      copilotReady ??= await copilot.connectionStatus().then((status) => status.connected, () => false);
+      if (!copilotReady) {
+        autoStates.set(item.id, autoState('blocked', 'Connecte GitHub Copilot dans Connexions et outils.', 'copilot-required'));
+        continue;
+      }
+      try {
+        await launchInvestigation(item.id, association.repositories[0]!.id, false, revision);
+        autoStates.set(item.id, autoState('started', 'Investigation lancée automatiquement.'));
+        retryAutoInvestigations();
+        return;
+      } catch (error) {
+        autoStates.set(item.id, autoState('blocked', toMessage(error), error instanceof InvestigationRefused ? error.code : undefined));
+      }
+    }
+  }
+
+  router.get('/features', async (_req, res) => {
+    res.set('Cache-Control', 'no-store');
+    try {
+      const values = await features.get();
+      res.json({ features: FEATURES.map((feature) => ({ id: feature.id, name: feature.name, description: feature.description, enabled: values[feature.id] })) });
+    } catch (error) { res.status(500).json({ error: `Impossible de lire les fonctionnalités : ${toMessage(error)}` }); }
+  });
+
+  router.put('/features', async (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    if (!isLocalJsonRequest(req)) { res.status(403).json({ error: 'Requête locale invalide.' }); return; }
+    const body = z.object(Object.fromEntries(FEATURES.map((feature) => [feature.id, z.boolean().optional()]))).strict().safeParse(req.body as unknown);
+    if (!body.success) { res.status(400).json({ error: 'Fonctionnalités invalides.' }); return; }
+    try {
+      const values = await features.set(body.data as Partial<FeatureValues>);
+      pumpAutoInvestigations();
+      res.json({ features: FEATURES.map((feature) => ({ id: feature.id, name: feature.name, description: feature.description, enabled: values[feature.id] })) });
+    } catch (error) { res.status(500).json({ error: `Impossible d’enregistrer les fonctionnalités : ${toMessage(error)}` }); }
+  });
+
+  router.get('/copilot/investigations', async (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    const raw = typeof req.query.ids === 'string' ? req.query.ids : '';
+    const ids = raw.split(',').map(Number);
+    if (!/^[1-9]\d*(,[1-9]\d*)*$/.test(raw) || ids.length > 200 || ids.some((id) => !Number.isSafeInteger(id))) {
+      res.status(400).json({ error: 'Liste d’investigations invalide.' }); return;
+    }
+    try {
+      const auto = await features.enabled('autoInvestigation');
+      const investigations = Object.fromEntries([...new Set(ids)].map((id) => {
+        const job = copilot.get(id, 'investigation');
+        const state = auto ? autoStates.get(id) : undefined;
+        return [id, {
+          job: job ? {
+            status: job.status, createdAt: job.createdAt, finishedAt: job.finishedAt, progress: job.progress,
+            waitingPermission: Boolean(job.permission),
+            ...(job.investigation ? {
+              causeCount: job.investigation.causeCount, confirmedCount: job.investigation.confirmedCount,
+              fixAvailable: Boolean(job.investigation.report?.proposedFix),
+              fixConfidence: job.investigation.report?.proposedFix?.confidence,
+            } : {}),
+          } : null,
+          auto: state ?? null,
+        }];
+      }));
+      res.json({ investigations, autoInvestigation: auto, azureConnectionRevision });
+    } catch (error) { res.status(500).json({ error: `Impossible de lire les investigations : ${toMessage(error)}` }); }
+  });
+
+  /** Investigation terminée avec un correctif, son dépôt confirmé et son clone vérifié (chemin mémorisé). */
+  async function fixableInvestigation(id: number) {
+    const job = copilot.get(id, 'investigation');
+    const investigation = job?.status === 'completed' ? job.investigation : undefined;
+    if (!investigation?.report?.proposedFix) throw new Error('Aucune investigation terminée avec un correctif proposé : relance l’investigation.');
+    const association = repositories.repositoriesFor(id);
+    const repository = association?.confirmed ? association.repositories.find((entry) =>
+      entry.name === investigation.repository.name && entry.project === investigation.repository.project) : undefined;
+    if (!repository) throw new Error('Le dépôt investigué n’est plus confirmé pour ce bug.');
+    const resolution = await localClones.resolve(repository);
+    if (resolution.status !== 'found') throw Object.assign(new Error(resolution.reason), { code: 'clone-required' });
+    return { investigation, repository, clone: resolution.clone };
+  }
+
+  router.get<{ id: string }>(`${investigationPath}/branches`, async (req, res) => {
+    try {
+      const { investigation, clone } = await fixableInvestigation(Number(req.params.id));
+      const [branches, defaultBranch] = await Promise.all([listBaseBranches(clone), defaultBaseBranch(clone)]);
+      const suggested = investigation.report!.proposedFix!.baseBranch.trim();
+      res.json({ branches, defaultBranch, suggested, clonePath: clone.path, azureConnectionRevision });
+    } catch (error) {
+      res.status(409).json({ error: toMessage(error), ...(error instanceof Error && 'code' in error ? { code: error.code } : {}) });
+    }
+  });
+
+  router.post<{ id: string }>(`${investigationPath}/fix`, async (req, res) => {
+    const body = z.object({
+      azureConnectionRevision: z.string().min(1), baseBranch: z.string().trim().min(1).max(200), image: z.string().max(256).optional(),
+    }).strict().safeParse(req.body as unknown);
+    if (!body.success) { res.status(400).json({ error: 'Options du correctif invalides.' }); return; }
     if (changingConnection || body.data.azureConnectionRevision !== azureConnectionRevision) {
       res.status(409).json({ error: 'La connexion Azure DevOps a changé. Actualise les tâches.' }); return;
     }
     const id = Number(req.params.id);
-    const item = [...(latestDashboard?.workItems ?? []), ...(latestDashboard?.contextParents ?? [])].find((entry) => entry.id === id);
-    if (!item || !isInvestigableType(item.type)) {
-      res.status(403).json({ error: 'Seuls les bugs et issues chargés dans le tableau de bord peuvent être investigués.' }); return;
-    }
-    const association = repositories.repositoriesFor(id);
-    const repository = association?.confirmed ? association.repositories.find((entry) => entry.id === body.data.repositoryId) : undefined;
-    if (!association || !repository) {
-      res.status(409).json({ error: 'Confirme le dépôt associé à ce bug avant de l’investiguer.' }); return;
-    }
     try {
-      const resolution = await localClones.resolve(repository);
-      if (resolution.status !== 'found') { res.status(409).json({ error: resolution.reason, code: 'clone-required' }); return; }
-      const workflows = await (deps.logicAppWorkflows ?? logicAppWorkflows)(resolution.clone);
-      if (!workflows.length) {
-        res.status(409).json({ error: `Aucun workflow Logic App (workflow.json) dans ${repository.name}. Pour l’instant, l’investigation couvre uniquement les bugs Logic App.` });
-        return;
-      }
+      const { investigation, repository, clone } = await fixableInvestigation(id);
+      const context = (await loadAnalysis(id)).context;
       if (changingConnection || body.data.azureConnectionRevision !== azureConnectionRevision) {
         throw new Error('La connexion Azure DevOps a changé. Actualise les tâches.');
       }
-      const includeImages = body.data.includeImages;
-      const job = copilot.start(id, async () => (await loadAnalysis(id)).context, 'investigation',
-        async () => ({ repositories: association, azure: await portal.cliAccess() }), undefined,
-        async (azure, signal) => {
-          const current = await localClones.resolve(repository);
-          if (current.status !== 'found') throw new Error(current.reason);
-          const evidenceDirectory = await createEvidenceDirectory();
-          try {
-            const report = await (deps.loadBugReport ?? loadBugReport)(id, {
-              authorization: () => azureConnection.authorization(), getImage: (url) => analysis.getImage(url),
-              evidenceDirectory, includeImages,
-            });
-            signal.throwIfAborted();
-            return {
-              brief: {
-                workItem: report, logicAppWorkflows: workflows,
-                cloneState: current.clone.dirty ? 'Le clone contient des changements locaux non commités : distingue-les de la révision HEAD.' : 'Clone propre.',
-              },
-              clonePath: current.clone.path, head: current.clone.head,
-              repository: { name: repository.name, project: repository.project },
-              evidenceDirectory, readRoots: [current.clone.path, evidenceDirectory],
-              tools: [compareWorkflowTool(current.clone.path, azure, signal)],
-            };
-          } catch (error) {
-            await removeEvidenceDirectory(evidenceDirectory);
-            throw error;
-          }
-        });
+      const brief = { summary: investigation.summary, repository: investigation.repository, investigatedHead: investigation.head, report: investigation.report };
+      const job = implementation.startFix(id, repository, context, { clonePath: clone.path, brief }, body.data.image ?? '', body.data.baseBranch);
       res.status(202).json({ job, azureConnectionRevision });
-    } catch (error) { res.status(409).json({ error: toMessage(error) }); }
+    } catch (error) {
+      res.status(409).json({ error: toMessage(error), ...(error instanceof Error && 'code' in error ? { code: error.code } : {}) });
+    }
   });
 
   router.post<{ id: string }>(`${investigationPath}/cancel`, async (req, res) => {

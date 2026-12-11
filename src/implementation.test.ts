@@ -247,6 +247,47 @@ describe('parcours d’implémentation', () => {
     expect(await readFile(join(result.worktree!, 'example.txt'), 'utf8')).toBe('modifié\n');
   }, 90_000);
 
+  it('implémente directement le correctif validé d’une investigation dans le clone mémorisé, teste localement après accord et rend un verdict factuel', async () => {
+    const prompts: string[] = [];
+    fake.make = () => ({
+      start: async () => undefined, getAuthStatus: async () => ({ isAuthenticated: true }), stop: async () => [],
+      createSession: async (config: CreateSessionOptions) => {
+        const tools = config.tools?.definitions ?? [];
+        const call = async (name: string, args: object) => tools.find((tool) => tool.name === name)!.handler!(args, { sessionId: 'fixture', toolCallId: '1', toolName: name, arguments: args });
+        const reviewer = !tools.some((tool) => tool.name === 'write_repository_file');
+        return {
+          permissionModeResult: { success: true, mode: 'manual' },
+          rpc: { options: { update: async () => undefined } }, on: () => () => undefined,
+          disconnect: async () => undefined, abort: async () => undefined,
+          sendAndWait: async ({ prompt }: { prompt: string }) => {
+            prompts.push(prompt);
+            if (reviewer) return { data: { content: 'Revue.' } };
+            await call('write_repository_file', { path: 'example.txt', content: 'corrigé\n' });
+            expect(await call('run_isolated_test', { command: 'node --version' })).toContain('réussi');
+            return { data: { content: '## Résultat\n\nImplémenté.\n\n## Comment tester\n\nÉtapes.' } };
+          },
+        };
+      },
+    });
+    service = new ImplementationService(join(fixture, 'ailleurs'), undefined, join(fixture, 'worktrees'));
+    const brief = { summary: 'Abonnement codé en dur.', report: { proposedFix: { summary: 'Paramétrer.' } } };
+    service.startFix(1, repository, context, { clonePath: repo, brief }, '', 'HEAD');
+    await vi.waitFor(() => expect(service.get(1)?.question?.question).toContain('node --version'), { timeout: 30_000 });
+    expect(service.get(1)).toMatchObject({ origin: 'investigation', phase: 'implementing' });
+    service.answer(1, service.get(1)!.question!.id, 'Exécuter localement');
+    await vi.waitFor(() => expect(service.get(1)?.phase).toBe('ready'), { timeout: 60_000 });
+    const result = service.get(1)!;
+    expect(result.branch).toMatch(/^bugfix\/1-/);
+    expect(result.baseWarning).toContain('HEAD');
+    expect(result.tests).toMatchObject([{ command: 'node --version', status: 'passed' }]);
+    expect(result.outcome).toMatchObject({ implemented: true, tested: 'passed' });
+    expect(result.progress).toContain('Rien n’est commité');
+    expect(prompts[0]).toContain('Abonnement codé en dur.');
+    expect(prompts.some((prompt) => prompt.includes('Prépare un plan'))).toBe(false);
+    expect(await readFile(join(repo, 'example.txt'), 'utf8')).toBe('original\n');
+    expect(await readFile(join(result.worktree!, 'example.txt'), 'utf8')).toBe('corrigé\n');
+  }, 90_000);
+
   it('signale un plan sans lecture traçable et ne prétend pas avoir lu de fichier', async () => {
     fake.make = () => ({
       start: async () => undefined, getAuthStatus: async () => ({ isAuthenticated: true }), stop: async () => [],

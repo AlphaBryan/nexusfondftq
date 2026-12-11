@@ -16,7 +16,7 @@ const sdk = vi.hoisted(() => {
   const session = {
     sessionId: 'synthetic-session',
     permissionModeResult: { success: true, mode: 'manual' } as CopilotSession['permissionModeResult'],
-    on: vi.fn<(type: string, handler: (event: { data: { deltaContent: string; toolName?: string } }) => void) => void>(),
+    on: vi.fn<(type: string, handler: (event: { data: { deltaContent?: string; toolName?: string; arguments?: unknown } }) => void) => void>(),
     sendAndWait: vi.fn<(options: MessageOptions, timeout: number) => Promise<{ data: { content: string } } | undefined>>(),
     abort: vi.fn<() => Promise<void>>(),
     disconnect: vi.fn<() => Promise<void>>(),
@@ -623,6 +623,7 @@ describe('Copilot', () => {
   it.each([
     ['[[LA] Orchestrateur documents - Ajustement', 'logic-app'],
     ['[AF] Traitement des données', 'azure-function'],
+    ['# [FA] Calcul des rendements', 'azure-function'],
     ['[MS] Facturation', 'microservice'],
     ['Azure Function - API', 'azure-function'],
     ['Micro-service de paiement', 'microservice'],
@@ -1001,6 +1002,8 @@ describe('Copilot', () => {
       failures: [{ action: 'Init_variables', count: 3, error: 'cannot be initialized | Integer' }],
       rootCauses: [{ title: 'subscriptionName codé en dur', status, bugEvidence: 'Capture 1.', codeEvidence: 'Source/Wf/workflow.json, commit abc.', azureEvidence: 'Exécutions 3x.', fix: '@parameters(\'Asb.SubscriptionName\')' }],
       decisions: [], unverified: ['Entrées sécurisées.'], nextSteps: ['Tester avec send-logic-app-test-message, avec consentement.'], limitations: 'Lecture seule.',
+      codeReview: [{ path: 'Source/Wf/workflow.json', finding: 'subscriptionName vaut DEV en dur.' }],
+      proposedFix: { summary: 'Paramétrer l’abonnement.', confidence: 'high', baseBranch: 'main', changes: [{ path: 'Source/Wf/workflow.json', change: 'Utiliser le paramètre.' }], tests: ['Envoyer un message de test en TI.'], risks: 'Paramètre à définir par environnement.' },
     });
     let clonePath: string;
     let evidenceDirectory: string;
@@ -1025,7 +1028,11 @@ describe('Copilot', () => {
 
     it('travaille dans le clone vérifié, applique la politique lecture seule, rend le rapport et supprime les preuves', async () => {
       sdk.session.on.mockImplementation((type, handler) => {
-        if (type === 'tool.execution_start') handler({ data: { deltaContent: '', toolName: 'powershell' } });
+        if (type === 'tool.execution_start') {
+          handler({ data: { deltaContent: '', toolName: 'powershell' } });
+          handler({ data: { toolName: 'view', arguments: { path: join(clonePath, 'Source', 'Wf', 'workflow.json') } } });
+          handler({ data: { toolName: 'view', arguments: { path: join(clonePath, '.git', 'config') } } });
+        }
       });
       sdk.session.sendAndWait.mockResolvedValueOnce({ data: { content: investigationOutput('confirmed') } });
       startInvestigation();
@@ -1056,6 +1063,8 @@ describe('Copilot', () => {
       expect(sdk.session.sendAndWait.mock.calls[0]![0].prompt).toContain('sois bref');
       expect(job.output).toContain('cannot be initialized \\| Integer');
       expect(job.output).toContain('Correctif proposé (non appliqué)');
+      expect(job.investigation?.filesRead).toEqual(['Source/Wf/workflow.json']);
+      expect(job.investigation?.report?.proposedFix).toMatchObject({ confidence: 'high', baseBranch: 'main' });
       expect(existsSync(evidenceDirectory)).toBe(false);
       expect(existsSync(clonePath)).toBe(true);
     });
@@ -1065,7 +1074,8 @@ describe('Copilot', () => {
       startInvestigation();
       await vi.waitFor(() => expect(service.get(42, 'investigation')?.finishedAt).toBeDefined());
       expect(service.get(42, 'investigation')).toMatchObject({
-        status: 'completed', investigation: { confirmedCount: 0, causeCount: 1, summary: expect.stringContaining('Aucune vérification réelle') },
+        status: 'completed', investigation: { confirmedCount: 0, causeCount: 1, summary: expect.stringContaining('Aucune vérification réelle'),
+          report: { codeReview: [], proposedFix: { confidence: 'low', summary: expect.stringContaining('Aucun fichier du clone') } } },
       });
     });
 

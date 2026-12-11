@@ -210,19 +210,79 @@ export async function worktreeDiff(root: string): Promise<string> {
   return diff;
 }
 
+/** Emplacement d'un clone : dossier partagé des dépôts, ou chemin vérifié mémorisé pour ce dépôt. */
+export type CloneLocation = string | { clonePath: string };
+
+export function locateClone(location: CloneLocation, repository: Repository): Promise<ImplementationRepository> {
+  return typeof location === 'string' ? inspectImplementationRepository(location, repository) : inspectLocalClone(location.clonePath, repository);
+}
+
+const BRANCH_NAME = /^(?!-)(?!.*\.\.)(?!.*\/\/)(?!.*@\{)[A-Za-z0-9._/-]{1,200}(?<![./])$/;
+
+/** Branche par défaut du remote (origin/HEAD), à défaut origin/main ou origin/master. */
+export async function defaultBaseBranch(repository: ImplementationRepository): Promise<string> {
+  const head = await git(repository.path, ['symbolic-ref', '--quiet', '--short', 'refs/remotes/origin/HEAD'], false);
+  const name = head.stdout.trim();
+  if (head.exitCode === 0 && /^origin\//.test(name) && BRANCH_NAME.test(name.slice('origin/'.length))) return name;
+  for (const candidate of ['origin/main', 'origin/master']) {
+    const found = await git(repository.path, ['rev-parse', '--verify', '--quiet', `refs/remotes/${candidate}^{commit}`], false);
+    if (found.exitCode === 0) return candidate;
+  }
+  return 'HEAD';
+}
+
+/** Branches distantes connues localement (origin/…), pour le choix de la base d'un correctif. */
+export async function listBaseBranches(repository: ImplementationRepository): Promise<string[]> {
+  const result = await git(repository.path, ['for-each-ref', '--format=%(refname:short)', '--sort=-committerdate', 'refs/remotes/origin'], false);
+  if (result.exitCode !== 0) return [];
+  return result.stdout.split(/\r?\n/).map((line) => line.trim())
+    .filter((name) => name.startsWith('origin/') && name !== 'origin/HEAD' && name !== 'origin' && BRANCH_NAME.test(name.slice('origin/'.length)))
+    .slice(0, 200);
+}
+
+/**
+ * Met à jour la branche de base depuis origin (fetch ciblé, sans tags) et
+ * renvoie la référence à utiliser. Sans réseau, la référence locale connue est
+ * utilisée et l'écart est signalé. Seules les références de suivi distantes
+ * sont mises à jour : aucune branche locale ni fichier du clone n'est modifié.
+ */
+export async function refreshBaseBranch(repository: ImplementationRepository, branch: string): Promise<{ ref: string; fetched: boolean; warning?: string }> {
+  const value = branch.trim();
+  if (value === 'HEAD') return { ref: 'HEAD', fetched: false, warning: 'Base HEAD du clone local : non mise à jour depuis origin.' };
+  const name = value.startsWith('origin/') ? value.slice('origin/'.length) : value;
+  if (!BRANCH_NAME.test(name)) throw new Error('Branche invalide : utilise un nom comme main ou origin/release/2026.');
+  const remote = `origin/${name}`;
+  try {
+    await execa('git', ['-c', 'core.fsmonitor=false', 'fetch', '--no-tags', '--no-recurse-submodules', '--quiet', 'origin',
+      `+refs/heads/${name}:refs/remotes/origin/${name}`], {
+      cwd: repository.path, timeout: 90_000, maxBuffer: 2_000_000,
+      env: { GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0' },
+    });
+    return { ref: remote, fetched: true };
+  } catch (error) {
+    for (const ref of [remote, name]) {
+      try {
+        await resolveImplementationRevision(repository, ref);
+        return { ref, fetched: false, warning: `Mise à jour de ${remote} impossible (${message(error).split(/\r?\n/)[0]}) : la version locale de ${ref} est utilisée.` };
+      } catch { /* référence suivante */ }
+    }
+    throw new Error(`Branche ${name} introuvable sur origin et en local : ${message(error).split(/\r?\n/)[0]}`);
+  }
+}
+
 export async function createImplementationWorktree(
-  workspaceRoot: string, repository: Repository, expectedHead: string, workItemId: number,
+  workspaceRoot: CloneLocation, repository: Repository, expectedHead: string, workItemId: number,
   worktreesRoot = join(homedir(), '.nexus-fondftq', 'implementation-worktrees'),
-  baseBranch = 'HEAD',
+  baseBranch = 'HEAD', branchPrefix: 'nexus' | 'bugfix' = 'nexus',
 ): Promise<{ path: string; branch: string }> {
-  const checked = await inspectImplementationRepository(workspaceRoot, repository);
+  const checked = await locateClone(workspaceRoot, repository);
   if (await resolveImplementationRevision(checked, baseBranch) !== expectedHead) throw new Error('La révision du dépôt a changé depuis l’analyse. Relance la préparation.');
   await mkdir(worktreesRoot, { recursive: true, mode: 0o700 });
   const directory = await mkdtemp(join(worktreesRoot, `${workItemId}-`));
   const hooks = join(directory, 'empty-hooks');
   await mkdir(hooks);
   const path = join(directory, 'worktree');
-  const branch = `nexus/${workItemId}-${randomUUID().slice(0, 8)}`;
+  const branch = `${branchPrefix}/${workItemId}-${randomUUID().slice(0, 8)}`;
   try {
     await gitWithoutFilters(checked.path, ['-c', `core.hooksPath=${hooks}`, 'worktree', 'add', '-b', branch, path, expectedHead]);
   } catch (error) {

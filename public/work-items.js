@@ -7,7 +7,7 @@ const DEVELOPER_WORK_ITEM_STATES = new Set(['active', 'actif', 'revue de code', 
 export function detectWorkload(title) {
   const patterns = [
     /** @type {const} */ (['logic-app', /\[\s*LA\s*\]|\blogic[\s-]*apps?\b/i]),
-    /** @type {const} */ (['azure-function', /\[\s*AF\s*\]|\b(?:azure[\s-]*)?functions?\s+apps?\b|\bazure[\s-]*functions?\b/i]),
+    /** @type {const} */ (['azure-function', /\[\s*(?:AF|FA)\s*\]|\b(?:azure[\s-]*)?functions?\s+apps?\b|\bazure[\s-]*functions?\b/i]),
     /** @type {const} */ (['microservice', /\[\s*MS\s*\]|\bmicro[\s-]*services?\b/i]),
   ];
   const matches = patterns.filter(([, pattern]) => pattern.test(title));

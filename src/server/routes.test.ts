@@ -137,6 +137,14 @@ const statistics = {
   start: vi.fn(async (_account?: string, _refresh?: boolean) => ({ ...statisticsState, status: 'running' as const, firstSync: true })),
   clear: vi.fn(async () => {}),
 };
+function memoryFeatures(initial = false) {
+  let values = { autoInvestigation: initial };
+  return {
+    get: vi.fn(async () => ({ ...values })),
+    enabled: vi.fn(async (_id: 'autoInvestigation') => values.autoInvestigation),
+    set: vi.fn(async (changes: Partial<typeof values>) => { values = { ...values, ...changes }; return { ...values }; }),
+  };
+}
 const baseRepositories = {
   get: vi.fn(() => ({ status: 'idle' as const, total: 0, processed: 0, copilotCalls: 0, cacheHits: 0, items: {}, warnings: [] })),
   start: vi.fn<RepositoryAssociations['start']>(),
@@ -161,7 +169,7 @@ beforeAll(async () => {
   app.use(express.json());
   app.use('/api', createApiRouter({ actionsFile, getRepoContext: () => repoContext, sessions, azureAnalysis: analysis, azureConnection: connection, getPullRequestHistory, copilot, azurePortal: portal, repositoryAssociations: baseRepositories,
     getDashboard: async () => ({ accountKey: 'synthetic', workItems: [], contextParents: [], pullRequests: [], errors: [] }),
-    getSetupStatus: async () => setupStatus, statistics }));
+    getSetupStatus: async () => setupStatus, statistics, features: memoryFeatures() }));
 
   server = app.listen(0, '127.0.0.1');
   await new Promise<void>((resolve) => server.once('listening', resolve));
@@ -234,6 +242,7 @@ describe('GET /api/state', () => {
     const implementation = {
       get: vi.fn<ImplementationService['get']>(() => job),
       start: vi.fn<ImplementationService['start']>(() => job),
+      startFix: vi.fn<ImplementationService['startFix']>(() => job),
       approve: vi.fn<ImplementationService['approve']>(() => ({ ...job, phase: 'implementing' })),
       answer: vi.fn<ImplementationService['answer']>(),
       chat: vi.fn<ImplementationService['chat']>(),
@@ -303,7 +312,7 @@ describe('GET /api/state', () => {
     app.use(express.json());
     app.use('/api', createApiRouter({ actionsFile, getRepoContext: () => repoContext, sessions, azureAnalysis: analysis,
       azureConnection: connection, copilot: { ...copilot, start }, azurePortal: portal, repositoryAssociations: repositories,
-      getDashboard: async () => dashboard, localClones, loadBugReport, logicAppWorkflows: async () => ['Source/Wf/workflow.json'], statistics }));
+      getDashboard: async () => dashboard, localClones, loadBugReport, logicAppWorkflows: async () => ['Source/Wf/workflow.json'], statistics, features: memoryFeatures() }));
     const local = app.listen(0, '127.0.0.1');
     await new Promise<void>((resolve) => local.once('listening', resolve));
     const address = local.address();
@@ -334,6 +343,122 @@ describe('GET /api/state', () => {
         expect(setup.tools.map((tool) => tool.name)).toEqual(['compare_logic_app_workflow']);
         expect(loadBugReport).toHaveBeenCalledWith(5, expect.objectContaining({ includeImages: true, evidenceDirectory: setup.evidenceDirectory }));
       } finally { await rm(setup.evidenceDirectory, { recursive: true, force: true }); }
+    } finally { local.close(); }
+  });
+
+  it('investigue automatiquement les bugs prêts quand la fonctionnalité est activée, et signale les bloqués', async () => {
+    const repository = { id: 'r-la', name: 'la-demo', project: 'Projet', url: 'https://fstq.visualstudio.com/Projet/_git/r-la' };
+    const clone = { path: 'C:\\Depots\\la-demo', head: 'b'.repeat(40), dirty: false };
+    const item = (id: number, type: string, state = 'Active') => ({ id, title: `Élément ${id}`, state, type, project: 'Projet', url: `https://example.invalid/${id}`, changedDate: '2026-12-01' });
+    const dashboard = { accountKey: 'synthetic', errors: [], pullRequests: [], contextParents: [],
+      workItems: [item(5, 'Bug'), item(7, 'Issue'), item(8, 'Bug', 'Closed'), item(9, 'Task')] };
+    const repositories = { ...baseRepositories, repositoriesFor: vi.fn<RepositoryAssociations['repositoriesFor']>((id) =>
+      id === 5 ? { repositories: [repository], confirmed: true } : { repositories: [repository], confirmed: false }) };
+    const localClones = { resolve: vi.fn(async () => ({ status: 'found' as const, repository, clone, source: 'saved' as const })), remember: vi.fn() };
+    const jobs = new Map<number, CopilotJob>();
+    const get = vi.fn<(_id: number, _kind?: CopilotJobKind) => CopilotJob | null>((id, kind) => kind === 'investigation' ? jobs.get(id) ?? null : null);
+    const start = vi.fn<CopilotService['start']>((id) => {
+      const job: CopilotJob = { ...copilotJob, workItemId: id, kind: 'investigation', status: 'running' };
+      jobs.set(id, job);
+      return job;
+    });
+    const features = memoryFeatures();
+    const app = express();
+    app.use(express.json());
+    app.use('/api', createApiRouter({ actionsFile, getRepoContext: () => repoContext, sessions, azureAnalysis: analysis,
+      azureConnection: connection, copilot: { ...copilot, get, start }, azurePortal: portal, repositoryAssociations: repositories,
+      getDashboard: async () => dashboard, localClones, loadBugReport: vi.fn(), logicAppWorkflows: async () => ['Wf/workflow.json'],
+      statistics, features, autoInvestigationPollMs: 5 }));
+    const local = app.listen(0, '127.0.0.1');
+    await new Promise<void>((resolve) => local.once('listening', resolve));
+    const address = local.address();
+    const url = `http://127.0.0.1:${typeof address === 'object' && address ? address.port : 0}`;
+    const statuses = async () => (await (await fetch(`${url}/api/copilot/investigations?ids=5,7,8,9`)).json()) as {
+      autoInvestigation: boolean; investigations: Record<string, { job: { status: string; fixAvailable?: boolean } | null; auto: { state: string; code?: string } | null }>;
+    };
+    try {
+      await fetch(`${url}/api/azure-devops`);
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      expect(start).not.toHaveBeenCalled();
+      expect(await statuses()).toMatchObject({ autoInvestigation: false, investigations: { 5: { job: null, auto: null } } });
+
+      expect((await fetch(`${url}/api/features`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: '{"autoInvestigation":true}' })).status).toBe(403);
+      const put = await fetch(`${url}/api/features`, { method: 'PUT', headers: { Origin: url, 'Content-Type': 'application/json' }, body: '{"autoInvestigation":true}' });
+      expect(await put.json()).toMatchObject({ features: [{ id: 'autoInvestigation', enabled: true }] });
+      await vi.waitFor(() => expect(start).toHaveBeenCalledOnce());
+      expect(start.mock.calls[0]![0]).toBe(5);
+      await vi.waitFor(async () => expect((await statuses()).investigations[7]?.auto).toMatchObject({ state: 'queued' }));
+
+      jobs.set(5, { ...jobs.get(5)!, status: 'completed', investigation: {
+        summary: 'Cause.', causeCount: 1, confirmedCount: 1, failureCount: 0, repository: { name: repository.name, project: repository.project },
+        clonePath: clone.path, head: clone.head, detailsHtml: '',
+        report: { context: '', failures: [], causes: [], decisions: [], unverified: [], nextSteps: [], limitations: '',
+          proposedFix: { summary: 'Fix.', confidence: 'high', baseBranch: 'main', changes: [], tests: [], risks: '' } } } });
+      await vi.waitFor(async () => expect((await statuses()).investigations[7]?.auto).toMatchObject({ state: 'blocked', code: 'repository-required' }));
+      const result = await statuses();
+      expect(result.investigations[5]).toMatchObject({ job: { status: 'completed', fixAvailable: true } });
+      expect(result.investigations[8]).toEqual({ job: null, auto: null });
+      expect(result.investigations[9]).toEqual({ job: null, auto: null });
+      expect(start).toHaveBeenCalledOnce();
+      expect((await fetch(`${url}/api/copilot/investigations?ids=abc`)).status).toBe(400);
+    } finally { local.close(); }
+  });
+
+  it('implémente le correctif d’une investigation terminée dans le clone vérifié mémorisé, sur la branche choisie', async () => {
+    const repository = { id: 'r-la', name: 'la-demo', project: 'Projet', url: 'https://fstq.visualstudio.com/Projet/_git/r-la' };
+    const clone = { path: 'C:\\Depots\\la-demo', head: 'b'.repeat(40), dirty: false };
+    const proposedFix = { summary: 'Paramétrer l’abonnement.', confidence: 'high' as const, baseBranch: 'release/2026', changes: [{ path: 'Wf/workflow.json', change: 'Utiliser @parameters.' }], tests: ['Valider le JSON.'], risks: 'Aucun.' };
+    const investigationJob: CopilotJob = {
+      ...copilotJob, workItemId: 5, kind: 'investigation', status: 'completed',
+      investigation: {
+        summary: 'Abonnement codé en dur.', causeCount: 1, confirmedCount: 1, failureCount: 0,
+        repository: { name: repository.name, project: repository.project }, clonePath: clone.path, head: clone.head, detailsHtml: '',
+        report: { context: 'LA', failures: [], causes: [], decisions: [], unverified: [], nextSteps: [], limitations: 'Aucune.', proposedFix },
+      },
+    };
+    let completed = false;
+    const get = vi.fn<(_id: number, _kind?: CopilotJobKind) => CopilotJob | null>((_id, kind) => kind === 'investigation' && completed ? investigationJob : null);
+    const repositories = { ...baseRepositories, repositoriesFor: vi.fn<RepositoryAssociations['repositoriesFor']>(() => ({ repositories: [repository], confirmed: true })) };
+    const localClones = {
+      resolve: vi.fn(async () => ({ status: 'found' as const, repository, clone, source: 'saved' as const })),
+      remember: vi.fn(),
+    };
+    const job: ImplementationJob = { workItemId: 5, mode: 'bug', origin: 'investigation', phase: 'preparing', repository, progress: '', messages: [], tests: [], inspectedFiles: [], toolFailures: [] };
+    const implementation = {
+      get: vi.fn<ImplementationService['get']>(() => null), start: vi.fn<ImplementationService['start']>(),
+      startFix: vi.fn<ImplementationService['startFix']>(() => job), approve: vi.fn<ImplementationService['approve']>(),
+      answer: vi.fn<ImplementationService['answer']>(), chat: vi.fn<ImplementationService['chat']>(),
+      close: vi.fn<ImplementationService['close']>(async () => undefined), clear: vi.fn<ImplementationService['clear']>(async () => undefined),
+    };
+    const app = express();
+    app.use(express.json());
+    app.use('/api', createApiRouter({ actionsFile, getRepoContext: () => repoContext, sessions, azureAnalysis: analysis,
+      azureConnection: connection, copilot: { ...copilot, get }, repositoryAssociations: repositories, implementation, localClones }));
+    const local = app.listen(0, '127.0.0.1');
+    await new Promise<void>((resolve) => local.once('listening', resolve));
+    const address = local.address();
+    const url = `http://127.0.0.1:${typeof address === 'object' && address ? address.port : 0}`;
+    try {
+      const state = await (await fetch(`${url}/api/state`)).json() as { azureConnectionRevision: string };
+      const post = (body: object) => fetch(`${url}/api/copilot/workitems/5/investigation/fix`, {
+        method: 'POST', headers: { Origin: url, 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+      });
+      const body = { azureConnectionRevision: state.azureConnectionRevision, baseBranch: 'origin/release/2026' };
+      const early = await post(body);
+      expect(early.status).toBe(409);
+      expect(await early.json()).toMatchObject({ error: expect.stringContaining('correctif proposé') });
+      completed = true;
+      expect((await post({ ...body, azureConnectionRevision: 'ancien' })).status).toBe(409);
+      expect((await post({ ...body, baseBranch: '' })).status).toBe(400);
+      expect((await post(body)).status).toBe(202);
+      const [id, chosen, , fix, image, base] = implementation.startFix.mock.calls[0]!;
+      expect([id, chosen, image, base]).toEqual([5, repository, '', 'origin/release/2026']);
+      expect(fix).toMatchObject({ clonePath: clone.path, brief: { report: { proposedFix } } });
+      localClones.resolve.mockResolvedValueOnce({ status: 'missing', repository, reason: 'Chemin invalide : indique le clone.' } as never);
+      const invalid = await post(body);
+      expect(invalid.status).toBe(409);
+      expect(await invalid.json()).toMatchObject({ code: 'clone-required' });
+      expect(implementation.startFix).toHaveBeenCalledOnce();
     } finally { local.close(); }
   });
 
@@ -493,6 +618,21 @@ describe('GET /api/state', () => {
     expect(started.status).toBe(202);
     expect(await started.json()).toMatchObject({ status: 'running', firstSync: true });
     expect(statistics.start).toHaveBeenCalledWith(undefined, true);
+  });
+
+  it('relit les statistiques à chaque GET sans cache HTTP ni démarrage de collecte', async () => {
+    const calls = statistics.start.mock.calls.length;
+    const reads = statistics.get.mock.calls.length;
+    statistics.get.mockResolvedValueOnce({ ...statisticsState, status: 'running' as never });
+    statistics.get.mockResolvedValueOnce({ ...statisticsState, status: 'completed' as never });
+    const running = await fetch(baseUrl + '/api/statistics');
+    expect(running.headers.get('cache-control')).toBe('no-store');
+    expect(await running.json()).toMatchObject({ status: 'running', azureConnectionRevision: expect.any(String) });
+    const completed = await fetch(baseUrl + '/api/statistics');
+    expect(completed.headers.get('cache-control')).toBe('no-store');
+    expect(await completed.json()).toMatchObject({ status: 'completed' });
+    expect(statistics.get.mock.calls.length - reads).toBe(2);
+    expect(statistics.start.mock.calls.length).toBe(calls);
   });
 
   it('retourne le repoContext et les actions resolues', async () => {

@@ -100,12 +100,32 @@ const BADGES = [
   { id: 'versatile', name: 'Lame polyvalente', unit: 'domaines maîtrisés (3 missions ou plus)', thresholds: [1, 2, 3, 3] },
 ] as const;
 
+/** XP cumulée sur la période ; un développeur régulier sur un an se situe vers le milieu de Chevalier. */
+const XP_PER = { missions: 10, bugs: 5, pullRequests: 4, reviews: 3, hours: 1 } as const;
+export const RANK_THRESHOLDS = [0, 150, 400, 1300, 2500] as const;
+
+export function computeRank(totals: { missions: number; bugs: number; hours: number; pullRequests: number; reviews: number }) {
+  const sources = (Object.keys(XP_PER) as Array<keyof typeof XP_PER>)
+    .map((source) => ({ source, count: totals[source], xp: Math.round(totals[source] * XP_PER[source]) }));
+  const xp = sources.reduce((sum, entry) => sum + entry.xp, 0);
+  const tier = RANK_THRESHOLDS.filter((threshold) => xp >= threshold).length - 1;
+  const floor = RANK_THRESHOLDS[tier]!;
+  const next = RANK_THRESHOLDS[tier + 1] ?? null;
+  return {
+    tier, name: TIERS[tier]!, xp, floor, next,
+    progress: next === null ? 1 : Math.round(((xp - floor) / (next - floor)) * 100) / 100,
+    thresholds: [...RANK_THRESHOLDS], sources,
+  };
+}
+
 export interface Badge {
   id: string; name: string; unit: string;
   /** 0 = pas encore obtenu ; 1 à 4 = Écuyer → Légende. */
   tier: number; tierName: string; value: number;
   /** Seuil du palier suivant, null au palier maximal. */
   next: number | null;
+  /** Seuils Écuyer → Légende (les paliers peuvent partager un seuil). */
+  thresholds?: number[];
 }
 
 export function computeStatistics(store: StatisticsStore, now = new Date()) {
@@ -189,14 +209,17 @@ export function computeStatistics(store: StatisticsStore, now = new Date()) {
   const badges: Badge[] = BADGES.map((badge) => {
     const value = values[badge.id];
     const thresholds = badge.id === 'versatile' ? [1, 2, 3] : [...badge.thresholds];
-    const tier = thresholds.filter((threshold) => value >= threshold).length + (badge.id === 'versatile' && value >= 3 ? 1 : 0);
+    // Légende polyvalente : les trois domaines à 10 missions ou plus, pas seulement 3.
+    const versatileLegend = badge.id === 'versatile' && (['logic-app', 'azure-function', 'microservice'] as const).every((workload) => totals[workload].missions >= 10);
+    const tier = thresholds.filter((threshold) => value >= threshold).length + (versatileLegend ? 1 : 0);
     const next = thresholds.find((threshold) => value < threshold) ?? null;
-    return { id: badge.id, name: badge.name, unit: badge.unit, tier, tierName: TIERS[tier]!, value, next };
+    return { id: badge.id, name: badge.name, unit: badge.unit, tier, tierName: TIERS[tier]!, value, next, thresholds: [...badge.thresholds] };
   });
 
   return {
     period: { start: start.toISOString(), end: now.toISOString() },
     totals: { missions: missions.size, bugs, hours, pullRequests: prs.length, reviews: reviews.length },
+    rank: computeRank({ missions: missions.size, bugs, hours, pullRequests: prs.length, reviews: reviews.length }),
     workloads: totals,
     strengths: ranked(overall),
     recentFocus: ranked(recent),
@@ -310,6 +333,8 @@ export function azureHistoryLoader(
 }
 
 export interface StatisticsState {
+  /** Identifiant opaque du compte du cache, pour les préférences locales. */
+  accountKey?: string;
   status: 'idle' | 'running' | 'completed' | 'failed';
   /** Vrai pendant la toute première collecte : rien n'est encore en cache pour ce compte. */
   firstSync: boolean;
@@ -375,6 +400,7 @@ export class StatisticsService {
     return {
       status: this.status, firstSync: this.firstSync, progress: this.progress, warnings: this.warnings,
       ...(this.error ? { error: this.error } : {}),
+      ...(key ? { accountKey: key } : {}),
       syncedAt: store?.syncedAt ?? null,
       statistics: store ? computeStatistics(store, this.now()) : null,
     };

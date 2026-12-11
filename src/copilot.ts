@@ -13,7 +13,7 @@ import { REPOSITORY_RESPONSE_SCHEMA, type Repository } from './repository-associ
 import { ESTIMATE_RESPONSE_SCHEMA, CopilotEstimateResponseError, parseCopilotEstimate, type CopilotEstimate } from './copilot-estimate.js';
 import { REVIEW_RESPONSE_SCHEMA, CopilotReviewResponseError, parseCopilotReview, type CopilotReview } from './copilot-review.js';
 import { DEPLOYMENT_RESPONSE_SCHEMA, VERIFICATION_RESPONSE_SCHEMA, DeploymentVerificationResponseError, parseCopilotVerification, parseDeploymentVerification, type CopilotVerification, type DeploymentVerdict } from './copilot-verification.js';
-import { INVESTIGATION_RESPONSE_SCHEMA, InvestigationResponseError, investigationMarkdown, investigationReport, parseInvestigation, withoutObservation, type CopilotInvestigation, type InvestigationResult } from './copilot-investigation.js';
+import { INVESTIGATION_RESPONSE_SCHEMA, InvestigationResponseError, cloneFileRead, investigationMarkdown, investigationReport, parseInvestigation, withoutCodeReading, withoutObservation, type CopilotInvestigation, type InvestigationResult } from './copilot-investigation.js';
 import { evaluateInvestigationPermission } from './investigation-guard.js';
 import type { compareWorkflowTool } from './bug-investigation.js';
 import { workloadSkill } from './workload-skills.js';
@@ -219,7 +219,13 @@ const cachedJobSchema = z.object({
         codeEvidence: z.string(), azureEvidence: z.string(), fix: z.string(),
       }).strict()),
       decisions: z.array(z.string()), unverified: z.array(z.string()), nextSteps: z.array(z.string()), limitations: z.string(),
+      codeReview: z.array(z.object({ path: z.string(), finding: z.string() }).strict()).optional(),
+      proposedFix: z.object({
+        summary: z.string(), confidence: z.enum(['high', 'medium', 'low']), baseBranch: z.string(),
+        changes: z.array(z.object({ path: z.string(), change: z.string() }).strict()), tests: z.array(z.string()), risks: z.string(),
+      }).strict().optional(),
     }).strict().optional(),
+    filesRead: z.array(z.string()).optional(),
   }).strict().optional(),
 }).strict();
 
@@ -781,6 +787,7 @@ export class CopilotService {
     let cleanupDirectory: string | undefined;
     let toolExecutions = 0;
     const calledTools = new Set<string>();
+    const filesRead = new Set<string>();
     const timeout = AbortSignal.timeout(timeoutMs);
     const combined = AbortSignal.any([signal, timeout]);
     let rejectAbort: ((reason: unknown) => void) | undefined;
@@ -864,6 +871,10 @@ export class CopilotService {
       session.on('tool.execution_start', (event) => {
         toolExecutions++;
         calledTools.add(event.data.toolName);
+        if (investigation && filesRead.size < 200) {
+          const read = cloneFileRead(investigation.clonePath, event.data.toolName, event.data.arguments);
+          if (read) filesRead.add(read);
+        }
         const activity: Record<string, string> = {
           view: 'lecture d’un fichier', grep: 'recherche dans les fichiers', glob: 'recherche de fichiers',
           read_azure_deployment_evidence: 'lecture de métadonnées Azure DevOps',
@@ -900,7 +911,7 @@ export class CopilotService {
             ? { connected: true, account: setup.azure.account, subscriptionId: setup.azure.subscriptionId, subscriptionName: setup.azure.subscriptionName, note: 'Session Azure CLI du hub déjà active : n’exécute jamais az login ni az account set. Passe --subscription explicitement ; liste les autres abonnements visibles avec az account list --all.' }
             : { connected: false, reason: setup.azure.reason },
           shell: process.platform === 'win32' ? 'powershell' : 'bash',
-        })}\n\nSuis l’ordre des preuves : ticket et captures, puis code et historique Git, puis exécutions Azure. Cite les preuves et indique explicitement ce qui n’a pas pu être vérifié.\n\nLe rapport est lu d’un coup d’œil dans une interface en cartes : sois bref et factuel. summary : 2 phrases au plus. Titre de cause : 10 mots au plus. Chaque preuve et correctif : 2 phrases au plus. decisions : 3 au plus ; nextSteps : 4 au plus, chacun commençant par un verbe ; unverified : 5 éléments courts au plus. Ne répète pas une même information dans plusieurs champs.`
+        })}\n\nSuis l’ordre des preuves : ticket et captures, puis code et historique Git, puis exécutions Azure. Cite les preuves et indique explicitement ce qui n’a pas pu être vérifié.\n\nLis réellement le code avec l’outil view : le workflow.json concerné, ses paramètres et connexions, et tout fichier que touche le correctif. Le hub mesure les fichiers ouverts ; un correctif sans lecture du code est marqué confiance faible. Réfléchis ensuite à un correctif concret (proposedFix) : fichiers et modifications précises, branche cible (la branche par défaut, ou la branche du ticket ou du commit fautif si le correctif doit y être fait), tests pour le valider et risques. Ne l’applique pas : un développeur pourra le valider et le faire implémenter dans une branche séparée.\n\nLe rapport est lu d’un coup d’œil dans une interface en cartes : sois bref et factuel. summary : 2 phrases au plus. Titre de cause : 10 mots au plus. Chaque preuve et correctif : 2 phrases au plus. decisions : 3 au plus ; nextSteps : 4 au plus, chacun commençant par un verbe ; unverified : 5 éléments courts au plus. Ne répète pas une même information dans plusieurs champs.`
         : isDeployment
         ? `Vérifie le déploiement en appliquant le skill ${skillName}. Sujet et environnement sélectionnés : ${JSON.stringify(deployment, (key, value: unknown) => key === 'accountKey' ? undefined : value)}. Contexte documentaire JSON :\n${context}\n\nMoyens fournis par le hub :\n${verificationBrief(analysis, setup, deployment?.subject, deployment)}\n\nIdentifie les preuves de la modification, du build, de l'artefact, du CD et si possible de l'exécution effective. N'invente aucune preuve.`
         :
@@ -1015,7 +1026,8 @@ export class CopilotService {
         job.output = `## Synthèse\n\n${job.verification.summary}\n\n| Catégorie | Nombre |\n| --- | --- |\n| Confirmés | ${job.verification.confirmedCount} |\n| Infirmés | ${job.verification.deniedCount} |\n| Non testables | ${job.verification.untestableCount} |\n\n${details}`;
       } else if (investigation) {
         if (!investigationResult) throw new Error('L’investigation n’a pas été validée.');
-        const result = toolExecutions === 0 ? withoutObservation(investigationResult) : investigationResult;
+        const observed = toolExecutions === 0 ? withoutObservation(investigationResult) : investigationResult;
+        const result = filesRead.size === 0 ? withoutCodeReading(observed) : observed;
         const report = investigationMarkdown(result, redact);
         job.investigation = {
           summary: report.summary, causeCount: result.rootCauses.length,
@@ -1024,6 +1036,7 @@ export class CopilotService {
           clonePath: investigation.clonePath, head: investigation.head,
           detailsHtml: await marked.parse(report.details + noToolWarning),
           report: investigationReport(result, redact),
+          filesRead: [...filesRead].map(redact),
         };
         job.output = `## Synthèse\n\n${report.summary}\n\n${report.details}${noToolWarning}`;
       } else {

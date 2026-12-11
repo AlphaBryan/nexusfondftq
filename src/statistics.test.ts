@@ -2,7 +2,7 @@ import { mkdtemp, readdir, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { computeStatistics, StatisticsService, type HistoryBatch, type HistoryLoader, type StatisticsStore, type StatWorkItem } from './statistics.js';
+import { computeRank, computeStatistics, StatisticsService, type HistoryBatch, type HistoryLoader, type StatisticsStore, type StatWorkItem } from './statistics.js';
 
 const now = new Date('2026-12-02T12:00:00Z');
 const daysAgo = (days: number) => new Date(now.getTime() - days * 86_400_000).toISOString();
@@ -36,9 +36,28 @@ describe('computeStatistics', () => {
     expect(stats.weeks).toHaveLength(12);
     expect(stats.weeks.at(-1)!.byWorkload.microservice.hours).toBe(8);
     const badge = (id: string) => stats.badges.find((entry) => entry.id === id)!;
-    expect(badge('logic-app')).toMatchObject({ tier: 2, tierName: 'Chevalier', value: 10, next: 25 });
+    expect(badge('logic-app')).toMatchObject({ tier: 2, tierName: 'Chevalier', value: 10, next: 25, thresholds: [3, 10, 25, 50] });
     expect(badge('bugs')).toMatchObject({ tier: 1, tierName: 'Écuyer', next: 5 });
-    expect(badge('azure-function')).toMatchObject({ tier: 0, next: 3 });
+    expect(badge('azure-function')).toMatchObject({ tier: 0, next: 3, thresholds: [3, 10, 25, 50] });
+    expect(badge('versatile').thresholds).toEqual([1, 2, 3, 3]);
+    expect(stats.badges.every((entry) => entry.thresholds?.length === 4)).toBe(true);
+  });
+});
+
+describe('paliers exposés', () => {
+  it('réserve Légende polyvalente à dix missions dans chacun des trois domaines', () => {
+    const missions = (count: number) => ['LA', 'AF', 'MS'].flatMap((domain, domainIndex) => Array.from({ length: count }, (_, index) => item(domainIndex * 100 + index + 1, '[' + domain + '] Mission')));
+    const versatile = (count: number) => computeStatistics(store(missions(count)), now).badges.find((entry) => entry.id === 'versatile');
+    expect(versatile(3)).toMatchObject({ value: 3, tier: 3, tierName: 'Tueur de dragons' });
+    expect(versatile(10)).toMatchObject({ value: 3, tier: 4, tierName: 'Légende' });
+  });
+
+  it('calcule le rang global sur l’XP cumulée, pas sur le meilleur badge', () => {
+    // Profil réel d’un développeur régulier sur un an : milieu de Chevalier, environ 40 % d’XP de plus pour Tueur de dragons.
+    const rank = computeRank({ missions: 32, bugs: 16, hours: 190.5, pullRequests: 79, reviews: 13 });
+    expect(rank).toMatchObject({ tier: 2, name: 'Chevalier', xp: 946, floor: 400, next: 1300, progress: 0.61 });
+    expect(computeRank({ missions: 0, bugs: 0, hours: 0, pullRequests: 0, reviews: 0 })).toMatchObject({ tier: 0, name: 'Apprenti', progress: 0 });
+    expect(computeRank({ missions: 200, bugs: 50, hours: 800, pullRequests: 200, reviews: 100 })).toMatchObject({ tier: 4, name: 'Légende', next: null, progress: 1 });
   });
 });
 
@@ -66,6 +85,7 @@ describe('StatisticsService', () => {
     const load = vi.fn(loader({ workItems: [item(2, '[AF] Second')] }, seen));
     const restarted = new StatisticsService({ directory: path, now: () => now, load });
     expect((await restarted.get()).statistics?.totals.missions).toBe(1);
+    expect((await restarted.get()).accountKey).toBe(account);
     await restarted.start(undefined);
     expect(load).not.toHaveBeenCalled();
 
@@ -74,6 +94,36 @@ describe('StatisticsService', () => {
     expect(seen[1]).toEqual(new Date(now.getTime() - 2 * 86_400_000));
     expect((await restarted.get()).statistics?.workloads).toMatchObject({ 'logic-app': { missions: 1 }, 'azure-function': { missions: 1 } });
     expect((await readdir(path)).filter((name) => name.endsWith('.tmp'))).toEqual([]);
+  });
+
+  it('expose par GET le résultat du recalcul terminé en arrière-plan, puis le cache disque sans nouvelle collecte', async () => {
+    const path = await directory();
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    let collect = 0;
+    const load = vi.fn<HistoryLoader>(async (since) => {
+      await since(account);
+      if (++collect === 2) await gate;
+      return { accountKey: account, workItems: Array.from({ length: 3 }, (_, i) => item(i + 1, collect === 1 ? 'Mission générique' : '[AF] Mission reclassée')),
+        parents: {}, pullRequests: [], reviews: [], warnings: [] };
+    });
+    const service = new StatisticsService({ directory: path, now: () => now, load });
+    await service.start(undefined);
+    await settle(service);
+    const badge = (data: Awaited<ReturnType<StatisticsService['get']>>) => data.statistics?.badges.find((b) => b.id === 'azure-function');
+    expect(badge(await service.get())).toMatchObject({ tier: 0 });
+    await service.start(undefined, true);
+    expect((await service.get()).status).toBe('running');
+    expect(badge(await service.get())).toMatchObject({ tier: 0 });
+    release();
+    await settle(service);
+    expect(badge(await service.get())).toMatchObject({ tier: 1, value: 3 });
+    // Même date de synchronisation : GET doit recalculer à partir des entrées courantes.
+    expect((await service.get()).syncedAt).toBe(now.toISOString());
+    const restarted = new StatisticsService({ directory: path, now: () => now, load });
+    expect(badge(await restarted.get())).toMatchObject({ tier: 1 });
+    expect((await restarted.get()).accountKey).toBe(account);
+    expect(load).toHaveBeenCalledTimes(2);
   });
 
   it('isole chaque compte et oublie le dernier compte quand la connexion change', async () => {

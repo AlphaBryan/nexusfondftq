@@ -1,3 +1,4 @@
+import { posix, win32 } from 'node:path';
 import { z } from 'zod';
 
 export const INVESTIGATION_RESPONSE_SCHEMA = {
@@ -31,12 +32,48 @@ export const INVESTIGATION_RESPONSE_SCHEMA = {
         required: ['title', 'status', 'bugEvidence', 'codeEvidence', 'azureEvidence', 'fix'], additionalProperties: false,
       },
     },
+    codeReview: {
+      type: 'array',
+      description: 'Fichiers du clone réellement lus avec un outil (view/grep) et ce qu’ils montrent ; 6 éléments au plus. Liste vide si aucun fichier n’a été lu.',
+      items: {
+        type: 'object',
+        properties: {
+          path: { type: 'string', description: 'Chemin relatif au clone.' },
+          finding: { type: 'string', description: 'Constat dans ce fichier, 1 phrase.' },
+        },
+        required: ['path', 'finding'], additionalProperties: false,
+      },
+    },
+    proposedFix: {
+      type: 'object',
+      description: 'Correctif concret pour la cause principale, non appliqué, prêt à être implémenté par un développeur ou par le hub après validation.',
+      properties: {
+        summary: { type: 'string', description: 'Ce que change le correctif et pourquoi il résout la cause, 2 phrases au plus.' },
+        confidence: { type: 'string', enum: ['high', 'medium', 'low'], description: 'high seulement si le code et Azure établissent la cause.' },
+        baseBranch: { type: 'string', description: 'Branche sur laquelle appliquer le correctif : la branche par défaut (ex. main) ou la branche concernée par le ticket ou le commit fautif.' },
+        changes: {
+          type: 'array',
+          description: 'Modifications fichier par fichier ; liste vide si aucun correctif de code ne peut être proposé.',
+          items: {
+            type: 'object',
+            properties: {
+              path: { type: 'string', description: 'Chemin relatif au clone, lu pendant l’investigation.' },
+              change: { type: 'string', description: 'Modification précise (expression, action, paramètre), 2 phrases au plus.' },
+            },
+            required: ['path', 'change'], additionalProperties: false,
+          },
+        },
+        tests: { type: 'array', items: { type: 'string', description: '1 phrase, commence par un verbe.' }, description: 'Comment valider le correctif (test local, exécution ciblée, message de test hors production) ; 4 au plus.' },
+        risks: { type: 'string', description: 'Effets de bord ou limites du correctif, 1 phrase.' },
+      },
+      required: ['summary', 'confidence', 'baseBranch', 'changes', 'tests', 'risks'], additionalProperties: false,
+    },
     decisions: { type: 'array', items: { type: 'string', description: '1 phrase.' }, description: '3 éléments au plus.' },
     unverified: { type: 'array', items: { type: 'string', description: '1 phrase courte.' }, description: '5 éléments au plus.' },
     nextSteps: { type: 'array', items: { type: 'string', description: '1 phrase, commence par un verbe.' }, description: '4 éléments au plus, par priorité.' },
     limitations: { type: 'string', description: '2 phrases au plus, sans répéter la liste unverified.' },
   },
-  required: ['summary', 'context', 'failures', 'rootCauses', 'decisions', 'unverified', 'nextSteps', 'limitations'],
+  required: ['summary', 'context', 'failures', 'rootCauses', 'codeReview', 'proposedFix', 'decisions', 'unverified', 'nextSteps', 'limitations'],
   additionalProperties: false,
 };
 
@@ -49,6 +86,12 @@ const schema = z.object({
     title: text, status: z.enum(['confirmed', 'hypothesis']),
     bugEvidence: text, codeEvidence: text, azureEvidence: text, fix: text,
   }).strict()),
+  codeReview: z.array(z.object({ path: text, finding: text }).strict()),
+  proposedFix: z.object({
+    summary: text, confidence: z.enum(['high', 'medium', 'low']), baseBranch: text,
+    changes: z.array(z.object({ path: text, change: text }).strict()),
+    tests: z.array(text), risks: text,
+  }).strict(),
   decisions: z.array(text),
   unverified: z.array(text),
   nextSteps: z.array(text),
@@ -58,10 +101,22 @@ export type InvestigationResult = z.infer<typeof schema>;
 
 export class InvestigationResponseError extends Error {}
 
+export interface ProposedFix {
+  summary: string;
+  confidence: 'high' | 'medium' | 'low';
+  baseBranch: string;
+  changes: Array<{ path: string; change: string }>;
+  tests: string[];
+  risks: string;
+}
+
 export interface InvestigationReport {
   context: string;
   failures: Array<{ action: string; count: number; error: string }>;
   causes: Array<{ title: string; status: 'confirmed' | 'hypothesis'; bugEvidence: string; codeEvidence: string; azureEvidence: string; fix: string }>;
+  /** Absents des rapports produits avant l'ajout du correctif structuré. */
+  codeReview?: Array<{ path: string; finding: string }>;
+  proposedFix?: ProposedFix;
   decisions: string[];
   unverified: string[];
   nextSteps: string[];
@@ -79,6 +134,8 @@ export interface CopilotInvestigation {
   detailsHtml: string;
   /** Résultat structuré et caviardé, pour un affichage condensé côté interface. */
   report?: InvestigationReport;
+  /** Fichiers du clone effectivement ouverts par un outil pendant l'investigation (mesurés par le hub). */
+  filesRead?: string[];
 }
 
 /** Copie caviardée du résultat, sans la synthèse (portée par `summary`). */
@@ -90,6 +147,13 @@ export function investigationReport(result: InvestigationResult, redact: (value:
       title: redact(cause.title), status: cause.status, bugEvidence: redact(cause.bugEvidence),
       codeEvidence: redact(cause.codeEvidence), azureEvidence: redact(cause.azureEvidence), fix: redact(cause.fix),
     })),
+    codeReview: result.codeReview.map((entry) => ({ path: redact(entry.path), finding: redact(entry.finding) })),
+    proposedFix: {
+      summary: redact(result.proposedFix.summary), confidence: result.proposedFix.confidence,
+      baseBranch: redact(result.proposedFix.baseBranch),
+      changes: result.proposedFix.changes.map((change) => ({ path: redact(change.path), change: redact(change.change) })),
+      tests: result.proposedFix.tests.map(redact), risks: redact(result.proposedFix.risks),
+    },
     decisions: result.decisions.map(redact),
     unverified: result.unverified.map(redact),
     nextSteps: result.nextSteps.map(redact),
@@ -118,6 +182,36 @@ export function withoutObservation(result: InvestigationResult): InvestigationRe
   };
 }
 
+/**
+ * Sans lecture mesurée d'un fichier du clone, le correctif proposé n'est pas
+ * ancré dans le code : sa confiance est abaissée et l'absence est signalée.
+ */
+export function withoutCodeReading(result: InvestigationResult): InvestigationResult {
+  return {
+    ...result,
+    codeReview: [],
+    proposedFix: {
+      ...result.proposedFix, confidence: 'low',
+      summary: `Aucun fichier du clone n’a été lu : correctif à confirmer dans le code. ${result.proposedFix.summary}`,
+    },
+  };
+}
+
+const CONFIDENCE_LABELS = { high: 'élevée', medium: 'moyenne', low: 'faible' } as const;
+
+/**
+ * Chemin relatif au clone d'un fichier ouvert par l'outil `view`, ou `null`
+ * s'il est hors du clone (captures, dossier de preuves) ou dans `.git`.
+ */
+export function cloneFileRead(clonePath: string, toolName: string, args: unknown): string | null {
+  if (toolName !== 'view' || !args || typeof args !== 'object' || !('path' in args) || typeof args.path !== 'string' || !args.path) return null;
+  const api = /^[a-zA-Z]:[\\/]/.test(clonePath) ? win32 : posix;
+  const rel = api.relative(api.resolve(clonePath), api.resolve(clonePath, args.path));
+  if (!rel || rel.startsWith('..') || api.isAbsolute(rel)) return null;
+  const normalized = rel.split(api.sep).join('/');
+  return /^\.git(?:\/|$)/i.test(normalized) ? null : normalized;
+}
+
 function cell(value: string): string {
   return value.replace(/\|/g, '\\|').replace(/\r?\n/g, ' ');
 }
@@ -140,10 +234,25 @@ export function investigationMarkdown(result: InvestigationResult, redact: (valu
       `**Correctif proposé (non appliqué) :**\n\n${r(cause.fix)}`,
     ].join('\n\n')).join('\n\n')
     : 'Aucune cause établie.';
+  const fix = result.proposedFix;
+  const codeReview = result.codeReview.length
+    ? result.codeReview.map((entry) => `- \`${r(entry.path)}\` : ${r(entry.finding)}`).join('\n')
+    : 'Aucun fichier du clone n’a été lu.';
+  const proposedFix = [
+    `${r(fix.summary)}`,
+    `**Confiance :** ${CONFIDENCE_LABELS[fix.confidence]} · **Branche cible :** \`${r(fix.baseBranch)}\``,
+    fix.changes.length
+      ? `**Modifications :**\n\n${fix.changes.map((change) => `- \`${r(change.path)}\` : ${r(change.change)}`).join('\n')}`
+      : '**Modifications :** aucune modification de code proposée.',
+    `**Tests :**\n\n${list(fix.tests.map(r), 'Aucun test proposé.')}`,
+    `**Risques :** ${r(fix.risks)}`,
+  ].join('\n\n');
   const details = [
     `## Contexte\n\n${r(result.context)}`,
     `## Échecs observés\n\n${failures}`,
     `## Causes\n\n${causes}`,
+    `## Code lu\n\n${codeReview}`,
+    `## Correctif proposé (non appliqué)\n\n${proposedFix}`,
     `## Décisions à prendre\n\n${list(result.decisions.map(r), 'Aucune décision externe identifiée.')}`,
     `## Non vérifié\n\n${list(result.unverified.map(r), 'Aucun point signalé.')}`,
     `## Prochaines étapes\n\n${list(result.nextSteps.map(r), 'Aucune.')}`,

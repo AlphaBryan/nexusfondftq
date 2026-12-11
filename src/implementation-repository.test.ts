@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { execa } from 'execa';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { createImplementationWorktree, inspectImplementationRepository, listSnapshot, readSnapshot, readWorktreeFile, resolveImplementationRevision, worktreeDiff, writeWorktreeFile } from './implementation-repository.js';
+import { createImplementationWorktree, defaultBaseBranch, inspectImplementationRepository, listBaseBranches, listSnapshot, readSnapshot, readWorktreeFile, refreshBaseBranch, resolveImplementationRevision, worktreeDiff, writeWorktreeFile } from './implementation-repository.js';
 
 const repository = { id: 'synthetic-id', name: 'synthetic-repo', project: 'Projet', url: 'https://fstq.visualstudio.com/Projet/_git/synthetic-id' };
 let fixture: string;
@@ -58,6 +58,29 @@ describe('dépôt d’implémentation', () => {
     expect(await readFile(join(repo, 'example.txt'), 'utf8')).toBe('nouvelle révision\n');
     await expect(resolveImplementationRevision(inspected, '--help')).rejects.toThrow('Branche invalide');
   }, 60_000);
+
+  it('met à jour la branche de base depuis origin et se replie sur la référence locale sans réseau', async () => {
+    const bare = join(fixture, 'remote.git');
+    await execa('git', ['init', '--bare', bare]);
+    await git('push', bare, 'HEAD:refs/heads/main', 'HEAD:refs/heads/release/2026');
+    const head = (await git('rev-parse', 'HEAD')).stdout.trim();
+    const inspected = await inspectImplementationRepository(fixture, repository);
+    await git('config', `url.${bare}.insteadOf`, 'https://fstq.visualstudio.com/Projet/_git/synthetic-repo');
+    expect(await refreshBaseBranch(inspected, 'origin/release/2026')).toEqual({ ref: 'origin/release/2026', fetched: true });
+    expect(await resolveImplementationRevision(inspected, 'origin/release/2026')).toBe(head);
+    await refreshBaseBranch(inspected, 'main');
+    expect(await listBaseBranches(inspected)).toEqual(expect.arrayContaining(['origin/main', 'origin/release/2026']));
+    expect(await defaultBaseBranch(inspected)).toBe('origin/main');
+    await git('config', '--unset', `url.${bare}.insteadOf`);
+    await git('config', `url.${join(fixture, 'absent.git')}.insteadOf`, 'https://fstq.visualstudio.com/Projet/_git/synthetic-repo');
+    const offline = await refreshBaseBranch(inspected, 'release/2026');
+    expect(offline).toMatchObject({ ref: 'origin/release/2026', fetched: false, warning: expect.stringContaining('version locale') });
+    await expect(refreshBaseBranch(inspected, 'inconnue')).rejects.toThrow('introuvable');
+    await expect(refreshBaseBranch(inspected, '--upload-pack=x')).rejects.toThrow('Branche invalide');
+    await git('config', '--unset', `url.${join(fixture, 'absent.git')}.insteadOf`);
+    const tree = await createImplementationWorktree({ clonePath: repo }, repository, head, 7, join(fixture, 'worktrees'), 'origin/release/2026', 'bugfix');
+    expect(tree.branch).toMatch(/^bugfix\/7-/);
+  }, 120_000);
 
   it('lit la révision confirmée et refuse les chemins sensibles', async () => {
     const inspected = await inspectImplementationRepository(fixture, repository);

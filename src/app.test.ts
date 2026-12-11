@@ -4,8 +4,9 @@ import { describe, expect, it, vi } from 'vitest';
 
 class Element {
   children: Element[] = [];
+  parentElement?: Element;
   content = { childNodes: [] };
-  listeners: Record<string, (event?: { preventDefault: () => void }) => unknown> = {};
+  listeners: Record<string, (event?: { preventDefault: () => void; key?: string; stopPropagation?: () => void }) => unknown> = {};
   className = '';
   textContent = '';
   disabled = false;
@@ -25,11 +26,14 @@ class Element {
   get firstElementChild(): Element {
     return new Element('svg');
   }
+  getAttribute(name: string): string | undefined { return this.attributes[name]; }
+  remove(): void { if (this.parentElement) this.parentElement.children = this.parentElement.children.filter((child) => child !== this); }
   setAttribute(name: string, value: string): void { this.attributes[name] = value; }
   addEventListener(name: string, callback: () => unknown): void {
     this.listeners[name] = callback;
   }
   appendChild(child: Element): void {
+    if (this.tag === 'body') child.parentElement = this;
     this.children.push(child);
   }
   focus(): void {}
@@ -72,12 +76,17 @@ function app(fetchMock: typeof fetch, session = new Map<string, string>(), stora
   setLocalStorage?: (key: string, value: string) => void;
 } = {}) {
   const root = new Element('root');
+  const body = new Element('body');
+  body.appendChild(root);
+  body.attributes = root.attributes;
   const scope = readFileSync(new URL('../public/work-items.js', import.meta.url), 'utf8').replace(/^export /gm, '');
   const source = scope + '\n' + readFileSync(new URL('../public/app.js', import.meta.url), 'utf8')
     .replace(/^import .*;\r?\n/gm, '')
-    .replace(/\r?\ninit\(\);\s*$/, '\nglobalThis.testApp = { state, navigate, renderOverview, refreshAzure, refreshPullRequestHistory, renderConnections, openCalendar, syncCalendar, openAnalysis, openStatistics, init, readWorkTime, workTimeTotals, renderTimeCells, effortAlerts, renderFindings, setEstimates: (estimates, loading = false, error = "") => { estimateTracking = { estimates, loading, error }; }, updateTimes: () => timeIndicators.forEach((update) => update()) };');
+    .replace(/\r?\ninit\(\);\s*$/, '\nglobalThis.testApp = { renderInvestigationFix, renderInvestigationCode, renderStatsRanks, renderBadge, statisticsRank, state, navigate, renderOverview, refreshAzure, refreshPullRequestHistory, renderConnections, openCalendar, syncCalendar, openAnalysis, openStatistics, init, readWorkTime, workTimeTotals, renderTimeCells, effortAlerts, renderFindings, setEstimates: (estimates, loading = false, error = "") => { estimateTracking = { estimates, loading, error }; }, updateTimes: () => timeIndicators.forEach((update) => update()) };');
   const context = {
     document: {
+      body,
+      documentElement: { clientWidth: 800 },
       get visibilityState() { return options.visibilityState?.() ?? 'visible'; },
       getElementById: () => root,
       createElement: (tag: string) => new Element(tag),
@@ -123,6 +132,7 @@ function app(fetchMock: typeof fetch, session = new Map<string, string>(), stora
       ? options.portalFetch?.(input, init) ?? Promise.resolve(response({ connected: false, subscriptionId: null, subscriptions: [] }))
       : fetchMock(input, init),
     window: {
+      innerHeight: 700,
       setInterval: options.setInterval ?? (() => 1),
       clearInterval: options.clearInterval ?? (() => {}),
       setTimeout: options.setTimeout ?? ((callback: () => void, delay: number) => {
@@ -138,8 +148,13 @@ function app(fetchMock: typeof fetch, session = new Map<string, string>(), stora
     },
   };
   runInNewContext(source, context);
-  return { root, ...((context as typeof context & {
+  return { root: body, ...((context as typeof context & {
     testApp: {
+      renderInvestigationFix: (fix: object | null, onFix: () => void) => Element;
+      renderInvestigationCode: (investigation: object) => Element;
+      renderStatsRanks: (stats: object) => Element;
+      renderBadge: (badge: object, stats?: object) => Element;
+      statisticsRank: (stats: object) => number;
       state: { activeNav: string; azure: object | null; azureError: string | null; azureConnectionRevision: string | null; resolvedActions: object[] };
       navigate: (id: string) => void;
       renderOverview: (options?: object) => void;
@@ -1445,7 +1460,7 @@ describe('navigation du tableau de bord', () => {
     });
     const plan = {
       workItemId: 1, mode: 'plan', phase: 'approval', repository, progress: 'Plan à valider.', workload: 'logic-app',
-      messages: [{ role: 'assistant', text: 'Plan fictif.' }], tests: [],
+      messages: [{ role: 'assistant', text: 'Plan fictif.\n## Résultat\nCorrigé.\n## Comment tester\nExécuter les tests.' }], tests: [],
     };
     const fetchMock = vi.fn<typeof fetch>(async (input, options) => {
       const path = String(input);
@@ -1473,6 +1488,9 @@ describe('navigation du tableau de bord', () => {
     expect(dialog.open).toBe(false);
     expect(fetchMock.mock.calls.some(([input]) => String(input).endsWith('/implementation/approve'))).toBe(false);
     expect(find(ui.root, (element) => element.textContent === 'Plan fictif.')).toBeDefined();
+    expect(find(ui.root, (element) => element.tag === 'h4' && element.children[0]?.textContent === 'Résultat')).toBeDefined();
+    expect(find(ui.root, (element) => element.tag === 'h4' && element.children[0]?.textContent === 'Comment tester')).toBeDefined();
+    expect(find(ui.root, (element) => element.className === 'implementation-report')).toBeDefined();
     expect(find(ui.root, (element) => element.textContent === 'Consignes Logic App chargées d’après le titre ; type à vérifier dans le code.')).toBeDefined();
     const message = find(ui.root, (element) => element.attributes['aria-label'] === 'Message à Copilot')!;
     message.value = 'Question à conserver';
@@ -1717,7 +1735,9 @@ describe('navigation du tableau de bord', () => {
     await ui.openAnalysis(1);
     await vi.waitFor(() => expect(find(ui.root, (element) => element.className === 'copilot-review-summary')).toBeDefined());
     const summary = find(ui.root, (element) => element.className === 'copilot-review-summary')!;
-    expect(summary.children[1]?.children[0]?.textContent).toBe('Une clarification est nécessaire.');
+    expect(find(summary, (element) => element.textContent === 'Une clarification est nécessaire.')).toBeDefined();
+    expect(find(summary, (element) => element.className === 'inv-grid')).toBeDefined();
+    expect(find(summary, (element) => element.tag === 'aside')).toBeDefined();
     const rows = find(summary, (element) => element.tag === 'tbody')!.children;
     expect(rows.map((row) => row.children.map((cell) => cell.children[0]?.textContent))).toEqual([
       ['Incohérences', String(inconsistencyCount)], ['Trous et cas manquants', String(gapCount)],
@@ -1972,6 +1992,7 @@ describe('navigation du tableau de bord', () => {
       if (path.endsWith('/api/setup')) return Promise.resolve(response({ organization: '', configPath: '', checks: [] }));
       if (path.endsWith('/api/connections/azure-devops')) return Promise.resolve(response({ method: 'none', connected: false }));
       if (path.endsWith('/api/connections/copilot')) return Promise.resolve(response({ connected: false }));
+      if (path.endsWith('/api/statistics')) return Promise.resolve(response({ status: 'idle', statistics: null }));
       return ++calls === 1 ? Promise.resolve(response({ ...dashboard, workItems: [], azureConnectionRevision: 'a' })) : pending.promise;
     });
     const ui = app(fetchMock, undefined, undefined, {
@@ -2657,6 +2678,7 @@ describe('navigation du tableau de bord', () => {
       if (path.endsWith('/api/setup')) return Promise.resolve(response({ organization: '', configPath: '', checks: [] }));
       if (path.endsWith('/api/connections/azure-devops')) return Promise.resolve(response({ method: 'pat', connected: true }));
       if (path.endsWith('/api/connections/copilot')) return Promise.resolve(response({ connected: false }));
+      if (path.endsWith('/api/statistics')) return Promise.resolve(response({ status: 'idle', statistics: null }));
       return pending.promise;
     }, session, storage);
     await first.init();
@@ -2680,6 +2702,7 @@ describe('navigation du tableau de bord', () => {
       if (path.endsWith('/api/setup')) return Promise.resolve(response({ organization: '', configPath: '', checks: [] }));
       if (path.endsWith('/api/connections/azure-devops')) return Promise.resolve(response({ method: 'pat', connected: true }));
       if (path.endsWith('/api/connections/copilot')) return Promise.resolve(response({ connected: false }));
+      if (path.endsWith('/api/statistics')) return Promise.resolve(response({ status: 'idle', statistics: null }));
       return refresh.promise;
     }, session, storage);
     await reloaded.init();
@@ -2909,6 +2932,7 @@ describe('navigation du tableau de bord', () => {
       if (path.endsWith('/api/setup')) return Promise.resolve(response({ organization: '', configPath: '', checks: [] }));
       if (path.endsWith('/api/connections/azure-devops')) return Promise.resolve(response({ method: 'pat', connected: true }));
       if (path.endsWith('/api/connections/copilot')) return Promise.resolve(response({ connected: false }));
+      if (path.endsWith('/api/statistics')) return Promise.resolve(response({ status: 'idle', statistics: null }));
       return pending.promise;
     });
     const reloaded = app(nextFetch, session);
@@ -2938,6 +2962,7 @@ describe('navigation du tableau de bord', () => {
       if (path.endsWith('/api/setup')) return Promise.resolve(response({ organization: '', configPath: '', checks: [] }));
       if (path.endsWith('/api/connections/azure-devops')) return Promise.resolve(response({ method: 'pat', connected: true }));
       if (path.endsWith('/api/connections/copilot')) return Promise.resolve(response({ connected: false }));
+      if (path.endsWith('/api/statistics')) return Promise.resolve(response({ status: 'idle', statistics: null }));
       return pending.promise;
     });
     const ui = app(fetchMock, session);
@@ -2957,6 +2982,7 @@ describe('navigation du tableau de bord', () => {
       if (path.endsWith('/api/state')) return Promise.resolve(response({ repoContext: null, resolvedActions: [], azureConnectionRevision: 'a', instanceId: 'neuf' }));
       if (path.endsWith('/api/connections/azure-devops')) return Promise.resolve(response({ method: 'none', connected: false }));
       if (path.endsWith('/api/connections/copilot')) return Promise.resolve(response({ connected: false }));
+      if (path.endsWith('/api/statistics')) return Promise.resolve(response({ status: 'idle', statistics: null }));
       return Promise.resolve(response({ organization: '', configPath: '', checks: [] }));
     });
     const ui = app(fetchMock);
@@ -3137,7 +3163,7 @@ describe('navigation du tableau de bord', () => {
       const id = find(row, (element) => element.className === 'c-id')?.children[0];
       return id?.children[0]?.textContent || id?.textContent;
     });
-    const rack = () => find(ui.root, (element) => element.className === 'rack')!;
+    const rack = () => find(ui.root, (element) => element.attributes.role === 'table' && element.attributes['aria-label'] === 'Éléments de travail')!;
     expect(ids(rack().children.slice(1))).toEqual(['#2', '#4', '#10', '#3']);
     const parent = rack().children[3]!;
     expect(ids(parent.children[1]!.children)).toEqual(['#12', '#11']);
@@ -3389,8 +3415,71 @@ describe('navigation du tableau de bord', () => {
   });
 });
 
+describe('fonctionnalités et investigations automatiques', () => {
+  it('liste les fonctionnalités et enregistre le changement par PUT', async () => {
+    const feature = { id: 'autoInvestigation', name: 'Investigation automatique', description: 'Analyse des bugs', enabled: false };
+    const fetchMock = vi.fn<typeof fetch>(async (input, options) => {
+      if (String(input) === '/api/features') return response({ features: [{ ...feature, enabled: options?.method === 'PUT' }] });
+      return response({});
+    });
+    const ui = app(fetchMock);
+    void ui.renderConnections();
+    await vi.waitFor(() => expect(find(ui.root, (element) => element.attributes.role === 'switch')).toBeDefined());
+    const control = find(ui.root, (element) => element.attributes.role === 'switch')!;
+    expect(control.checked).toBe(false);
+    control.checked = true;
+    await control.listeners.change!();
+    expect(fetchMock).toHaveBeenCalledWith('/api/features', expect.objectContaining({ method: 'PUT', body: JSON.stringify({ autoInvestigation: true }) }));
+    expect(find(ui.root, (element) => element.attributes.role === 'switch')?.checked).toBe(true);
+  });
+
+  it('affiche les statuts des bugs dans une colonne et programme le suivi', async () => {
+    const fetchMock = vi.fn<typeof fetch>(async (input) => {
+      if (String(input).includes('/copilot/investigations?')) return response({ azureConnectionRevision: 'rev', investigations: {
+        7: { job: { status: 'running', waitingPermission: true, progress: 'Permission Git' }, auto: null },
+        8: { job: null, auto: { state: 'blocked', reason: 'Confirmer le dépôt' } },
+      } });
+      return response({});
+    });
+    const timer = vi.fn(() => 42);
+    const ui = app(fetchMock, undefined, undefined, { setTimeout: timer });
+    ui.state.azureConnectionRevision = 'rev';
+    ui.state.azure = { ...dashboard, accountKey: 'test', contextParents: [], workItems: [
+      { ...dashboard.workItems[0]!, id: 7, type: 'Bug' }, { ...dashboard.workItems[0]!, id: 8, type: 'Issue' },
+      { ...dashboard.workItems[0]!, id: 9, type: 'User Story' },
+    ] };
+    ui.renderOverview({ focus: 'workitems', refresh: false });
+    await vi.waitFor(() => expect(find(ui.root, (element) => element.attributes.title === 'Permission Git')).toBeDefined());
+    expect(find(ui.root, (element) => element.className === 'c-investigation' && element.children[0]?.textContent === 'Investigation')).toBeDefined();
+    expect(find(ui.root, (element) => (element.attributes['aria-label']?.includes('Bloquée') ?? false) && element.attributes.title === 'Confirmer le dépôt')).toBeDefined();
+    expect(fetchMock.mock.calls.some(([input]) => String(input).includes('ids=7,8'))).toBe(true);
+    expect(timer).toHaveBeenCalledWith(expect.any(Function), 10000);
+  });
+});
+
 describe('investigation des bugs', () => {
   const hasText = (root: Element, text: string) => find(root, (element) => element.children.some((child) => child.tag === '#text' && child.textContent.includes(text)));
+
+  it('affiche les fichiers réellement lus, le correctif et le repli des anciens rapports', () => {
+    const ui = app(vi.fn());
+    const code = ui.renderInvestigationCode({ filesRead: ['src/demo.json', 'src/sans-constat.ts'], report: { codeReview: [{ path: 'src/demo.json', finding: 'Valeur codée en dur.' }, { path: 'src/orphelin.ts', finding: 'Gestion d’erreur absente.' }] } });
+    expect(hasText(code, 'src/demo.json')).toBeDefined();
+    expect(hasText(code, 'Valeur codée en dur.')).toBeDefined();
+    expect(hasText(code, 'src/sans-constat.ts')).toBeDefined();
+    expect(hasText(code, 'src/orphelin.ts')).toBeDefined();
+    const fileRows = find(code, (element) => element.className === 'inv-file-review')!;
+    expect(fileRows.children).toHaveLength(3);
+    expect(fileRows.children[1]?.children).toHaveLength(1);
+    const action = vi.fn();
+    const card = ui.renderInvestigationFix({ summary: 'Paramétrer la valeur.', confidence: 'low', baseBranch: 'origin/main', changes: [{ path: 'src/demo.json', change: 'Modifier la valeur.' }], tests: ['Tester le flux.'], risks: 'Régression possible.' }, action);
+    expect(hasText(card, 'Faible')).toBeDefined();
+    expect(hasText(card, 'Non appliqué')).toBeDefined();
+    namedButton(card, 'Valider et implémenter le correctif').listeners.click!();
+    expect(action).toHaveBeenCalledOnce();
+    const old = ui.renderInvestigationFix(null, action);
+    expect(hasText(old, 'Relance l’investigation')).toBeDefined();
+    expect(find(old, (element) => element.tag === 'button')).toBeUndefined();
+  });
 
   it('propose Investiguer sur un bug, demande et mémorise le clone, puis lance l’investigation en lecture seule', async () => {
     const repository = { id: 'r-la', name: 'la-demo', project: 'Projet', url: 'https://fstq.visualstudio.com/Projet/_git/r-la' };
@@ -3420,9 +3509,9 @@ describe('investigation des bugs', () => {
     const ui = app(fetchMock);
     ui.state.azure = { ...dashboard, workItems: [task, bug], accountKey: 'synthetic', contextParents: [] };
     ui.renderOverview({ focus: 'workitems', refresh: false });
-    await vi.waitFor(() => expect(find(ui.root, (element) => element.attributes['aria-label'] === 'Investiguer #7')).toBeDefined());
+    await vi.waitFor(() => expect(find(ui.root, (element) => (element.attributes['aria-label'] === 'Investiguer #7' || element.attributes['aria-label']?.startsWith('Investigation #7 :') === true))).toBeDefined());
     expect(find(ui.root, (element) => element.attributes['aria-label'] === 'Investiguer #1')).toBeUndefined();
-    find(ui.root, (element) => element.attributes['aria-label'] === 'Investiguer #7')!.listeners.click!();
+    find(ui.root, (element) => (element.attributes['aria-label'] === 'Investiguer #7' || element.attributes['aria-label']?.startsWith('Investigation #7 :') === true))!.listeners.click!();
     expect(ui.state.activeNav).toBe('investigation:7');
     await vi.waitFor(() => expect(hasText(ui.root, 'Indique le chemin du clone local de la-demo.')).toBeDefined());
     const start = namedButton(ui.root, 'Lancer l’investigation');
@@ -3473,8 +3562,8 @@ describe('investigation des bugs', () => {
     const ui = app(fetchMock, new Map(), storage);
     ui.state.azure = { ...dashboard, workItems: [bug], accountKey: 'synthetic', contextParents: [] };
     ui.renderOverview({ focus: 'workitems', refresh: false });
-    await vi.waitFor(() => expect(find(ui.root, (element) => element.attributes['aria-label'] === 'Investiguer #7')).toBeDefined());
-    find(ui.root, (element) => element.attributes['aria-label'] === 'Investiguer #7')!.listeners.click!();
+    await vi.waitFor(() => expect(find(ui.root, (element) => (element.attributes['aria-label'] === 'Investiguer #7' || element.attributes['aria-label']?.startsWith('Investigation #7 :') === true))).toBeDefined());
+    find(ui.root, (element) => (element.attributes['aria-label'] === 'Investiguer #7' || element.attributes['aria-label']?.startsWith('Investigation #7 :') === true))!.listeners.click!();
     await vi.waitFor(() => expect(hasText(ui.root, 'Rapport d’enquête')).toBeDefined());
     expect(hasText(ui.root, 'Pistes à confirmer')).toBeDefined();
     expect(hasText(ui.root, 'Ancien rendu')).toBeUndefined();
@@ -3490,5 +3579,295 @@ describe('investigation des bugs', () => {
     expect(meter.attributes['aria-valuenow']).toBe('1');
     expect(steps.children[4]!.className).toBe('inv-step is-active');
     expect(JSON.parse(storage.get('dragon-board:investigation-quests:7')!)).toEqual(['Lire la réponse BadRequest.']);
+  });
+});
+
+
+describe('statistiques interactives', () => {
+  const cached = (tier = 1, accountKey = 'compte-a') => ({
+    accountKey, status: 'completed', firstSync: false, warnings: [], syncedAt: '2026-12-11T12:00:00Z',
+    statistics: {
+      totals: { missions: 3, bugs: 0, hours: 8, pullRequests: 0, reviews: 0 },
+      workloads: Object.fromEntries(['logic-app', 'azure-function', 'microservice', 'other'].map((w) => [w, { missions: 0, hours: 0, pullRequests: 0, reviews: 0 }])),
+      strengths: [], recentFocus: [],
+      weeks: [{ start: '2026-12-07', byWorkload: Object.fromEntries(['logic-app', 'azure-function', 'microservice', 'other'].map((w) => [w, { points: w === 'logic-app' ? 3 : 0, hours: w === 'logic-app' ? 8 : 0 }])) }],
+      badges: [
+        { id: 'logic-app', name: 'Dompteur de Logic Apps', unit: 'missions', tier, tierName: ['Apprenti', 'Écuyer', 'Chevalier'][tier], value: tier === 2 ? 10 : 3, next: tier === 2 ? 25 : 10, thresholds: [3, 10, 25, 50] },
+        { id: 'reviews', name: 'Gardien des revues', unit: 'revues', tier: 0, tierName: 'Apprenti', value: 0, next: 5, thresholds: [5, 20, 50, 100] },
+      ],
+    },
+  });
+  const requests = (data = cached(), connected = true) => vi.fn<typeof fetch>((input) => {
+    const path = String(input);
+    if (path.endsWith('/api/statistics')) return Promise.resolve(response(data));
+    if (path.endsWith('/api/state')) return Promise.resolve(response({ repoContext: null, resolvedActions: [], azureConnectionRevision: 'a' }));
+    if (path.endsWith('/api/connections/azure-devops')) return Promise.resolve(response({ method: connected ? 'pat' : 'none', connected }));
+    if (path.endsWith('/api/azure-devops')) return Promise.resolve(response({ ...dashboard, accountKey: data.accountKey, azureConnectionRevision: 'a' }));
+    return Promise.resolve(response({ connected: false, checks: [], organization: '', configPath: '' }));
+  });
+  const dot = (ui: ReturnType<typeof app>) => find(ui.root, (el) => el.className === 'help-nav-dot stats-nav-dot');
+
+  it('initialise silencieusement les paliers au démarrage connecté avec GET seulement', async () => {
+    const storage = new Map<string, string>();
+    const fetchMock = requests();
+    const ui = app(fetchMock, undefined, storage);
+    await ui.init();
+    await vi.waitFor(() => expect(storage.has('nexus-fondftq:statistics-seen:compte-a')).toBe(true));
+    expect(dot(ui)?.hidden).toBe(true);
+    const calls = fetchMock.mock.calls.filter(([input]) => String(input).endsWith('/api/statistics'));
+    expect(calls).toHaveLength(1);
+    expect(calls[0]?.[1]?.method ?? 'GET').toBe('GET');
+    ui.openStatistics();
+    expect(find(ui.root, (el) => el.className.startsWith('stats-reward'))).toBeUndefined();
+  });
+
+  it('signale, présente puis mémorise chaque badge seulement après son arrivée', async () => {
+    const storage = new Map([['nexus-fondftq:statistics-seen:compte-a', JSON.stringify({ 'logic-app': 1, reviews: 0 })]]);
+    const timers = new Map<number, () => void>();
+    const ui = app(requests(cached(2)), undefined, storage, {
+      setTimeout: (callback, delay) => { timers.set(delay, callback); return delay; },
+    });
+    await ui.init();
+    await vi.waitFor(() => expect(dot(ui)?.hidden).toBe(false));
+    ui.openStatistics();
+    await vi.waitFor(() => expect(find(ui.root, (el) => el.tag === 'dialog')?.open).toBe(true));
+    expect(dot(ui)?.hidden).toBe(false);
+    expect(JSON.parse(storage.get('nexus-fondftq:statistics-seen:compte-a')!)['logic-app']).toBe(1);
+    // La réponse POST reconstruit le shell, pas le dialogue.
+    expect(find(ui.root, (el) => el.attributes['aria-live'] === 'polite' && el.attributes['aria-atomic'] === 'true')).toBeDefined();
+    timers.get(2700)!();
+    timers.get(0)!(); // Sans géométrie/WAAPI dans ce DOM : arrivée immédiate.
+    expect(dot(ui)?.hidden).toBe(true);
+    expect(JSON.parse(storage.get('nexus-fondftq:statistics-seen:compte-a')!)['logic-app']).toBe(2);
+    timers.get(450)!();
+    expect(find(ui.root, (el) => el.tag === 'dialog')).toBeUndefined();
+    ui.openStatistics();
+    expect(find(ui.root, (el) => el.tag === 'dialog')).toBeUndefined();
+    const reloaded = app(requests(cached(2)), undefined, storage);
+    await reloaded.init();
+    await vi.waitFor(() => expect(dot(reloaded)?.hidden).toBe(true));
+  });
+
+  it('suit un calcul terminé hors section puis un cache modifié et préserve le point après reconstruction du menu', async () => {
+    let data: object = { status: 'running', statistics: null };
+    const base = requests();
+    const fetchMock = vi.fn<typeof fetch>((input, init) => String(input).endsWith('/api/statistics')
+      ? Promise.resolve(response(data)) : base(input, init));
+    const timers = new Map<number, () => void>();
+    const storage = new Map([['nexus-fondftq:statistics-seen:compte-a', JSON.stringify({ 'logic-app': 1, reviews: 0 })]]);
+    const ui = app(fetchMock, undefined, storage, { setTimeout: (callback, delay) => { timers.set(delay, callback); return delay; } });
+    await ui.init();
+    await vi.waitFor(() => expect(timers.has(1500)).toBe(true));
+    data = cached(1);
+    timers.get(1500)!();
+    await vi.waitFor(() => expect(timers.has(5000)).toBe(true));
+    expect(dot(ui)?.hidden).toBe(true);
+    data = cached(2); // Recalcul, même syncedAt : ne pas se fier à la date du cache.
+    timers.get(5000)!();
+    await vi.waitFor(() => expect(dot(ui)?.hidden).toBe(false));
+    ui.renderOverview({ refresh: false });
+    expect(dot(ui)?.hidden).toBe(false);
+    expect(ui.state.activeNav).not.toBe('statistics');
+    expect(fetchMock.mock.calls.filter(([input]) => String(input).endsWith('/api/statistics')).every(([, init]) => !init?.method || init.method === 'GET')).toBe(true);
+  });
+
+  it('ignore un GET ancien terminé après le POST de synchronisation', async () => {
+    const pending = deferred<Response>();
+    const base = requests(cached(2));
+    const fetchMock = vi.fn<typeof fetch>((input, init) => String(input).endsWith('/api/statistics') && init?.method !== 'POST'
+      ? pending.promise : base(input, init));
+    const storage = new Map([['nexus-fondftq:statistics-seen:compte-a', JSON.stringify({ 'logic-app': 1, reviews: 0 })]]);
+    const ui = app(fetchMock, undefined, storage);
+    await ui.init();
+    ui.openStatistics();
+    await vi.waitFor(() => expect(dot(ui)?.hidden).toBe(false));
+    pending.resolve(response(cached(1)));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(dot(ui)?.hidden).toBe(false);
+    expect(find(ui.root, (el) => el.tag === 'dialog')?.open).toBe(true);
+    expect(find(ui.root, (el) => el.textContent === '10 missions')).toBeDefined();
+  });
+
+  it('enchaîne les badges avec Passer et Échap sans acquitter les suivants prématurément', async () => {
+    const data = cached(2);
+    Object.assign(data.statistics.badges[1]!, { tier: 1, tierName: 'Écuyer', value: 5 });
+    const storage = new Map([['nexus-fondftq:statistics-seen:compte-a', JSON.stringify({ 'logic-app': 1, reviews: 0 })]]);
+    const timers = new Map<number, () => void>();
+    const ui = app(requests(data), undefined, storage, { setTimeout: (callback, delay) => { timers.set(delay, callback); return delay; } });
+    await ui.init();
+    await vi.waitFor(() => expect(dot(ui)?.hidden).toBe(false));
+    ui.openStatistics();
+    await vi.waitFor(() => expect(find(ui.root, (el) => el.tag === 'dialog')?.open).toBe(true));
+    const dialog = find(ui.root, (el) => el.tag === 'dialog')!;
+    const skip = find(dialog, (el) => el.tag === 'button')!;
+    const dialogFocus = vi.spyOn(dialog, 'focus');
+    const skipFocus = vi.spyOn(skip, 'focus');
+    dialog.listeners.keydown!({ key: 'Tab', preventDefault: () => {} });
+    expect(skipFocus).toHaveBeenCalledOnce();
+    skipFocus.mockClear();
+    skip.listeners.click!({ preventDefault: () => {}, stopPropagation: () => {} });
+    expect(dialog.attributes['data-phase']).toBe('flight');
+    expect(dialogFocus).toHaveBeenCalledOnce();
+    dialog.listeners.keydown!({ key: 'Tab', preventDefault: () => {} });
+    expect(dialogFocus).toHaveBeenCalledTimes(2);
+    expect(skipFocus).not.toHaveBeenCalled();
+    timers.get(0)!();
+    expect(dialog.attributes['data-phase']).toBe('arrival');
+    expect(JSON.parse(storage.get('nexus-fondftq:statistics-seen:compte-a')!)).toEqual({ 'logic-app': 2, reviews: 0 });
+    expect(dot(ui)?.hidden).toBe(false);
+    const preventDefault = vi.fn();
+    dialog.listeners.keydown!({ key: 'Escape', preventDefault, stopPropagation: () => {} });
+    expect(find(dialog, (el) => el.textContent === 'Gardien des revues')).toBeDefined();
+    expect(dialog.attributes['data-phase']).toBe('reveal');
+    expect(skipFocus).toHaveBeenCalledOnce();
+    dialog.listeners.keydown!({ key: 'Escape', preventDefault, stopPropagation: () => {} });
+    timers.get(0)!(); timers.get(450)!();
+    expect(preventDefault).toHaveBeenCalledTimes(2);
+    expect(JSON.parse(storage.get('nexus-fondftq:statistics-seen:compte-a')!).reviews).toBe(1);
+    expect(dot(ui)?.hidden).toBe(true);
+    expect(find(ui.root, (el) => el.tag === 'dialog')).toBeUndefined();
+  });
+
+  it('n’acquitte pas une révélation interrompue en quittant la section', async () => {
+    const storage = new Map([['nexus-fondftq:statistics-seen:compte-a', JSON.stringify({ 'logic-app': 1, reviews: 0 })]]);
+    const ui = app(requests(cached(2)), undefined, storage);
+    await ui.init();
+    await vi.waitFor(() => expect(dot(ui)?.hidden).toBe(false));
+    ui.openStatistics();
+    await vi.waitFor(() => expect(find(ui.root, (el) => el.tag === 'dialog')?.open).toBe(true));
+    ui.navigate('overview');
+    expect(find(ui.root, (el) => el.tag === 'dialog')).toBeUndefined();
+    expect(JSON.parse(storage.get('nexus-fondftq:statistics-seen:compte-a')!)['logic-app']).toBe(1);
+    expect(dot(ui)?.hidden).toBe(false);
+    ui.openStatistics();
+    expect(find(ui.root, (el) => el.tag === 'dialog')?.open).toBe(true);
+  });
+
+  it('distingue un nouveau badge des comptes inconnus et ne consulte rien si déconnecté', async () => {
+    const storage = new Map([['nexus-fondftq:statistics-seen:compte-a', JSON.stringify({ reviews: 0 })]]);
+    const known = app(requests(), undefined, storage);
+    await known.init();
+    await vi.waitFor(() => expect(dot(known)?.hidden).toBe(false));
+    const other = app(requests(cached(2, 'compte-b')), undefined, storage);
+    await other.init();
+    await vi.waitFor(() => expect(storage.has('nexus-fondftq:statistics-seen:compte-b')).toBe(true));
+    expect(dot(other)?.hidden).toBe(true);
+    const fetchMock = requests(cached(), false);
+    const disconnected = app(fetchMock);
+    await disconnected.init();
+    expect(fetchMock.mock.calls.some(([input]) => String(input).endsWith('/api/statistics'))).toBe(false);
+  });
+
+  it('affiche les badges verrouillés, tous leurs seuils et une échelle cohérente avec le héros', async () => {
+    const ui = app(requests(cached(2)));
+    ui.openStatistics();
+    await vi.waitFor(() => expect(find(ui.root, (el) => el.className === 'stats-badge locked')).toBeDefined());
+    expect(find(ui.root, (el) => el.textContent === 'Écuyer : 5 revues')).toBeDefined();
+    expect(find(ui.root, (el) => el.textContent === 'Légende : 100 revues')).toBeDefined();
+    const ranks = find(ui.root, (el) => el.className === 'stats-rank-list')!;
+    expect(ranks.children).toHaveLength(5);
+    expect(ranks.children[2]?.attributes['aria-current']).toBe('step');
+    expect(find(ui.root, (el) => el.textContent === 'Vers Tueur de dragons : encore 15 pour « Dompteur de Logic Apps » (10 / 25 missions).')).toBeDefined();
+  });
+
+  it('calcule le rang global par XP et conserve le repli des anciens caches', () => {
+    const ui = app(vi.fn());
+    const legacy = cached(2).statistics;
+    expect(ui.statisticsRank(legacy)).toBe(2);
+    const current = {
+      ...legacy,
+      rank: {
+        tier: 2, name: 'Chevalier', xp: 946, floor: 400, next: 1300, progress: 0.61,
+        thresholds: [0, 150, 400, 1300, 2500],
+        sources: [
+          { source: 'missions', count: 32, xp: 320 }, { source: 'bugs', count: 16, xp: 80 },
+          { source: 'pullRequests', count: 79, xp: 316 }, { source: 'reviews', count: 13, xp: 39 },
+          { source: 'hours', count: 190.5, xp: 191 },
+        ],
+      },
+    };
+    expect(ui.statisticsRank(current)).toBe(2);
+    const panel = ui.renderStatsRanks(current);
+    expect(find(panel, (element) => element.textContent.includes('946 XP'))).toBeDefined();
+    expect(find(panel, (element) => element.textContent.includes('Encore 354 XP pour Tueur de dragons.'))).toBeDefined();
+    expect(find(panel, (element) => element.textContent.includes('Missions : 32 × 10 = 320 XP'))).toBeDefined();
+    expect(find(panel, (element) => element.attributes.role === 'progressbar' && element.attributes['aria-valuenow'] === '61')).toBeDefined();
+    expect(find(panel, (element) => element.tag === '#text' && element.textContent.replace(/\s/g, '') === '1300XP')).toBeDefined();
+    expect(find(panel, (element) => element.tag === '#text' && element.textContent.replace(/\s/g, '') === '2500XP')).toBeDefined();
+  });
+
+  it('distingue les trois domaines du palier Légende de Lame polyvalente', () => {
+    const ui = app(vi.fn());
+    const badge = { id: 'versatile', name: 'Lame polyvalente', unit: 'domaines maîtrisés', tier: 3, tierName: 'Tueur de dragons', value: 3, next: null, thresholds: [1, 2, 3, 3] };
+    const stats = { workloads: { 'logic-app': { missions: 10 }, 'azure-function': { missions: 5 }, microservice: { missions: 7 } } };
+    const card = ui.renderBadge(badge, stats);
+    expect(find(card, (element) => element.textContent.includes('Tueur de dragons : 3 domaines à 3 missions ou plus'))).toBeDefined();
+    expect(find(card, (element) => element.textContent.includes('Légende : 10 missions ou plus dans chacun des trois domaines'))).toBeDefined();
+    expect(find(card, (element) => element.textContent.includes('Encore 8 missions dans les trois domaines pour Légende'))).toBeDefined();
+    expect(find(card, (element) => element.attributes.role === 'progressbar' && element.attributes['aria-valuemax'] === '30' && element.attributes['aria-valuenow'] === '22')).toBeDefined();
+  });
+
+  it('conserve les paliers vus en mémoire si le stockage local est bloqué', async () => {
+    const storage = new Map([['nexus-fondftq:statistics-seen:compte-a', JSON.stringify({ 'logic-app': 1, reviews: 0 })]]);
+    const timers = new Map<number, () => void>();
+    const ui = app(requests(cached(2)), undefined, storage, {
+      setLocalStorage: () => { throw new Error('Stockage bloqué'); },
+      setTimeout: (callback, delay) => { timers.set(delay, callback); return delay; },
+    });
+    await ui.init();
+    await vi.waitFor(() => expect(dot(ui)?.hidden).toBe(false));
+    ui.openStatistics();
+    await vi.waitFor(() => expect(timers.has(2700)).toBe(true));
+    timers.get(2700)!(); timers.get(0)!(); timers.get(450)!();
+    expect(dot(ui)?.hidden).toBe(true);
+    expect(find(ui.root, (el) => el.textContent.includes('cette session seulement'))).toBeDefined();
+    ui.openStatistics();
+    expect(find(ui.root, (el) => el.tag === 'dialog')).toBeUndefined();
+  });
+
+
+  it('positionne le detail hebdomadaire dans le panneau pres des colonnes de bord', async () => {
+    const ui = app(requests());
+    ui.openStatistics();
+    await vi.waitFor(() => expect(find(ui.root, (el) => !!el.attributes['aria-describedby'])).toBeDefined());
+    const week = find(ui.root, (el) => !!el.attributes['aria-describedby'])!;
+    const tip = find(week, (el) => el.attributes.role === 'tooltip')!;
+    const rect = { left: 550, right: 570, top: 350 };
+    Object.assign(week, {
+      parentElement: { parentElement: { getBoundingClientRect: () => ({ left: 100, right: 600, top: 200, bottom: 600 }), clientLeft: 1, clientTop: 1 } },
+      querySelector: () => ({ lastElementChild: { getBoundingClientRect: () => rect } }),
+    });
+    Object.assign(tip, { offsetWidth: 340, offsetHeight: 160 });
+    week.listeners.mouseenter!();
+    expect(tip.style.left).toBe('101px');
+    expect(tip.style.top).toBe('7px');
+    week.listeners.mouseleave!();
+    rect.left = 120; rect.right = 140;
+    week.listeners.focus!();
+    expect(tip.style.left).toBe('47px');
+    expect(tip.style.top).toBe('7px');
+    week.listeners.blur!();
+  });
+
+  it('donne le détail hebdomadaire au survol et au focus, et ferme avec ?chap', async () => {
+    const ui = app(requests());
+    ui.openStatistics();
+    await vi.waitFor(() => expect(find(ui.root, (el) => !!el.attributes['aria-describedby'])).toBeDefined());
+    const week = find(ui.root, (el) => !!el.attributes['aria-describedby'])!;
+    const tip = find(week, (el) => el.attributes.role === 'tooltip')!;
+    expect(week.attributes.tabindex).toBe('0');
+    expect(week.attributes['aria-describedby']).toBe(tip.attributes.id);
+    expect(tip.hidden).toBe(true);
+    week.listeners.mouseenter!();
+    expect(tip.hidden).toBe(false);
+    expect(find(tip, (el) => el.textContent === '8 h')).toBeDefined();
+    expect(find(tip, (el) => el.textContent === 'Autres')).toBeDefined();
+    week.listeners.mouseleave!();
+    expect(tip.hidden).toBe(true);
+    week.listeners.focus!();
+    expect(tip.hidden).toBe(false);
+    week.listeners.keydown!({ key: 'Escape', preventDefault: () => {}, stopPropagation: () => {} });
+    expect(tip.hidden).toBe(true);
+    week.listeners.blur!();
   });
 });
