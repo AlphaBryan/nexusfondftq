@@ -13,7 +13,9 @@ import { AzureEffortError, effortChangesSchema, updateAzureEffort } from '../azu
 import { AzureSubtaskError, createAzureSubtask, subtaskSchema } from '../azure-subtask.js';
 import { CopilotService } from '../copilot.js';
 import { ImplementationService } from '../implementation.js';
-import { RepositoryAssociations } from '../repository-associations.js';
+import { RepositoryAssociations, type Repository } from '../repository-associations.js';
+import { LocalClones, type CloneResolution } from '../local-clones.js';
+import { compareWorkflowTool, createEvidenceDirectory, isInvestigableType, loadBugReport, logicAppWorkflows, removeEvidenceDirectory } from '../bug-investigation.js';
 import { isLocalJsonRequest } from './local-origin.js';
 import { getSetupStatus } from '../setup.js';
 import type { ActionsFile, FormValues, ResolvedAction } from '../actions/types.js';
@@ -35,7 +37,16 @@ export interface RouteDeps {
   repositoryAssociations?: Pick<RepositoryAssociations, 'get' | 'start' | 'clear' | 'confirm' | 'repositoriesFor'>;
   copilot?: Pick<CopilotService, 'connectionStatus' | 'login' | 'cancelLogin' | 'get' | 'getDeployment' | 'start' | 'cancel' | 'clear' | 'associateRepositories' | 'answerPermission'>;
   implementation?: Pick<ImplementationService, 'get' | 'start' | 'approve' | 'answer' | 'chat' | 'close' | 'clear'>;
+  localClones?: Pick<LocalClones, 'resolve' | 'remember'>;
+  loadBugReport?: typeof loadBugReport;
+  logicAppWorkflows?: typeof logicAppWorkflows;
   getSetupStatus?: typeof getSetupStatus;
+}
+
+function cloneView(resolution: CloneResolution) {
+  return resolution.status === 'found'
+    ? { status: 'found', repository: resolution.repository, path: resolution.clone.path, head: resolution.clone.head, dirty: resolution.clone.dirty, source: resolution.source }
+    : { status: 'missing', repository: resolution.repository, reason: resolution.reason, ...(resolution.previousPath ? { previousPath: resolution.previousPath } : {}) };
 }
 
 function toMessage(error: unknown): string {
@@ -62,6 +73,14 @@ export function createApiRouter(deps: RouteDeps): Router {
   const copilot = deps.copilot ?? new CopilotService();
   const implementation = deps.implementation ?? new ImplementationService();
   const repositories = deps.repositoryAssociations ?? new RepositoryAssociations((prompt, signal) => copilot.associateRepositories(prompt, signal));
+  const localClones = deps.localClones ?? new LocalClones();
+  const knownRepository = (repositoryId: string): Repository | undefined => {
+    for (const association of Object.values(repositories.get().items)) {
+      const match = [...association.matches, ...(association.suggestions ?? [])].find((entry) => entry.repository.id === repositoryId);
+      if (match) return match.repository;
+    }
+    return undefined;
+  };
   const instanceId = randomUUID();
   let azureConnectionRevision = randomUUID();
   let latestDashboard: AzureDashboard | null = null;
@@ -203,6 +222,25 @@ export function createApiRouter(deps: RouteDeps): Router {
     } catch (error) {
       res.status(409).json({ error: toMessage(error) });
     }
+  });
+
+  router.get('/azure-devops/repositories/:repositoryId/clone', async (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    const repository = knownRepository(req.params.repositoryId);
+    if (!repository) { res.status(404).json({ error: 'Dépôt inconnu. Actualise la recherche des dépôts.' }); return; }
+    try { res.json({ ...cloneView(await localClones.resolve(repository)), azureConnectionRevision }); }
+    catch (error) { res.status(500).json({ error: `Impossible de vérifier le clone local : ${toMessage(error)}` }); }
+  });
+
+  router.post('/azure-devops/repositories/:repositoryId/clone', async (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    if (!isLocalJsonRequest(req)) { res.status(403).json({ error: 'Requête locale invalide.' }); return; }
+    const body = z.object({ path: z.string().trim().min(1).max(1000) }).strict().safeParse(req.body as unknown);
+    if (!body.success) { res.status(400).json({ error: 'Chemin du clone invalide.' }); return; }
+    const repository = knownRepository(req.params.repositoryId);
+    if (!repository) { res.status(404).json({ error: 'Dépôt inconnu. Actualise la recherche des dépôts.' }); return; }
+    try { res.json({ ...cloneView(await localClones.remember(repository, body.data.path)), azureConnectionRevision }); }
+    catch (error) { res.status(400).json({ error: toMessage(error) }); }
   });
 
   router.get('/azure-devops/analysis/image', async (req, res) => {
@@ -579,6 +617,84 @@ export function createApiRouter(deps: RouteDeps): Router {
       } else { res.status(400).json({ error: 'Action d’implémentation inconnue ou incomplète.' }); return; }
       res.json({ job, azureConnectionRevision });
     } catch (error) { res.status(409).json({ error: toMessage(error) }); }
+  });
+
+  const investigationPath = '/copilot/workitems/:id/investigation';
+  router.get<{ id: string }>(investigationPath, (req, res) => {
+    res.json({ job: copilot.get(Number(req.params.id), 'investigation'), azureConnectionRevision });
+  });
+
+  router.post<{ id: string }>(investigationPath, async (req, res) => {
+    const body = z.object({
+      azureConnectionRevision: z.string().min(1), repositoryId: z.string().min(1).max(200), includeImages: z.boolean(),
+    }).strict().safeParse(req.body as unknown);
+    if (!body.success) { res.status(400).json({ error: 'Options d’investigation invalides.' }); return; }
+    if (changingConnection || body.data.azureConnectionRevision !== azureConnectionRevision) {
+      res.status(409).json({ error: 'La connexion Azure DevOps a changé. Actualise les tâches.' }); return;
+    }
+    const id = Number(req.params.id);
+    const item = [...(latestDashboard?.workItems ?? []), ...(latestDashboard?.contextParents ?? [])].find((entry) => entry.id === id);
+    if (!item || !isInvestigableType(item.type)) {
+      res.status(403).json({ error: 'Seuls les bugs et issues chargés dans le tableau de bord peuvent être investigués.' }); return;
+    }
+    const association = repositories.repositoriesFor(id);
+    const repository = association?.confirmed ? association.repositories.find((entry) => entry.id === body.data.repositoryId) : undefined;
+    if (!association || !repository) {
+      res.status(409).json({ error: 'Confirme le dépôt associé à ce bug avant de l’investiguer.' }); return;
+    }
+    try {
+      const resolution = await localClones.resolve(repository);
+      if (resolution.status !== 'found') { res.status(409).json({ error: resolution.reason, code: 'clone-required' }); return; }
+      const workflows = await (deps.logicAppWorkflows ?? logicAppWorkflows)(resolution.clone);
+      if (!workflows.length) {
+        res.status(409).json({ error: `Aucun workflow Logic App (workflow.json) dans ${repository.name}. Pour l’instant, l’investigation couvre uniquement les bugs Logic App.` });
+        return;
+      }
+      if (changingConnection || body.data.azureConnectionRevision !== azureConnectionRevision) {
+        throw new Error('La connexion Azure DevOps a changé. Actualise les tâches.');
+      }
+      const includeImages = body.data.includeImages;
+      const job = copilot.start(id, async () => (await loadAnalysis(id)).context, 'investigation',
+        async () => ({ repositories: association, azure: await portal.cliAccess() }), undefined,
+        async (azure, signal) => {
+          const current = await localClones.resolve(repository);
+          if (current.status !== 'found') throw new Error(current.reason);
+          const evidenceDirectory = await createEvidenceDirectory();
+          try {
+            const report = await (deps.loadBugReport ?? loadBugReport)(id, {
+              authorization: () => azureConnection.authorization(), getImage: (url) => analysis.getImage(url),
+              evidenceDirectory, includeImages,
+            });
+            signal.throwIfAborted();
+            return {
+              brief: {
+                workItem: report, logicAppWorkflows: workflows,
+                cloneState: current.clone.dirty ? 'Le clone contient des changements locaux non commités : distingue-les de la révision HEAD.' : 'Clone propre.',
+              },
+              clonePath: current.clone.path, head: current.clone.head,
+              repository: { name: repository.name, project: repository.project },
+              evidenceDirectory, readRoots: [current.clone.path, evidenceDirectory],
+              tools: [compareWorkflowTool(current.clone.path, azure, signal)],
+            };
+          } catch (error) {
+            await removeEvidenceDirectory(evidenceDirectory);
+            throw error;
+          }
+        });
+      res.status(202).json({ job, azureConnectionRevision });
+    } catch (error) { res.status(409).json({ error: toMessage(error) }); }
+  });
+
+  router.post<{ id: string }>(`${investigationPath}/cancel`, async (req, res) => {
+    try { res.json({ job: await copilot.cancel(Number(req.params.id), 'investigation') }); }
+    catch (error) { res.status(502).json({ error: `Impossible d’annuler l’investigation : ${toMessage(error)}` }); }
+  });
+
+  router.post<{ id: string }>(`${investigationPath}/permission`, (req, res) => {
+    const body = z.object({ id: z.string().min(1), allowed: z.boolean(), remember: z.boolean().optional() }).strict().safeParse(req.body as unknown);
+    if (!body.success) { res.status(400).json({ error: 'Réponse de permission invalide.' }); return; }
+    try { res.json({ job: copilot.answerPermission(Number(req.params.id), 'investigation', body.data.id, body.data.allowed, body.data.remember) }); }
+    catch (error) { res.status(409).json({ error: toMessage(error) }); }
   });
 
   const KIND_PATH_SUFFIXES = { estimation: '', validation: '/validation', verification: '/verification' } as const;

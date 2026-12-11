@@ -116,6 +116,20 @@ export async function inspectImplementationRepository(workspaceRoot: string, rep
   if (!info.isDirectory() || info.isSymbolicLink()) throw new Error('Le clone local doit être un dossier et non un lien.');
   const path = await realpath(candidate);
   if (dirname(path) !== parent) throw new Error('Le clone local est hors du dossier des dépôts.');
+  return verifyClone(path, repository);
+}
+
+/** Vérifie un clone situé à un chemin absolu quelconque (choisi par l'utilisateur). */
+export async function inspectLocalClone(location: string, repository: Repository): Promise<ImplementationRepository> {
+  if (!location || location.includes('\0') || !isAbsolute(location)) throw new Error('Indique le chemin absolu du clone local.');
+  const info = await lstat(location).catch((error: unknown) => {
+    throw new Error(`Clone local inaccessible : ${message(error)}`);
+  });
+  if (!info.isDirectory() || info.isSymbolicLink()) throw new Error('Le clone local doit être un dossier et non un lien.');
+  return verifyClone(await realpath(location), repository);
+}
+
+async function verifyClone(path: string, repository: Repository): Promise<ImplementationRepository> {
   let root: string;
   let remote: string;
   let head: string;

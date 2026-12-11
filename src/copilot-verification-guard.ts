@@ -73,9 +73,12 @@ function readsSecretValue(command: string): boolean {
  * skill verification-active : ce garde ne comprend pas l'intention, seulement la
  * forme de la commande.
  */
-export function evaluateVerificationPermission(request: PermissionRequest, allowedReadRoot: string): PermissionRequestResult {
+export function evaluateVerificationPermission(request: PermissionRequest, allowedReadRoots: string | readonly string[]): PermissionRequestResult {
+  const roots = typeof allowedReadRoots === 'string' ? [allowedReadRoots] : allowedReadRoots;
+  const allowedReadRoot = roots.join(', ');
+  const inside = (path: string) => roots.some((root) => isInside(root, path));
   if (request.kind === 'read') {
-    return isInside(allowedReadRoot, request.path)
+    return inside(request.path)
       ? { kind: 'approve-once' }
       : reject(`Chemin "${request.path}" hors du dossier de travail autorisé (${allowedReadRoot}) : lecture refusée.`);
   }
@@ -122,7 +125,7 @@ export function evaluateVerificationPermission(request: PermissionRequest, allow
     }
     if (POWERSHELL_FILE_OUTPUT.test(text)) return reject('Invoke-WebRequest -OutFile refusé : la vérification active n’écrit aucun fichier.');
   }
-  const pathOutsideRoot = request.possiblePaths.find((path) => !/^(NUL|\/dev\/null)$/i.test(path) && !isInside(allowedReadRoot, path));
+  const pathOutsideRoot = request.possiblePaths.find((path) => !/^(NUL|\/dev\/null)$/i.test(path) && !inside(path));
   if (pathOutsideRoot) {
     return reject(`Chemin "${pathOutsideRoot}" hors du dossier de travail autorisé (${allowedReadRoot}) : lecture refusée.`);
   }

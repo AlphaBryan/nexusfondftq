@@ -1,10 +1,11 @@
 import express from 'express';
+import { rm } from 'node:fs/promises';
 import type { Server } from 'node:http';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import type { ActionsFile } from '../actions/types.js';
 import type { RepoContext } from '../context/types.js';
 import type { AnalysisContext } from '../azure-analysis.js';
-import type { CopilotJob, CopilotJobKind, DeploymentContext, VerificationSetup } from '../copilot.js';
+import type { CopilotJob, CopilotJobKind, CopilotService, DeploymentContext, VerificationSetup } from '../copilot.js';
 import type { RepositoryAssociations } from '../repository-associations.js';
 import type { ImplementationJob, ImplementationService } from '../implementation.js';
 import type { updateAzureEffort } from '../azure-effort.js';
@@ -260,6 +261,73 @@ describe('GET /api/state', () => {
       selected = job.repository;
       expect((await post('/api/copilot/workitems/1/implementation/approve', { azureConnectionRevision: state.azureConnectionRevision })).status).toBe(200);
       expect(implementation.approve).toHaveBeenCalledWith(1);
+    } finally { local.close(); }
+  });
+
+  it('n’investigue qu’un bug avec dépôt confirmé et clone vérifié, et mémorise le chemin fourni', async () => {
+    const repository = { id: 'r-la', name: 'la-demo', project: 'Projet', url: 'https://fstq.visualstudio.com/Projet/_git/r-la' };
+    const clone = { path: 'C:\\Depots\\la-demo', head: 'b'.repeat(40), dirty: false };
+    const dashboard = {
+      accountKey: 'synthetic', errors: [], pullRequests: [], contextParents: [],
+      workItems: [
+        { id: 5, title: '[LA] Bug', state: 'Active', type: 'Bug', project: 'Projet', url: 'https://example.invalid/5', changedDate: '2026-12-01' },
+        { id: 6, title: 'Tâche', state: 'Active', type: 'Task', project: 'Projet', url: 'https://example.invalid/6', changedDate: '2026-12-01' },
+      ],
+    };
+    const repositories = {
+      ...baseRepositories,
+      get: vi.fn(() => ({ status: 'completed' as const, total: 1, processed: 1, copilotCalls: 0, cacheHits: 0, warnings: [],
+        items: { 5: { reason: '', confirmed: true, matches: [{ repository, source: 'user' as const, reason: 'Validé.' }] } } })),
+      repositoriesFor: vi.fn<RepositoryAssociations['repositoriesFor']>(() => ({ repositories: [repository], confirmed: true })),
+    };
+    let found = false;
+    const localClones = {
+      resolve: vi.fn(async () => found
+        ? { status: 'found' as const, repository, clone, source: 'saved' as const }
+        : { status: 'missing' as const, repository, reason: 'Clone introuvable. Indique le chemin du clone local de la-demo.' }),
+      remember: vi.fn(async (_repository: typeof repository, path: string) => {
+        if (path !== clone.path) throw new Error('Le remote origin du clone ne correspond pas au dépôt Azure DevOps confirmé.');
+        found = true;
+        return { status: 'found' as const, repository, clone, source: 'saved' as const };
+      }),
+    };
+    const loadBugReport = vi.fn(async () => ({ id: 5, title: '[LA] Bug', url: '', project: 'Projet', meta: {}, fields: [], comments: [], relations: [], images: [], warnings: [] }));
+    const start = vi.fn<CopilotService['start']>(() => ({ ...copilotJob, kind: 'investigation' as const }));
+    const app = express();
+    app.use(express.json());
+    app.use('/api', createApiRouter({ actionsFile, getRepoContext: () => repoContext, sessions, azureAnalysis: analysis,
+      azureConnection: connection, copilot: { ...copilot, start }, azurePortal: portal, repositoryAssociations: repositories,
+      getDashboard: async () => dashboard, localClones, loadBugReport, logicAppWorkflows: async () => ['Source/Wf/workflow.json'] }));
+    const local = app.listen(0, '127.0.0.1');
+    await new Promise<void>((resolve) => local.once('listening', resolve));
+    const address = local.address();
+    const url = `http://127.0.0.1:${typeof address === 'object' && address ? address.port : 0}`;
+    try {
+      const state = await (await fetch(`${url}/api/state`)).json() as { azureConnectionRevision: string };
+      await fetch(`${url}/api/azure-devops`);
+      const post = (path: string, body: object) => fetch(`${url}${path}`, {
+        method: 'POST', headers: { Origin: url, 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+      });
+      const body = { azureConnectionRevision: state.azureConnectionRevision, repositoryId: repository.id, includeImages: true };
+      expect((await post('/api/copilot/workitems/6/investigation', body)).status).toBe(403);
+      const missing = await post('/api/copilot/workitems/5/investigation', body);
+      expect(missing.status).toBe(409);
+      expect(await missing.json()).toMatchObject({ code: 'clone-required', error: expect.stringContaining('Indique le chemin') });
+      expect(await (await fetch(`${url}/api/azure-devops/repositories/${repository.id}/clone`)).json()).toMatchObject({ status: 'missing' });
+      expect((await fetch(`${url}/api/azure-devops/repositories/inconnu/clone`)).status).toBe(404);
+      const wrong = await post(`/api/azure-devops/repositories/${repository.id}/clone`, { path: 'C:\\Autre' });
+      expect(wrong.status).toBe(400);
+      expect(await (await post(`/api/azure-devops/repositories/${repository.id}/clone`, { path: clone.path })).json())
+        .toMatchObject({ status: 'found', path: clone.path, head: clone.head });
+      expect((await post('/api/copilot/workitems/5/investigation', body)).status).toBe(202);
+      const [id, , kind, , , loadInvestigation] = start.mock.calls[0]!;
+      expect([id, kind]).toEqual([5, 'investigation']);
+      const setup = await loadInvestigation!(portalAccess, new AbortController().signal);
+      try {
+        expect(setup).toMatchObject({ clonePath: clone.path, head: clone.head, readRoots: [clone.path, setup.evidenceDirectory] });
+        expect(setup.tools.map((tool) => tool.name)).toEqual(['compare_logic_app_workflow']);
+        expect(loadBugReport).toHaveBeenCalledWith(5, expect.objectContaining({ includeImages: true, evidenceDirectory: setup.evidenceDirectory }));
+      } finally { await rm(setup.evidenceDirectory, { recursive: true, force: true }); }
     } finally { local.close(); }
   });
 

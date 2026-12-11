@@ -49,7 +49,7 @@ async function cliAuthorization(tenantId?: string): Promise<CliAuthorization> {
     };
   } catch {
     throw new Error(tenantId
-      ? 'La session Microsoft utilisée par Dragon Slayers Board est indisponible. Vérifie Azure CLI, puis reconnecte-toi avec « Se connecter avec Microsoft ».'
+      ? 'La session Microsoft utilisée par Dragon Board est indisponible. Vérifie Azure CLI, puis reconnecte-toi avec « Se connecter avec Microsoft ».'
       : "Connexion Azure CLI indisponible. Vérifie son installation et reconnecte-toi avec `az login --allow-no-subscriptions` dans le tenant Azure DevOps, puis réessaie.");
   }
 }
@@ -182,7 +182,7 @@ export class AzureConnection {
     try {
       return savedConnectionSchema.parse(JSON.parse(value) as unknown);
     } catch {
-      throw new Error('La connexion enregistrée est invalide. Reconfigure-la dans Compte et connexions.');
+      throw new Error('La connexion enregistrée est invalide. Reconfigure-la dans Connexions et outils.');
     }
   }
 
@@ -210,7 +210,7 @@ export class AzureConnection {
 
   async authorization(): Promise<string> {
     const connection = await this.read();
-    if (connection.method === 'none') throw new Error('Connecte Azure DevOps dans Compte et connexions.');
+    if (connection.method === 'none') throw new Error('Connecte Azure DevOps dans Connexions et outils.');
     return connection.method === 'pat'
       ? `Basic ${Buffer.from(`:${connection.token}`).toString('base64')}`
       : this.loadCliAuthorization(connection.tenantId);
@@ -268,7 +268,7 @@ export class AzureConnection {
           env: cliEnvironment(HUB_CLI_DIRECTORY), timeout: 30000, windowsHide: true, stdin: 'ignore',
         });
       } catch {
-        throw new Error('Impossible de déconnecter le profil Azure CLI utilisé par Dragon Slayers Board. Vérifie Azure CLI et réessaie.');
+        throw new Error('Impossible de déconnecter le profil Azure CLI utilisé par Dragon Board. Vérifie Azure CLI et réessaie.');
       }
     }
     await this.save({ method: 'none' });

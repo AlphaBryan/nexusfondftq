@@ -994,4 +994,77 @@ describe('Copilot', () => {
     await vi.waitFor(() => expect(service.get(43)?.finishedAt).toBeDefined());
     await restarted.stop();
   });
+
+  describe('investigation', () => {
+    const investigationOutput = (status: 'confirmed' | 'hypothesis') => JSON.stringify({
+      summary: 'Le déclencheur consomme l’abonnement DEV.', context: 'la-demo · TI · Wf',
+      failures: [{ action: 'Init_variables', count: 3, error: 'cannot be initialized | Integer' }],
+      rootCauses: [{ title: 'subscriptionName codé en dur', status, bugEvidence: 'Capture 1.', codeEvidence: 'Source/Wf/workflow.json, commit abc.', azureEvidence: 'Exécutions 3x.', fix: '@parameters(\'Asb.SubscriptionName\')' }],
+      decisions: [], unverified: ['Entrées sécurisées.'], nextSteps: ['Tester avec send-logic-app-test-message, avec consentement.'], limitations: 'Lecture seule.',
+    });
+    let clonePath: string;
+    let evidenceDirectory: string;
+    const tool = { name: 'compare_logic_app_workflow' };
+    const azure = { connected: true as const, env: { AZURE_CONFIG_DIR: 'C:\\demo\\cli' }, account: 'demo@fondsdev.com', subscriptionId: 'sub-id', subscriptionName: 'DEV' };
+    const startInvestigation = () => service.start(42, async () => context, 'investigation',
+      async () => ({ repositories: null, azure }), undefined,
+      async () => ({
+        brief: { workItem: { title: 'Bug Logic App', fields: [{ name: 'Étapes de reproduction', text: 'PAYLOAD_TEST [capture 1]' }] } },
+        clonePath, head: 'a'.repeat(40), repository: { name: 'la-demo', project: 'Projet' },
+        evidenceDirectory, readRoots: [clonePath, evidenceDirectory], tools: [tool as never],
+      }));
+
+    beforeEach(async () => {
+      clonePath = await mkdtemp(join(tmpdir(), 'nexus-clone-'));
+      evidenceDirectory = await mkdtemp(join(tmpdir(), 'nexus-investigation-'));
+    });
+    afterEach(async () => {
+      await rm(clonePath, { recursive: true, force: true });
+      await rm(evidenceDirectory, { recursive: true, force: true });
+    });
+
+    it('travaille dans le clone vérifié, applique la politique lecture seule, rend le rapport et supprime les preuves', async () => {
+      sdk.session.on.mockImplementation((type, handler) => {
+        if (type === 'tool.execution_start') handler({ data: { deltaContent: '', toolName: 'powershell' } });
+      });
+      sdk.session.sendAndWait.mockResolvedValueOnce({ data: { content: investigationOutput('confirmed') } });
+      startInvestigation();
+      await vi.waitFor(() => expect(service.get(42, 'investigation')?.finishedAt).toBeDefined());
+      const options = sdk.createSession.mock.calls[0]![0];
+      expect(options.workingDirectory).toBe(clonePath);
+      expect(options.tools).toMatchObject({ definitions: [tool] });
+      expect(options.systemMessage).toMatchObject({ content: expect.stringContaining('# Investigation d\'un bug Logic App') });
+      expect(sdk.session.sendAndWait.mock.calls[0]![0].prompt).toContain('PAYLOAD_TEST');
+      const onRequest = options.permissions!.onRequest!;
+      const shellRequest = (fullCommandText: string) => ({
+        kind: 'shell', fullCommandText, canOfferSessionApproval: false, hasWriteFileRedirection: false, intention: 'x',
+        possiblePaths: [], possibleUrls: [], commands: [{ identifier: fullCommandText.split(' ')[0]!, readOnly: false }],
+      }) as never;
+      expect(await onRequest(shellRequest('git commit -am x'), { sessionId: 's' } as never)).toMatchObject({ result: { kind: 'reject' } });
+      expect(await onRequest({ kind: 'read', path: join(evidenceDirectory, 'capture-01.png'), intention: 'x' } as never, { sessionId: 's' } as never))
+        .toMatchObject({ result: { kind: 'approve-once' } });
+      const job = service.get(42, 'investigation')!;
+      expect(job).toMatchObject({
+        status: 'completed',
+        investigation: { causeCount: 1, confirmedCount: 1, failureCount: 1, clonePath, repository: { name: 'la-demo' } },
+      });
+      expect(job.output).toContain('cannot be initialized \\| Integer');
+      expect(job.output).toContain('Correctif proposé (non appliqué)');
+      expect(existsSync(evidenceDirectory)).toBe(false);
+      expect(existsSync(clonePath)).toBe(true);
+    });
+
+    it('ramène les causes au rang d’hypothèses si aucune vérification n’a été exécutée', async () => {
+      sdk.session.sendAndWait.mockResolvedValueOnce({ data: { content: investigationOutput('confirmed') } });
+      startInvestigation();
+      await vi.waitFor(() => expect(service.get(42, 'investigation')?.finishedAt).toBeDefined());
+      expect(service.get(42, 'investigation')).toMatchObject({
+        status: 'completed', investigation: { confirmedCount: 0, causeCount: 1, summary: expect.stringContaining('Aucune vérification réelle') },
+      });
+    });
+
+    it('refuse de lancer une investigation sans clone préparé', () => {
+      expect(() => service.start(42, async () => context, 'investigation')).toThrow('clone');
+    });
+  });
 });
