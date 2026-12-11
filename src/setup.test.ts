@@ -26,4 +26,11 @@ describe('diagnostic de première installation', () => {
     ]);
     expect(JSON.stringify(status)).not.toContain('sensitive trailing output');
   });
+
+  it('laisse plus de 5 s à Azure CLI, qui cherche ses mises à jour au démarrage', async () => {
+    const timeouts: Record<string, number | undefined> = {};
+    await getSetupStatus(async (command, _args, timeout) => { timeouts[command] = timeout; return { stdout: 'ok' }; });
+    expect(timeouts.az).toBeGreaterThanOrEqual(20_000);
+    expect(timeouts.git).toBeUndefined();
+  });
 });

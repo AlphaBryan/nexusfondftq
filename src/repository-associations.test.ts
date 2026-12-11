@@ -231,6 +231,29 @@ describe('association des dépôts', () => {
     expect(documentsSchema.parse(JSON.parse(inference.mock.calls[2]![0])).map((document) => document.workItemId)).toEqual([7]);
   });
 
+  it('montre les dépôts déjà trouvés dès le redémarrage et pendant une nouvelle recherche', async () => {
+    const board = dashboard([item(1)]);
+    const first = service(board);
+    first.data.examples = [{ workItemId: 1, title: item(1).title, repositoryId: 'alpha', pullRequestId: 10 }];
+    first.associations.start(board, loadHistory);
+    expect((await finished(first.associations)).items['1']!.matches[0]!.source).toBe('pr');
+    await first.associations.stop();
+
+    let release!: () => void;
+    const pending = new Promise<void>((resolve) => { release = resolve; });
+    const second = service(board);
+    second.loadContext.mockImplementation(async () => { await pending; return second.data; });
+    second.associations.start(board, loadHistory);
+    await vi.waitFor(() => expect(second.associations.get().items['1']?.matches[0]?.repository.id).toBe('alpha'));
+    expect(second.associations.get().status).toBe('running');
+
+    const refreshed = dashboard([{ ...item(1), changedDate: '2026-12-03T00:00:00Z' }]);
+    second.associations.start(refreshed, loadHistory);
+    expect(second.associations.get().items['1']?.matches[0]?.repository.id).toBe('alpha');
+    release();
+    expect((await finished(second.associations)).status).toBe('completed');
+  });
+
   it('ne réutilise pas les suggestions d’un autre compte Azure', async () => {
     const board = dashboard();
     const first = service(board);

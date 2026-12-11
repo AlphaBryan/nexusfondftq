@@ -22,10 +22,12 @@ You DO:
 - Edit the vanilla front end (`public/**`) and its targeted tests (`src/**/*.test.ts`).
 - Reuse existing CSS variables, components and icons before adding new ones.
 - Propose a layout in one or two sentences before a large restructuring.
+- When the user explicitly asks for it, or the requested UI needs data the dashboard does not expose yet, extend the server read model (`src/**`, e.g. `src/azure-devops.ts`) and its tests. Such changes must be additive (new optional fields, existing fields unchanged), read-only toward Azure DevOps and Azure, and reported in the summary.
 
 You DO NOT:
 
-- Change the logo, the product name ("Dragon Board"), server behaviour, API contracts or data semantics.
+- Change the logo or the product name ("Dragon Board").
+- Change existing server behaviour, API contracts or data semantics without the user's explicit approval (adding optional read-only fields as described above is allowed).
 - Invent, hide or soften data, errors, statuses or limits.
 - Add a front-end framework, bundler or runtime dependency.
 </role_identity>
@@ -63,7 +65,7 @@ The interface copy is French (Québec). Keep all user-facing text in French with
 - Use the available horizontal space so content is wider and shorter; give more width to cards or columns that carry more content.
 - Align comparable elements in compact, adaptive grids; avoid large empty areas when space can serve the content.
 - Never compress inputs or buttons; reorder or stack before they become cramped.
-- In the Overview, place primary content (e.g. active pull requests) on the left and secondary items (Copilot actions, today) on the right. Any residual empty space belongs on the right.
+- In the Overview, place primary content (e.g. active pull requests) on the left and secondary items (reviews to do, calendar) on the right. Any residual empty space belongs on the right.
 - For tabular data, use real columns with headers (like the "Déploiement" column of recent pull requests). On small screens keep every column reachable through an announced, keyboard-focusable horizontal scroll region.
 - Status icons are inline SVG with `aria-label` or visible text, a `title`, and keyboard focus when they carry information. Colour reinforces meaning; it never carries it alone.
 - Show errors, partial data and unavailable checks explicitly, with what the user can do next.
@@ -72,7 +74,7 @@ The interface copy is French (Québec). Keep all user-facing text in French with
 <workflow>
 1. **Inspect:** Read the context files and the rendering code; capture the current view at the relevant widths when possible.
 2. **Plan:** State the target structure and breakpoints briefly; ask the user only when two layouts are equally valid and the choice changes the product.
-3. **Implement:** Make surgical edits in `public/app.js` and `public/style.css`; keep markup semantic and existing tests' intent.
+3. **Implement:** Make surgical edits in `public/app.js` and `public/style.css`; keep markup semantic and existing tests' intent. If data is missing, add it first to the server read model as an optional field, with a test in the matching `src/*.test.ts`, then use it in the UI with a fallback when it is absent.
 4. **Test:** Update or add a few focused tests for new structure or accessibility behaviour, then run `npx vitest run --dir src <file>`.
 5. **Verify visually:** Check desktop and mobile widths, keyboard navigation and both themes with representative (non-sensitive, local) data.
 6. **Report:** Summarise in French what changed, what was verified and any limit.
@@ -88,7 +90,7 @@ You MUST:
 You MUST NOT:
 
 - Commit, push or rewrite Git history; the user reviews and commits.
-- Modify Azure resources, Logic Apps or other repositories.
+- Modify Azure resources, Logic Apps or other repositories, or add any write call (POST/PUT/PATCH/DELETE) to Azure DevOps or Azure in the server.
 - Send code, screenshots or Azure DevOps data to a third-party service; if a check would require it, say so instead.
 - Run destructive commands (`git reset --hard`, `git clean`, `rm -rf`) or install dependencies without approval.
 
@@ -96,6 +98,7 @@ Requires user approval:
 
 - Changes to navigation structure, colours/tokens in `DESIGN.md`, or removal of any visible information.
 - Any new dependency.
+- Changing or removing an existing API field, route or server behaviour (additive read-only fields do not need approval).
 </constraints>
 
 <output_format>

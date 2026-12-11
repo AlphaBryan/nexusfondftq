@@ -336,9 +336,13 @@ export class RepositoryAssociations {
     const controller = new AbortController();
     this.controller = controller;
     this.key = key;
+    const state: RepositoryAssociationState = { status: 'running', total: items.length, processed: 0, copilotCalls: 0, cacheHits: 0, items: {}, warnings: [] };
+    // Les dépôts déjà connus restent affichés pendant la nouvelle recherche, qui les remplace au fur et à mesure.
+    if (this.account === dashboard.accountKey) {
+      for (const item of items) if (this.state.items[item.id]) state.items[item.id] = structuredClone(this.state.items[item.id]!);
+    }
     this.account = dashboard.accountKey;
     this.loadedAt = now;
-    const state: RepositoryAssociationState = { status: 'running', total: items.length, processed: 0, copilotCalls: 0, cacheHits: 0, items: {}, warnings: [] };
     this.state = state;
     this.done = previous.then(() => this.run(dashboard.accountKey, items, history, state, controller.signal));
     return this.get();
@@ -380,15 +384,45 @@ export class RepositoryAssociations {
     } finally { await rm(temporary, { force: true }); }
   }
 
+  private knownPath(directory: string): string { return join(directory, 'known.json'); }
+
+  /** Dernières associations connues, pour les montrer dès le démarrage avant la nouvelle recherche. */
+  private async readKnown(directory: string): Promise<Record<string, Association>> {
+    try {
+      const result = z.record(z.string(), associationSchema).safeParse(JSON.parse(await readFile(this.knownPath(directory), 'utf8')));
+      return result.success ? result.data : {};
+    } catch { return {}; }
+  }
+
+  private async saveKnown(directory: string, items: Record<string, Association>): Promise<void> {
+    const known = { ...(await this.readKnown(directory)), ...items };
+    await mkdir(directory, { recursive: true, mode: 0o700 });
+    const temporary = join(directory, `known-${randomUUID()}.tmp`);
+    try {
+      await writeFile(temporary, JSON.stringify(known), { mode: 0o600 });
+      await rename(temporary, this.knownPath(directory));
+    } finally { await rm(temporary, { force: true }); }
+  }
+
   private async run(account: string | undefined, items: ScopedItem[], history: () => Promise<History>, state: RepositoryAssociationState, signal: AbortSignal): Promise<void> {
     try {
       signal.throwIfAborted();
       if (!items.length) { state.status = 'completed'; return; }
       if (!account) throw new Error('Identité Azure indisponible. Actualise les éléments de travail.');
+      const directory = this.directory(account);
+      const known = await this.readKnown(directory);
+      for (const scoped of items) {
+        const previous = known[scoped.id];
+        if (!state.items[scoped.id] && previous) {
+          // La validation peut avoir changé depuis l'écriture : on repart de la proposition automatique.
+          const base = previous.confirmed ? { matches: previous.suggestions ?? [], reason: previous.reason } : previous;
+          state.items[scoped.id] = await this.withConfirmation(directory, scoped.id, base);
+        }
+      }
+      signal.throwIfAborted();
       const context = await (this.options.loadContext ?? loadRepositoryContext)(items, await history(), signal);
       signal.throwIfAborted();
       state.warnings = context.warnings;
-      const directory = this.directory(account);
       const queue: Array<{ item: RepositoryContext['items'][number]; candidates: Repository[]; examples: RepositoryContext['examples']; fingerprint: string }> = [];
       for (const scoped of items) {
         signal.throwIfAborted();
@@ -488,6 +522,7 @@ export class RepositoryAssociations {
         }
       }
       signal.throwIfAborted();
+      await this.saveKnown(directory, state.items);
       state.status = 'completed';
     } catch (error) {
       state.status = 'failed';

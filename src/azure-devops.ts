@@ -31,6 +31,7 @@ const pullRequestSchema = z.object({
   title: z.string(),
   repository: z.object({ id: z.string(), name: z.string() }),
   reviewers: z.array(z.object({ id: z.string(), vote: z.number().optional() })).optional(),
+  createdBy: z.object({ id: z.string() }).optional(),
   mergeStatus: z.string().optional(),
   isDraft: z.boolean().optional(),
   lastMergeCommit: z.object({ commitId: z.string().nullable().optional() }).nullable().optional(),
@@ -55,11 +56,34 @@ const prThreadSchema = z.object({
   status: z.string().optional(),
   isDeleted: z.boolean().optional(),
   isResolved: z.boolean().optional(),
-  comments: z.array(z.object({ id: z.number().optional(), commentType: z.string().optional(), isDeleted: z.boolean().optional() })).default([]),
+  comments: z.array(z.object({
+    id: z.number().optional(),
+    commentType: z.string().optional(),
+    isDeleted: z.boolean().optional(),
+    author: z.object({ id: z.string() }).optional(),
+  })).default([]),
 });
+const MINIMUM_REVIEWERS_POLICY_TYPE = 'fa4e907d-c16b-4a4c-9dfa-4906e5d171dd';
+export type PolicyBlockerKind = 'approvals' | 'requiredReviewers' | 'comments' | 'build' | 'workItems' | 'status' | 'other';
+const POLICY_BLOCKER_KINDS: Record<string, PolicyBlockerKind> = {
+  [MINIMUM_REVIEWERS_POLICY_TYPE]: 'approvals',
+  'fd2167ab-b0be-447a-8ec8-39368250530e': 'requiredReviewers',
+  'c6a1889d-b943-4856-b76f-9e46bb6b0df2': 'comments',
+  '0609b952-1397-4640-95ec-e00a01b2c241': 'build',
+  '40e92b44-2fe1-4dd6-b3d8-74a9c21d0c6e': 'workItems',
+  'cbdc66da-9728-4af8-aada-9a5a32e4a226': 'status',
+};
 const policyEvaluationSchema = z.object({
   status: z.enum(['queued', 'running', 'approved', 'rejected', 'notApplicable', 'broken']),
-  configuration: z.object({ isBlocking: z.boolean(), isEnabled: z.boolean().optional() }),
+  configuration: z.object({
+    isBlocking: z.boolean(),
+    isEnabled: z.boolean().optional(),
+    type: z.object({ id: z.string() }).optional(),
+    settings: z.object({
+      minimumApproverCount: z.number().int().nonnegative().optional(),
+      creatorVoteCounts: z.boolean().optional(),
+    }).passthrough().optional(),
+  }),
 });
 type Project = z.infer<typeof projectSchema>;
 
@@ -96,9 +120,17 @@ export interface AzureDashboard {
     reviewRequested?: boolean;
     reviewerVote?: number | null;
     reviewerVotes?: { approved: number; suggestions: number; waitingForAuthor: number; rejected: number; noVote: number };
+    /** Approbations (vote >= 5) comptées comme la politique « nombre minimal de réviseurs ». */
+    approvalCount?: number;
+    /** Approbations exigées par la politique bloquante « nombre minimal de réviseurs », si elle existe. */
+    requiredApprovals?: number;
+    /** Discussions ouvertes par l'utilisateur connecté et encore à traiter. */
+    myOpenThreadCount?: number;
     mergeStatus?: string | null;
     isDraft?: boolean;
     policyStatus?: 'approved' | 'pending' | 'blocked';
+    /** Règles bloquantes non satisfaites, par nature, pour expliquer précisément pourquoi la fusion attend. */
+    policyBlockers?: Array<{ kind: PolicyBlockerKind; status: 'blocked' | 'pending' }>;
     pipelinesAvailable?: boolean;
     pipelines?: Array<{
       name: string;
@@ -212,7 +244,7 @@ export async function getAzureDashboard(
 ): Promise<AzureDashboard> {
   const { call } = await createAzureClient(authorizationProvider, request);
 
-  async function loadComments(projectPath: string, repositoryId: string, pullRequestId: number) {
+  async function loadComments(projectPath: string, repositoryId: string, pullRequestId: number, myId: string) {
     const threads = await call(
       `/${projectPath}/_apis/git/repositories/${encodeURIComponent(repositoryId)}/pullRequests/${pullRequestId}/threads?api-version=7.1`,
       collection(prThreadSchema),
@@ -231,12 +263,17 @@ export async function getAzureDashboard(
     };
     const resolvedStates = activeThreads.map(threadResolved);
     const unresolvedThreadsAvailable = resolvedStates.every((resolved) => resolved !== null);
+    const openedByMe = (thread: z.infer<typeof prThreadSchema>) => thread.comments
+      .find((comment) => comment.commentType !== 'system' && !comment.isDeleted)?.author?.id.toLowerCase() === myId.toLowerCase();
     return {
       commentCount: comments.length,
       ...(comments.every((id): id is string => id !== null) ? { commentIds: comments } : {}),
       unresolvedThreadsAvailable,
       ...(unresolvedThreadsAvailable
-        ? { unresolvedThreadCount: resolvedStates.filter((resolved) => resolved === false).length }
+        ? {
+          unresolvedThreadCount: resolvedStates.filter((resolved) => resolved === false).length,
+          myOpenThreadCount: activeThreads.filter((thread, index) => resolvedStates[index] === false && openedByMe(thread)).length,
+        }
         : {}),
     };
   }
@@ -255,9 +292,28 @@ export async function getAzureDashboard(
       if (page.data.value.length < PAGE_SIZE) break;
     }
     const blocking = evaluations.filter(({ configuration }) => configuration.isBlocking && configuration.isEnabled !== false);
-    if (blocking.some(({ status }) => status === 'rejected' || status === 'broken')) return 'blocked' as const;
-    if (blocking.some(({ status }) => status === 'queued' || status === 'running')) return 'pending' as const;
-    return 'approved' as const;
+    const reviewerPolicies = blocking.filter(({ status, configuration }) => status !== 'notApplicable'
+      && configuration.type?.id.toLowerCase() === MINIMUM_REVIEWERS_POLICY_TYPE
+      && configuration.settings?.minimumApproverCount !== undefined);
+    const strictest = reviewerPolicies.reduce<z.infer<typeof policyEvaluationSchema> | undefined>((best, policy) =>
+      !best || policy.configuration.settings!.minimumApproverCount! > best.configuration.settings!.minimumApproverCount! ? policy : best, undefined);
+    const reviewers = strictest
+      ? { requiredApprovals: strictest.configuration.settings!.minimumApproverCount!, creatorVoteCounts: strictest.configuration.settings!.creatorVoteCounts === true }
+      : undefined;
+    const status = blocking.some(({ status }) => status === 'rejected' || status === 'broken') ? 'blocked' as const
+      : blocking.some(({ status }) => status === 'queued' || status === 'running') ? 'pending' as const
+        : 'approved' as const;
+    const blockers: Array<{ kind: PolicyBlockerKind; status: 'blocked' | 'pending' }> = [];
+    for (const { status: evaluation, configuration } of blocking) {
+      const blockerStatus = evaluation === 'rejected' || evaluation === 'broken' ? 'blocked' as const
+        : evaluation === 'queued' || evaluation === 'running' ? 'pending' as const : null;
+      if (!blockerStatus) continue;
+      const kind = POLICY_BLOCKER_KINDS[configuration.type?.id.toLowerCase() ?? ''] ?? 'other';
+      const existing = blockers.find((blocker) => blocker.kind === kind);
+      if (!existing) blockers.push({ kind, status: blockerStatus });
+      else if (blockerStatus === 'blocked') existing.status = 'blocked';
+    }
+    return { status, reviewers, blockers };
   }
 
   async function loadPullRequestBuilds(projectPath: string, item: z.infer<typeof pullRequestSchema>) {
@@ -473,7 +529,7 @@ export async function getAzureDashboard(
           while (nextPullRequest < entries.length) {
             const index = nextPullRequest++;
             const { item, createdByMe, reviewRequested } = entries[index]!;
-            const commentsTask = loadComments(projectPath, item.repository.id, item.pullRequestId)
+            const commentsTask = loadComments(projectPath, item.repository.id, item.pullRequestId, identity.data.authenticatedUser.id)
               .then(
                 (value) => ({ value, failed: false, error: null as unknown }),
                 (error: unknown) => ({ value: { commentCount: 0, commentsAvailable: false }, failed: true, error }),
@@ -531,6 +587,10 @@ export async function getAzureDashboard(
               else if (vote === 0) votes.noVote++;
               return votes;
             }, { approved: 0, suggestions: 0, waitingForAuthor: 0, rejected: 0, noVote: 0 });
+            const authorId = item.createdBy?.id.toLowerCase();
+            const countCreator = policies.value?.reviewers?.creatorVoteCounts ?? true;
+            const approvalCount = item.reviewers
+              ?.filter((candidate) => (candidate.vote ?? 0) >= 5 && (countCreator || candidate.id.toLowerCase() !== authorId)).length;
             items[index] = {
               id: item.pullRequestId,
               title: item.title,
@@ -542,9 +602,11 @@ export async function getAzureDashboard(
               reviewRequested,
               reviewerVote: reviewer?.vote ?? null,
               ...(reviewerVotes ? { reviewerVotes } : {}),
+              ...(approvalCount !== undefined ? { approvalCount } : {}),
+              ...(policies.value?.reviewers ? { requiredApprovals: policies.value.reviewers.requiredApprovals } : {}),
               mergeStatus: item.mergeStatus ?? null,
               ...(item.isDraft !== undefined ? { isDraft: item.isDraft } : {}),
-              ...(policies.value ? { policyStatus: policies.value } : {}),
+              ...(policies.value ? { policyStatus: policies.value.status, policyBlockers: policies.value.blockers } : {}),
               pipelinesAvailable: !pipelines.failed,
               ...(pipelines.value ? { pipelines: pipelines.value } : {}),
               ...(statuses.checks ? { checks: statuses.checks } : {}),

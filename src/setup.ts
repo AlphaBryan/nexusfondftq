@@ -9,15 +9,18 @@ export interface SetupCheck {
   detail: string;
 }
 
-type Probe = (command: string, args: string[]) => Promise<{ stdout: string }>;
+type Probe = (command: string, args: string[], timeout?: number) => Promise<{ stdout: string }>;
+
+// Azure CLI démarre Python et cherche ses mises à jour en ligne : souvent 5 à 10 s, plus au premier lancement.
+const AZURE_CLI_TIMEOUT = 30_000;
 
 export function isSupportedNodeVersion(version: string): boolean {
   const [major, minor] = version.split('.').map(Number);
   return major === 20 ? minor! >= 19 : major === 22 ? minor! >= 12 : major! > 22;
 }
 
-async function probe(command: string, args: string[]) {
-  return execa(command, args, { timeout: 5000, windowsHide: true });
+async function probe(command: string, args: string[], timeout = 5000) {
+  return execa(command, args, { timeout, windowsHide: true });
 }
 
 async function checkCommand(
@@ -28,8 +31,8 @@ async function checkCommand(
   run: Probe,
 ): Promise<SetupCheck> {
   try {
-    const result = await run(command, args);
-    return { id, label, required: id !== 'azure-cli', ready: true, detail: result.stdout.trim().split(/\r?\n/)[0] || 'Disponible' };
+    const result = id === 'azure-cli' ? await run(command, args, AZURE_CLI_TIMEOUT) : await run(command, args);
+    return { id, label, required: id !== 'azure-cli', ready: true, detail: result.stdout.trim().split(/\r?\n/)[0]?.replace(/\s+/g, ' ') || 'Disponible' };
   } catch (error) {
     if (error instanceof Error && 'code' in error && error.code === 'ENOENT') {
       return { id, label, required: id !== 'azure-cli', ready: false, detail: 'Non installé ou absent du PATH.' };

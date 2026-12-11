@@ -12,10 +12,7 @@ const greetingSmile = GREETING_SMILES[Math.floor(Math.random() * GREETING_SMILES
 
 const state = {
   repoContext: null,
-  resolvedActions: [],
   azureOrganization: null,
-  selectedActionId: null,
-  formValues: {},
   azure: null,
   azureError: null,
   azureLoadedAt: 0,
@@ -91,6 +88,7 @@ function h(tag, attrs = {}, children = []) {
     else el.setAttribute(key, value);
   }
   for (const child of Array.isArray(children) ? children : [children]) {
+    if (child === null || child === undefined || child === false) continue;
     el.appendChild(typeof child === 'string' ? document.createTextNode(child) : child);
   }
   return el;
@@ -152,7 +150,6 @@ async function api(path, options = {}) {
 async function loadState() {
   const data = await api('/api/state');
   state.repoContext = data.repoContext;
-  state.resolvedActions = data.resolvedActions;
   state.azureOrganization = data.azureOrganization ?? 'https://fstq.visualstudio.com';
   state.azureConnectionRevision = data.azureConnectionRevision;
   restoreAzureCache();
@@ -182,13 +179,7 @@ function startupCheckError(result) {
   return result.reason instanceof Error ? result.reason.message : String(result.reason);
 }
 
-function findSelectedAction() {
-  return state.resolvedActions.find((a) => a.id === state.selectedActionId);
-}
-
 // ---------- shell ----------
-
-const SHOW_COPILOT_SECTION = true;
 
 const NAV_SECTIONS = [
   {
@@ -202,19 +193,6 @@ const NAV_SECTIONS = [
       { id: 'pullrequests', label: 'Pull requests', icon: 'pull' },
     ],
   },
-  ...(SHOW_COPILOT_SECTION
-    ? [
-        {
-          group: 'Copilot',
-          items: [
-            { id: 'action:bug', label: 'Bug', icon: 'bug' },
-            { id: 'action:feature', label: 'Feature', icon: 'spark' },
-            { id: 'action:task', label: 'Task', icon: 'wrench' },
-            { id: 'action:review', label: 'Review ma branche', icon: 'search' },
-          ],
-        },
-      ]
-    : []),
   {
     group: 'Compte',
     items: [
@@ -335,10 +313,6 @@ function renderScreen(screenEl) {
 }
 
 function navigate(navId) {
-  if (navId.startsWith('action:')) {
-    selectAction(navId.slice('action:'.length));
-    return;
-  }
   if (navId === 'connexions' || navId === 'configuration') return renderConnections();
   if (navId === 'help') return renderHelp();
   if (navId === 'calendar') return openCalendar();
@@ -1429,7 +1403,7 @@ function renderCopilotAction(id, kind, onChange, options = {}) {
         }
         else if (kind === 'validation' && job.status === 'completed' && job.review) output.appendChild(renderReviewSummary(job.review));
         else if ((kind === 'verification' || kind === 'deploiement') && job.status === 'completed' && job.verification) output.appendChild(renderVerificationSummary(job.verification));
-        else if (kind === 'investigation' && job.status === 'completed' && job.investigation) output.appendChild(renderInvestigationSummary(job.investigation));
+        else if (kind === 'investigation' && job.status === 'completed' && job.investigation) output.appendChild(renderInvestigationSummary(job.investigation, id));
         else if (job.status === 'completed' && job.html) output.appendChild(renderAnalysisHtml(job.html, 'https://fstq.visualstudio.com', []));
         lastOutput = currentOutput;
       }
@@ -1577,7 +1551,175 @@ function renderInvestigateButton(item) {
   }, [icon('search', { size: 14 }), 'Investiguer']);
 }
 
-function renderInvestigationSummary(investigation) {
+const INVESTIGATION_QUEST_KEY = 'dragon-board:investigation-quests';
+
+function readInvestigationQuests(workItemId) {
+  try { return new Set(JSON.parse(localStorage.getItem(`${INVESTIGATION_QUEST_KEY}:${workItemId}`) || '[]')); }
+  catch { return new Set(); }
+}
+
+function saveInvestigationQuests(workItemId, done) {
+  try { localStorage.setItem(`${INVESTIGATION_QUEST_KEY}:${workItemId}`, JSON.stringify([...done])); }
+  catch { /* stockage local indisponible : la progression reste en mémoire */ }
+}
+
+function renderInvestigationCard(title, children, className = '') {
+  return h('section', { class: `inv-card ${className}`.trim() }, [
+    h('header', { class: 'inv-card-header' }, title),
+    h('div', { class: 'inv-card-body' }, children),
+  ]);
+}
+
+function renderInvestigationCause(cause, index) {
+  const confirmed = cause.status === 'confirmed';
+  const evidence = [
+    ['bug', 'Ticket', cause.bugEvidence],
+    ['wrench', 'Code', cause.codeEvidence],
+    ['search', 'Azure', cause.azureEvidence],
+  ];
+  return h('li', { class: `inv-cause ${confirmed ? 'is-confirmed' : 'is-hypothesis'}` }, h('details', {}, [
+    h('summary', {}, [
+      h('span', { class: 'inv-cause-avatar', 'aria-hidden': 'true' }, String(index + 1)),
+      h('span', { class: 'inv-cause-main' }, [
+        h('strong', {}, cause.title),
+        h('span', { class: 'inv-cause-sources' }, evidence.map(([glyph, label]) => h('span', {}, [icon(glyph, { size: 11 }), label]))),
+      ]),
+      h('span', { class: `inv-pill ${confirmed ? 'inv-pill-green' : 'inv-pill-yellow'}` }, confirmed ? 'Confirmée' : 'Hypothèse'),
+    ]),
+    h('dl', { class: 'inv-cause-proofs' }, evidence.map(([glyph, label, text]) => h('div', {}, [
+      h('dt', {}, [icon(glyph, { size: 12 }), label]), h('dd', {}, text),
+    ]))),
+    h('div', { class: 'inv-fix' }, [h('strong', {}, 'Correctif proposé · non appliqué'), h('p', {}, cause.fix)]),
+  ]));
+}
+
+function renderInvestigationQuests(steps, workItemId, onProgress) {
+  const done = readInvestigationQuests(workItemId);
+  for (const step of [...done]) if (!steps.includes(step)) done.delete(step);
+  const fill = h('span', {});
+  const meter = h('div', { class: 'inv-meter', role: 'progressbar', 'aria-valuemin': '0', 'aria-valuemax': String(steps.length) }, fill);
+  const counter = h('span', { class: 'inv-card-count' });
+  const list = h('ol', { class: 'inv-quests' });
+  function refresh() {
+    const count = steps.filter((step) => done.has(step)).length;
+    meter.setAttribute('aria-valuenow', String(count));
+    meter.setAttribute('aria-label', `${count} étape${count > 1 ? 's' : ''} faite${count > 1 ? 's' : ''} sur ${steps.length}`);
+    fill.style.width = `${Math.round((count / steps.length) * 100)}%`;
+    counter.textContent = `${count}/${steps.length}`;
+    onProgress(count);
+  }
+  for (const step of steps) {
+    const box = h('input', { type: 'checkbox' });
+    box.checked = done.has(step);
+    box.addEventListener('change', () => {
+      if (box.checked) done.add(step); else done.delete(step);
+      saveInvestigationQuests(workItemId, done);
+      refresh();
+    });
+    list.appendChild(h('li', {}, h('label', {}, [box, h('span', {}, step)])));
+  }
+  const card = renderInvestigationCard([h('span', {}, 'Prochaines étapes'), counter], [meter, list], 'inv-quests-card');
+  return { card, refresh };
+}
+
+function renderInvestigationReport(investigation, workItemId) {
+  const report = investigation.report;
+  const confirmed = investigation.confirmedCount;
+  const hypotheses = investigation.causeCount - confirmed;
+  const gaps = report.unverified.length;
+  const maxFailures = Math.max(1, ...report.failures.map((failure) => failure.count));
+  const level = confirmed ? 'confirmed' : investigation.causeCount ? 'hypothesis' : 'unknown';
+  const verdict = { confirmed: 'Cause confirmée', hypothesis: 'Pistes à confirmer', unknown: 'Aucune piste solide' }[level];
+  const pill = { confirmed: 'inv-pill-green', hypothesis: 'inv-pill-yellow', unknown: 'inv-pill-red' }[level];
+
+  const timelineSteps = [
+    { label: 'Ticket lu', meta: 'Ticket et captures', state: 'done' },
+    { label: 'Code analysé', meta: `${investigation.causeCount} piste${investigation.causeCount > 1 ? 's' : ''}`, state: report.causes.some((cause) => cause.codeEvidence) ? 'done' : 'todo' },
+    { label: 'Azure interrogé', meta: report.failures.length ? `${investigation.failureCount} échec${investigation.failureCount > 1 ? 's' : ''} observé${investigation.failureCount > 1 ? 's' : ''}` : 'Rien d’observé', state: report.failures.length ? 'done' : 'todo' },
+    { label: 'Cause confirmée', meta: `${confirmed}/${investigation.causeCount}`, state: confirmed ? 'done' : 'active' },
+    { label: 'Étapes suivies', meta: '', state: 'todo' },
+  ];
+  const timelineItems = timelineSteps.map((step) => {
+    const meta = h('span', { class: 'inv-step-meta' }, step.meta);
+    const item = h('li', { class: `inv-step is-${step.state}` }, [
+      h('span', { class: 'inv-step-dot', 'aria-hidden': 'true' }),
+      h('span', {}, [h('span', { class: 'inv-step-label' }, step.label), meta]),
+    ]);
+    return { item, meta };
+  });
+  const lastStep = timelineItems[timelineItems.length - 1];
+  const quests = report.nextSteps.length ? renderInvestigationQuests(report.nextSteps, workItemId, (count) => {
+    lastStep.meta.textContent = `${count}/${report.nextSteps.length}`;
+    lastStep.item.className = `inv-step is-${count === report.nextSteps.length ? 'done' : count ? 'active' : 'todo'}`;
+  }) : null;
+  if (quests) quests.refresh();
+  else lastStep.meta.textContent = 'Aucune proposée';
+
+  const totals = [
+    ['Causes confirmées', confirmed, 'green'],
+    ['Hypothèses', hypotheses, 'yellow'],
+    ['Échecs distincts', investigation.failureCount, 'red'],
+    ['Zones d’ombre', gaps, 'muted'],
+  ];
+  const more = (title, count, children) => h('details', { class: 'inv-more' }, [
+    h('summary', {}, [title, count === null ? null : h('span', { class: 'inv-card-count' }, String(count))]), ...children,
+  ]);
+
+  return h('div', { class: 'investigation-summary investigation-dossier' }, [
+    h('div', { class: 'inv-head' }, [
+      h('div', {}, [
+        h('div', { class: 'inv-pretitle' }, 'Rapport d’enquête'),
+        h('h3', {}, ['Synthèse', h('span', { class: `inv-pill ${pill}` }, verdict)]),
+        h('p', { class: 'inv-summary' }, investigation.summary),
+      ]),
+      h('span', { class: 'inv-pill inv-pill-blue', title: 'Rien n’a été modifié ni envoyé' }, [icon('check', { size: 12 }), 'Lecture seule']),
+    ]),
+    h('ol', { class: 'inv-timeline', 'aria-label': 'Avancement de l’enquête' }, timelineItems.map(({ item }) => item)),
+    h('div', { class: 'inv-grid' }, [
+      h('div', { class: 'inv-col' }, [
+        report.causes.length ? renderInvestigationCard([h('span', {}, 'Pistes'), h('span', { class: 'inv-card-count' }, String(report.causes.length))],
+          h('ol', { class: 'inv-causes' }, report.causes.map(renderInvestigationCause))) : null,
+        quests?.card ?? null,
+        h('div', { class: 'inv-mores' }, [
+          report.context ? more('Contexte', null, [h('p', {}, report.context)]) : null,
+          more('Non vérifié et limites', gaps, [
+            gaps ? h('ul', {}, report.unverified.map((entry) => h('li', {}, entry))) : null,
+            report.limitations ? h('p', { class: 'muted' }, report.limitations) : null,
+          ]),
+        ]),
+      ]),
+      h('aside', { class: 'inv-col' }, [
+        renderInvestigationCard('Bilan', h('table', { class: 'inv-totals' }, [
+          h('tbody', {}, [
+            ...totals.map(([label, value, tone]) => h('tr', {}, [
+              h('th', { scope: 'row' }, [h('span', { class: `inv-dot inv-dot-${tone}`, 'aria-hidden': 'true' }), label]),
+              h('td', {}, value.toLocaleString('fr-CA')),
+            ])),
+            h('tr', { class: 'inv-totals-grand' }, [
+              h('th', { scope: 'row' }, 'Certitude'),
+              h('td', {}, `${confirmed}/${investigation.causeCount}`),
+            ]),
+          ]),
+        ])),
+        report.failures.length ? renderInvestigationCard('Échecs observés', h('ul', { class: 'inv-failures' }, report.failures.map((failure) => h('li', {}, [
+          h('div', { class: 'inv-failure-head' }, [h('code', {}, failure.action), h('strong', {}, `×${failure.count}`)]),
+          h('span', { class: 'inv-failure-bar', 'aria-hidden': 'true' }, h('span', { style: `width:${Math.round((failure.count / maxFailures) * 100)}%` })),
+          h('p', {}, failure.error),
+        ])))) : null,
+        report.decisions.length ? renderInvestigationCard('À trancher', h('ul', { class: 'inv-decisions' }, report.decisions.map((decision) => h('li', {}, decision))), 'inv-decisions-card') : null,
+        renderInvestigationCard('Dossier', [
+          h('div', { class: 'inv-info-row' }, [h('span', {}, 'Dépôt'), h('strong', {}, investigation.repository.name)]),
+          h('div', { class: 'inv-info-row' }, [h('span', {}, 'HEAD'), h('code', {}, investigation.head.slice(0, 10))]),
+          h('div', { class: 'inv-info-row', title: investigation.clonePath }, [h('span', {}, 'Clone'), h('strong', { class: 'inv-ellipsis' }, investigation.clonePath)]),
+          h('div', { class: 'inv-info-row' }, [h('span', {}, 'Correctif'), h('span', { class: 'inv-pill inv-pill-muted' }, 'Non appliqué')]),
+        ]),
+      ]),
+    ]),
+  ]);
+}
+
+function renderInvestigationSummary(investigation, workItemId) {
+  if (investigation.report) return renderInvestigationReport(investigation, workItemId);
   return h('div', { class: 'copilot-verification-summary investigation-summary' }, [
     h('h3', {}, 'Synthèse'),
     h('p', {}, investigation.summary),
@@ -2186,22 +2328,36 @@ function preparePullRequestReview(pr) {
   };
 }
 
+const CALENDAR_TASK_COLORS = 8;
+const TOAST_LIMIT = 3;
+const TOAST_DURATION_MS = 5000;
+
+// Notifications d'action affichées en bas à droite, sans déplacer la mise en page.
+function showToast(message, kind = 'success', extra = null) {
+  const region = document.getElementById('toast-region');
+  if (!region) return;
+  let toast;
+  const dismiss = () => toast.remove?.();
+  toast = h('div', { class: `toast toast-${kind}`, role: kind === 'error' ? 'alert' : 'status' }, [
+    h('span', { class: 'toast-icon', 'aria-hidden': 'true' }, kind === 'error' ? '!' : '✓'),
+    h('div', { class: 'toast-body' }, [h('span', { class: 'toast-text' }, message), ...(extra ? [extra] : [])]),
+    h('button', { type: 'button', class: 'toast-close', 'aria-label': 'Fermer la notification', onclick: dismiss }, '×'),
+  ]);
+  region.appendChild(toast);
+  const toasts = [...(region.children ?? [])].filter((child) => String(child.className ?? '').startsWith('toast '));
+  toasts.slice(0, Math.max(0, toasts.length - TOAST_LIMIT)).forEach((old) => old.remove?.());
+  if (kind !== 'error') window.setTimeout(dismiss, TOAST_DURATION_MS);
+}
+
 function renderPullRequestReviewCopy(pr) {
   const label = 'Copier la demande de revue';
-  const feedback = h('span', { class: 'pr-review-feedback muted', role: 'status' });
-  const manual = h('textarea', { rows: '5', readonly: 'true', 'aria-label': `Demande de revue pour la PR !${pr.id}` });
-  manual.hidden = true;
   const copy = h('button', {
-    type: 'button', 'aria-label': `${label} pour la PR !${pr.id}`, 'aria-busy': 'false',
+    type: 'button', class: 'pr-copy-button', title: label, 'aria-label': `${label} pour la PR !${pr.id}`, 'aria-busy': 'false',
     onclick: async () => {
       if (copy.disabled) return;
       copy.disabled = true;
-      copy.textContent = 'Copie…';
+      copy.textContent = '…';
       copy.setAttribute('aria-busy', 'true');
-      feedback.className = 'pr-review-feedback muted';
-      feedback.setAttribute('role', 'status');
-      feedback.textContent = 'Copie en cours…';
-      manual.hidden = true;
       let text = '';
       try {
         const message = preparePullRequestReview(pr);
@@ -2217,18 +2373,19 @@ function renderPullRequestReviewCopy(pr) {
           if (!navigator.clipboard?.writeText) throw new Error('Le presse-papiers n’est pas disponible dans ce navigateur.');
           await navigator.clipboard.writeText(text);
         }
-        copy.textContent = 'Copié';
-        feedback.textContent = rich
+        copy.textContent = '✓';
+        showToast(rich
           ? 'Message copié avec le lien. Complète le @ dans Teams.'
-          : 'Message copié en texte brut. Complète le @ dans Teams.';
+          : 'Message copié en texte brut. Complète le @ dans Teams.');
       } catch (error) {
-        copy.textContent = label;
-        feedback.className = 'pr-review-feedback error';
-        feedback.setAttribute('role', 'alert');
-        feedback.textContent = `Copie impossible : ${error.message}${text ? ' Sélectionne le message ci-dessous pour le copier manuellement.' : ''}`;
+        copy.textContent = '⧉';
+        let manual = null;
         if (text) {
+          manual = h('textarea', { rows: '5', readonly: 'true', 'aria-label': `Demande de revue pour la PR !${pr.id}` });
           manual.value = text;
-          manual.hidden = false;
+        }
+        showToast(`Copie impossible : ${error.message}${text ? ' Sélectionne le message ci-dessous pour le copier manuellement.' : ''}`, 'error', manual);
+        if (manual) {
           manual.focus();
           manual.select();
         }
@@ -2237,8 +2394,8 @@ function renderPullRequestReviewCopy(pr) {
         copy.setAttribute('aria-busy', 'false');
       }
     },
-  }, label);
-  return h('div', { class: 'pr-review-copy' }, [copy, feedback, manual]);
+  }, '⧉');
+  return h('div', { class: 'pr-review-copy' }, copy);
 }
 
 function renderRackRow(item, contextOnly = false, toggle = null, group = { item, children: [] }, showRepositories = false, isSubtask = false) {
@@ -2559,16 +2716,20 @@ function renderTimeCells(group, isSubtask = false) {
       const range = (value) => `${format(value.minimum)}${value.minimum === value.maximum ? '' : ` – ${format(value.maximum)}`} h`;
       const own = total.ownEstimate;
       const unavailable = isSubtask && !group.item.effort;
-      estimate.textContent = own ? range(own) : unavailable ? 'Indisponible' : estimateTracking?.loading ? 'Chargement…' : estimateTracking?.error ? 'Indisponible' : '—';
+      estimate.textContent = own ? range(own) : unavailable ? 'Indisponible' : estimateTracking?.loading ? 'Chargement…' : estimateTracking?.error ? 'Indisponible' : '';
       estimate.appendChild(h('small', {
         class: !own && !unavailable && !estimateTracking?.loading && !estimateTracking?.error ? 'estimate-missing' : '',
       }, own ? own.source === 'Copilot' ? 'Estimé par Copilot' : own.source === 'Azure DevOps' ? 'Original Estimate · Azure' : 'Estimation locale antérieure' : unavailable ? 'Heures Azure indisponibles' : estimateTracking?.loading || estimateTracking?.error ? '' : 'Non estimé'));
-      childrenEstimate.textContent = total.childrenEstimate ? range(total.childrenEstimate) : total.incomplete ? 'Indisponible' : '—';
-      childrenEstimate.appendChild(h('small', {}, total.childrenEstimate ? `Sous-tâches : ${total.childrenEstimate.source} · valeurs disponibles` : group.children.length ? total.incomplete ? 'Données Azure incomplètes' : 'Sous-tâches non estimées' : 'Sans sous-tâche'));
+      childrenEstimate.textContent = total.childrenEstimate ? range(total.childrenEstimate) : '';
+      if (total.childrenEstimate) {
+        if (total.childrenEstimate.source !== 'Azure DevOps' || total.incomplete) childrenEstimate.appendChild(h('small', {}, `${total.childrenEstimate.source}${total.incomplete ? ' · données incomplètes' : ''}`));
+      } else {
+        childrenEstimate.appendChild(h('small', {}, group.children.length ? total.incomplete ? 'Données Azure incomplètes' : 'Sous-tâches non estimées' : 'Sans sous-tâche'));
+      }
       remaining.textContent = total.hasRemaining ? `${format(total.remaining)} h` : total.incomplete ? 'Indisponible' : '—';
-      remaining.appendChild(h('small', {}, total.incomplete ? 'Remaining · données incomplètes' : group.children.length ? 'Remaining · total Azure' : 'Remaining · Azure'));
+      if (total.incomplete || (total.hasRemaining && group.children.length)) remaining.appendChild(h('small', {}, total.incomplete ? 'Données incomplètes' : 'Total sous-tâches'));
       spent.textContent = total.hasSpent ? `${format(total.spent)} h` : total.incomplete ? 'Indisponible' : '—';
-      spent.appendChild(h('small', {}, total.incomplete ? 'Completed · données incomplètes' : total.hasLocalSpent ? 'Completed Azure + temps local antérieur' : group.children.length ? 'Completed · total Azure' : 'Completed · Azure'));
+      if (total.incomplete || total.hasLocalSpent || (total.hasSpent && group.children.length)) spent.appendChild(h('small', {}, total.incomplete ? 'Données incomplètes' : total.hasLocalSpent ? 'Inclut du temps local antérieur' : 'Total sous-tâches'));
     } catch (problem) {
       estimate.textContent = 'Indisponible';
       childrenEstimate.textContent = 'Indisponible';
@@ -2653,8 +2814,12 @@ function isCachedDashboard(data) {
     && (pr.mergeStatus === undefined || pr.mergeStatus === null || typeof pr.mergeStatus === 'string')
     && (pr.isDraft === undefined || typeof pr.isDraft === 'boolean')
     && (pr.policyStatus === undefined || ['approved', 'pending', 'blocked'].includes(pr.policyStatus))
+    && (pr.policyBlockers === undefined || (Array.isArray(pr.policyBlockers) && pr.policyBlockers.every((blocker) => blocker
+      && ['approvals', 'requiredReviewers', 'comments', 'build', 'workItems', 'status', 'other'].includes(blocker.kind)
+      && ['blocked', 'pending'].includes(blocker.status))))
     && (pr.unresolvedThreadsAvailable === undefined || typeof pr.unresolvedThreadsAvailable === 'boolean')
-    && (pr.unresolvedThreadCount === undefined || (Number.isSafeInteger(pr.unresolvedThreadCount) && pr.unresolvedThreadCount >= 0))
+    && ['unresolvedThreadCount', 'myOpenThreadCount', 'approvalCount', 'requiredApprovals']
+      .every((field) => pr[field] === undefined || (Number.isSafeInteger(pr[field]) && pr[field] >= 0))
     && (pr.reviewerVotes === undefined || (pr.reviewerVotes && ['approved', 'suggestions', 'waitingForAuthor', 'rejected', 'noVote']
       .every((field) => Number.isSafeInteger(pr.reviewerVotes[field]) && pr.reviewerVotes[field] >= 0)))
     && (pr.checksAvailable === undefined || typeof pr.checksAvailable === 'boolean')
@@ -3070,18 +3235,14 @@ function renderOverview({ focus, refresh = true } = {}) {
     workColumn.appendChild(renderWorkItemsSection(groups, focus));
   }
   if (!focus || focus === 'pullrequests') {
-    const renderPrRow = (pr) => {
+    const renderPrRow = (pr, { review = false } = {}) => {
       const newComments = hasNewComments(pr);
       const titleLink = h('a', {
         class: 'pr-title-link', href: pr.url, target: '_blank', rel: 'noopener noreferrer',
         onclick: () => markPullRequestRead(pr),
         onauxclick: (event) => { if (event.button === 1) markPullRequestRead(pr); },
       }, pr.title);
-      const commentLabel = h(
-        'span',
-        { class: newComments ? 'c-when comment-count is-new' : 'c-when comment-count' },
-        pr.commentCount > 0 ? [icon('comment', { size: 12 }), ` ${pr.commentCount}`] : '',
-      );
+      const commentLabel = h('span', { class: 'pr-unread muted', role: 'status' }, newComments ? 'Nouveaux commentaires' : '');
       const currentVote = pr.reviewerVote;
       const voteLabel = currentVote === 10 ? 'Approuvée par toi'
         : currentVote === 5 ? 'Approuvée avec suggestions'
@@ -3089,13 +3250,6 @@ function renderOverview({ focus, refresh = true } = {}) {
             : currentVote === -10 ? 'Rejetée par toi'
               : pr.reviewRequested ? 'Avis demandé' : '';
       const voteCounts = pr.reviewerVotes;
-      const voteSummary = voteCounts ? [
-        voteCounts.approved ? `${voteCounts.approved} approbation${voteCounts.approved > 1 ? 's' : ''}` : '',
-        voteCounts.suggestions ? `${voteCounts.suggestions} avec suggestions` : '',
-        voteCounts.waitingForAuthor ? `${voteCounts.waitingForAuthor} en attente de l’auteur` : '',
-        voteCounts.rejected ? `${voteCounts.rejected} rejet${voteCounts.rejected > 1 ? 's' : ''}` : '',
-        voteCounts.noVote ? `${voteCounts.noVote} sans avis` : '',
-      ].filter(Boolean).join(' · ') : '';
       const unresolvedLabel = pr.unresolvedThreadsAvailable === true && Number.isSafeInteger(pr.unresolvedThreadCount) && pr.unresolvedThreadCount >= 0
         ? pr.unresolvedThreadCount
           ? `${pr.unresolvedThreadCount} discussion${pr.unresolvedThreadCount > 1 ? 's' : ''} à traiter`
@@ -3106,12 +3260,7 @@ function renderOverview({ focus, refresh = true } = {}) {
       const canceledChecks = (pr.checks ?? []).filter((check) => ['canceled', 'cancelled'].includes(check.state));
       const unknownChecks = (pr.checks ?? []).filter((check) => check.state === 'unknown');
       const observedChecks = (pr.checks ?? []).filter((check) => !['notApplicable', 'notSet', 'notFound', 'unknown'].includes(check.state));
-      const checkLabel = pr.checksAvailable === false ? { text: 'Vérifications indisponibles', className: 'unavailable' }
-        : failedChecks.length ? { text: `${failedChecks.length} vérification${failedChecks.length > 1 ? 's' : ''} en échec`, className: 'failed' }
-          : pendingChecks.length ? { text: `${pendingChecks.length} vérification${pendingChecks.length > 1 ? 's' : ''} en cours`, className: 'pending' }
-            : canceledChecks.length ? { text: `${canceledChecks.length} vérification${canceledChecks.length > 1 ? 's' : ''} annulée${canceledChecks.length > 1 ? 's' : ''}`, className: 'pending' }
-              : observedChecks.length && !unknownChecks.length ? { text: 'Vérifications réussies', className: 'passed' } : null;
-      const mergeLabel = pr.isDraft ? { text: 'Brouillon', className: 'pending' }
+      const mergeLabel = pr.isDraft ? { text: 'MR en brouillon', className: 'pending' }
         : pr.mergeStatus === 'conflicts' ? { text: 'Conflits', className: 'failed' }
           : pr.mergeStatus === 'rejected' || pr.mergeStatus === 'failure' ? { text: 'Fusion bloquée', className: 'failed' }
             : pr.policyStatus === 'blocked' ? { text: 'Politiques non satisfaites', className: 'failed' }
@@ -3120,77 +3269,129 @@ function renderOverview({ focus, refresh = true } = {}) {
                   : pr.policyStatus === 'approved' && pr.mergeStatus === 'succeeded'
                     ? { text: pr.isDraft === false ? 'Fusion possible · politiques satisfaites' : 'Politiques satisfaites · aucun conflit', className: 'passed' }
                     : { text: 'Fusion à vérifier', className: 'unavailable' };
-      const reviewSignals = [
-        ...(pr.reviewRequested && !pr.createdByMe ? [{ text: 'Révision demandée', className: 'pending' }] : []),
-        ...(voteLabel ? [{ text: voteLabel, className: 'review-vote' }] : []),
-        { text: voteCounts ? (voteSummary ? `Votes : ${voteSummary}` : 'Aucun avis') : 'Avis indisponibles', className: 'review-vote' },
-      ];
+      const approvals = Number.isSafeInteger(pr.approvalCount) ? pr.approvalCount
+        : voteCounts ? voteCounts.approved + voteCounts.suggestions : null;
+      const required = Number.isSafeInteger(pr.requiredApprovals) && pr.requiredApprovals > 0 ? pr.requiredApprovals : null;
+      const approvalText = approvals === null ? 'Approbations indisponibles'
+        : required !== null ? `${approvals}/${required} approbation${required > 1 ? 's' : ''}`
+          : `${approvals} approbation${approvals > 1 ? 's' : ''} · aucun minimum exigé`;
       const checkSignals = [
-        checkLabel,
+        ...(pr.checksAvailable !== true ? [{ text: 'Statuts indisponibles', className: 'unavailable' }] : []),
+        ...(failedChecks.length ? [{ text: `${failedChecks.length} vérification${failedChecks.length > 1 ? 's' : ''} en échec`, className: 'failed' }] : []),
+        ...(pendingChecks.length ? [{ text: `${pendingChecks.length} vérification${pendingChecks.length > 1 ? 's' : ''} en cours`, className: 'pending' }] : []),
+        ...(canceledChecks.length ? [{ text: `${canceledChecks.length} vérification${canceledChecks.length > 1 ? 's' : ''} annulée${canceledChecks.length > 1 ? 's' : ''}`, className: 'pending' }] : []),
         ...(unknownChecks.length ? [{ text: `${unknownChecks.length} vérification${unknownChecks.length > 1 ? 's' : ''} à l’état inconnu`, className: 'unavailable' }] : []),
-      ].filter(Boolean);
-      const signalElements = (signals) => signals.map((signal) => h('span', { class: signal.className }, signal.text));
+        ...(pr.checksAvailable === true && !observedChecks.length && !unknownChecks.length ? [{ text: 'Aucun statut publié', className: 'unavailable' }] : []),
+        ...(pr.checksAvailable === true && observedChecks.length && !failedChecks.length && !pendingChecks.length && !canceledChecks.length && !unknownChecks.length ? [{ text: 'Vérifications réussies', className: 'passed' }] : []),
+      ];
       const statusElement = (signal) => {
         const glyph = icon({ passed: 'check', failed: 'cross', pending: 'clock' }[signal.className] ?? 'info', { size: 18 });
         glyph.setAttribute('aria-hidden', 'true');
-        return h('span', {
-          class: `pr-status-icon ${signal.className}`,
-          role: 'img', 'aria-label': signal.text, title: signal.text, tabindex: '0',
-        }, glyph);
+        return h('span', { class: `pr-status-icon ${signal.className}`, role: 'img', 'aria-label': signal.text, title: signal.text, tabindex: '0' }, glyph);
       };
-      const pipelineLabels = {
-        succeeded: 'réussi', failed: 'en échec', pending: 'en cours',
-        canceled: 'annulé', partiallySucceeded: 'partiellement réussi', unknown: 'résultat inconnu',
-      };
-      const pipelineMeta = [
-        ...(pr.pipelinesAvailable !== true || !Array.isArray(pr.pipelines)
-          ? [h('span', {}, 'état indisponible')]
-          : pr.pipelines.length === 0 ? [h('span', {}, 'aucune exécution PR trouvée')]
-            : pr.pipelines.map((pipeline) => {
-              const freshness = pipeline.freshness === 'outdated' ? ' · autre révision'
-                : pipeline.freshness === 'unknown' ? ' · révision inconnue' : '';
-              const className = pipeline.freshness !== 'current' ? ''
-                : pipeline.status === 'succeeded' ? 'passed'
-                  : pipeline.status === 'failed' ? 'failed' : 'pending';
-              return h('a', { class: className, href: pipeline.url, target: '_blank', rel: 'noopener noreferrer' },
-                `${pipeline.name} : ${pipelineLabels[pipeline.status]}${freshness}`);
-            })),
+      const pipelineLabels = { succeeded: 'réussi', failed: 'en échec', pending: 'en cours', canceled: 'annulé', partiallySucceeded: 'partiellement réussi', unknown: 'résultat inconnu' };
+      const pipelineReasons = pr.pipelinesAvailable !== true || !Array.isArray(pr.pipelines) ? ['Pipelines indisponibles']
+        : pr.pipelines.length === 0 ? ['Aucune exécution PR trouvée']
+          : pr.pipelines.map((pipeline) => `${pipeline.name} : ${pipelineLabels[pipeline.status] ?? 'résultat inconnu'}${pipeline.freshness === 'outdated' ? ' · autre révision' : pipeline.freshness === 'unknown' ? ' · révision inconnue' : ''}`);
+      const pipelineFailed = (pr.pipelines ?? []).some((pipeline) => pipeline.freshness === 'current' && pipeline.status === 'failed');
+      const pipelinePending = (pr.pipelines ?? []).some((pipeline) => pipeline.freshness === 'current' && ['pending', 'canceled', 'partiallySucceeded'].includes(pipeline.status));
+      const pipelineUnknown = (pr.pipelines ?? []).some((pipeline) => pipeline.freshness === 'unknown' || (pipeline.freshness === 'current' && pipeline.status === 'unknown'));
+      const plural = (n, word) => `${n} ${word}${n > 1 ? 's' : ''}`;
+      const blockerOf = (kind) => (pr.policyBlockers ?? []).find((blocker) => blocker.kind === kind);
+      const openThreads = pr.unresolvedThreadsAvailable === true && Number.isSafeInteger(pr.unresolvedThreadCount) ? pr.unresolvedThreadCount : null;
+      const missingApprovals = approvals !== null && required !== null ? Math.max(required - approvals, 0) : null;
+      const buildBlocker = blockerOf('build');
+      const statusBlocker = blockerOf('status');
+      const mergeBlockers = [
+        ...(pr.mergeStatus === 'conflicts' ? [{ text: 'Conflits', className: 'failed' }] : []),
+        ...(pr.mergeStatus === 'rejected' || pr.mergeStatus === 'failure' ? [{ text: 'Fusion refusée par Azure', className: 'failed' }] : []),
+        ...(voteCounts?.rejected ? [{ text: 'Rejetée par un réviseur', className: 'failed' }] : []),
+        ...(failedChecks.length || pipelineFailed || buildBlocker?.status === 'blocked' ? [{ text: 'Build en échec', className: 'failed' }] : []),
+        ...(statusBlocker?.status === 'blocked' && !failedChecks.length ? [{ text: 'Statut requis en échec', className: 'failed' }] : []),
+        ...(pr.isDraft ? [{ text: 'MR en brouillon', className: 'pending' }] : []),
+        ...(missingApprovals ? [{ text: `Manque ${plural(missingApprovals, 'approbation')}`, className: 'pending' }]
+          : missingApprovals === null && blockerOf('approvals') ? [{ text: 'Approbations manquantes', className: 'pending' }] : []),
+        ...(blockerOf('requiredReviewers') ? [{ text: 'Réviseur obligatoire en attente', className: 'pending' }] : []),
+        ...(voteCounts?.waitingForAuthor ? [{ text: 'Changements demandés', className: 'pending' }] : []),
+        ...(openThreads && (blockerOf('comments') || pr.policyBlockers === undefined) ? [{ text: `${plural(openThreads, 'commentaire')} à résoudre`, className: 'pending' }]
+          : blockerOf('comments') ? [{ text: 'Commentaires à résoudre', className: 'pending' }] : []),
+        ...(blockerOf('workItems') ? [{ text: 'Élément de travail à lier', className: 'pending' }] : []),
+        ...(!failedChecks.length && !pipelineFailed && buildBlocker?.status !== 'blocked' && (pendingChecks.length || pipelinePending || buildBlocker?.status === 'pending') ? [{ text: 'Build en cours', className: 'pending' }] : []),
+        ...(statusBlocker?.status === 'pending' && !pendingChecks.length ? [{ text: 'Statut requis en attente', className: 'pending' }] : []),
+        ...(blockerOf('other') ? [{ text: 'Autre règle à satisfaire', className: 'pending' }] : []),
+        ...(pr.mergeStatus === 'queued' ? [{ text: 'Calcul de fusion en cours', className: 'pending' }] : []),
       ];
+      // Les anciennes réponses du serveur ne donnent que l’état agrégé des politiques.
+      if (!mergeBlockers.length && pr.policyStatus === 'blocked') mergeBlockers.push({ text: 'Règle bloquante non satisfaite', className: 'failed' });
+      if (!mergeBlockers.length && pr.policyStatus === 'pending') mergeBlockers.push({ text: 'Règles en évaluation', className: 'pending' });
+      const reasons = [mergeLabel.text, approvalText, ...checkSignals.map((signal) => signal.text), unresolvedLabel, ...pipelineReasons];
+      const combinedClass = mergeBlockers.some((blocker) => blocker.className === 'failed') ? 'failed'
+        : mergeBlockers.length ? 'pending'
+          : mergeLabel.className !== 'passed' || pr.isDraft !== false || approvals === null || pr.checksAvailable !== true || !observedChecks.length || unknownChecks.length || pipelineUnknown || pr.unresolvedThreadsAvailable !== true || !Number.isSafeInteger(pr.unresolvedThreadCount) || pr.unresolvedThreadCount < 0 || pr.pipelinesAvailable !== true ? 'unavailable' : 'passed';
+      const shownBlockers = mergeBlockers.slice(0, 2).map((blocker) => blocker.text);
+      const combinedText = mergeBlockers.length
+        ? `${shownBlockers.join(' · ')}${mergeBlockers.length > 2 ? ` · +${mergeBlockers.length - 2}` : ''}`
+        : combinedClass === 'passed' ? 'Fusion possible' : 'À vérifier';
+      const combinedStatus = {
+        text: mergeBlockers.length
+          ? `Fusion bloquée par : ${mergeBlockers.map((blocker) => blocker.text).join(' · ')}. Détails : ${reasons.join(' · ')}`
+          : `${combinedText} : ${reasons.join(' · ')}`,
+        className: combinedClass,
+      };
+      const commentsStatus = pr.unresolvedThreadsAvailable === true && Number.isSafeInteger(pr.unresolvedThreadCount) && pr.unresolvedThreadCount >= 0
+        ? pr.unresolvedThreadCount === 0 ? { text: 'Aucun commentaire à traiter', className: 'passed' }
+          : { text: `${pr.unresolvedThreadCount} à traiter`, className: 'pending' }
+        : { text: 'Commentaires indisponibles', className: 'unavailable' };
+      const myCommentsStatus = pr.unresolvedThreadsAvailable === true && Number.isSafeInteger(pr.myOpenThreadCount)
+        ? pr.myOpenThreadCount === 0 ? { text: 'Aucun de mes commentaires ouvert', className: 'passed' }
+          : { text: `${pr.myOpenThreadCount} ouvert${pr.myOpenThreadCount > 1 ? 's' : ''}`, className: 'pending' }
+        : { text: 'Mes commentaires indisponibles', className: 'unavailable' };
+      const myVoteStatus = currentVote === 10 || currentVote === 5 ? { text: voteLabel, className: 'passed' }
+        : currentVote === -5 ? { text: voteLabel, className: 'pending' }
+          : currentVote === -10 ? { text: voteLabel, className: 'failed' }
+            : { text: 'Pas encore voté', className: 'unavailable' };
+      const statusCell = (signal, visibleText) => h('div', { class: 'pr-review-meta pr-status-list' },
+        [statusElement(signal), ...(visibleText ? [h('span', { class: signal.className }, visibleText)] : [])]);
+      // Soit l’icône seule quand tout va bien, soit le texte coloré seul quand il reste une action.
+      const reviewCell = (signal, visibleText) => signal.className === 'passed' ? statusCell(signal, '')
+        : h('div', { class: 'pr-review-meta pr-status-list' },
+          h('span', { class: `pr-status-text ${signal.className}`, title: signal.text }, visibleText || signal.text));
       const row = strip({
         clipFlag: newComments ? 'new' : null,
         href: null,
         cells: [
           h('span', { class: 'c-id' }, `!${pr.id}`),
-          h('div', { class: 'c-title' }, [titleLink, renderPullRequestReviewCopy(pr)]),
+          h('div', { class: 'c-title' }, [titleLink, commentLabel]),
           h('span', { class: 'c-project', title: pr.repository }, pr.repository),
-          h('div', { class: 'pr-review-meta' }, signalElements(reviewSignals)),
-          h('div', { class: 'pr-review-meta' }, [
-            ...signalElements([{ text: unresolvedLabel, className: pr.unresolvedThreadsAvailable && pr.unresolvedThreadCount > 0 ? 'pending' : '' }]),
-            commentLabel,
+          ...(review ? [
+            reviewCell(myVoteStatus, myVoteStatus.text),
+            reviewCell(myCommentsStatus, myCommentsStatus.text),
+          ] : [
+            reviewCell(commentsStatus, commentsStatus.text),
           ]),
-          h('div', { class: 'pr-review-meta pr-status-list' }, [statusElement(mergeLabel)]),
-          h('div', { class: 'pr-review-meta pr-status-list' }, checkSignals.length ? checkSignals.map(statusElement) : [h('span', { title: 'Aucun statut de vérification exploitable' }, '—')]),
-          h('div', { class: 'pr-review-meta pr-pipelines' }, pipelineMeta),
+          reviewCell(combinedStatus, combinedText),
+          // Piste future : remplacer cette cellule par un menu « outils » circulaire quand d’autres actions PR s’ajouteront.
+          ...(review ? [] : [h('div', { class: 'c-actions' }, renderPullRequestReviewCopy(pr))]),
         ],
       });
       row.className = 'strip pr-review-row';
       notificationIndicators.push(() => {
         const unread = hasNewComments(pr);
         row.children[0].className = unread ? 'clip new' : 'clip';
-        commentLabel.className = unread ? 'c-when comment-count is-new' : 'c-when comment-count';
+        commentLabel.textContent = unread ? 'Nouveaux commentaires' : '';
       });
       return row;
     };
     const mine = d.pullRequests.filter((pr) => pr.createdByMe !== false);
     const assignedToMe = d.pullRequests.filter((pr) => pr.reviewRequested && pr.createdByMe === false);
     if (assignedToMe.length) {
-      const reviewRows = assignedToMe.map(renderPrRow);
-      const reviews = wrapRack('À réviser par moi', reviewRows);
+      const reviewRows = assignedToMe.map((pr) => renderPrRow(pr, { review: true }));
+      const reviews = wrapRack('À réviser par moi', reviewRows, ['Mon vote', 'Mes commentaires', 'Fusion']);
       reviews.className = 'pr-active pr-review-requests';
       prColumn.appendChild(reviews);
     }
-    const prRows = mine.map(renderPrRow);
-    const activePrs = wrapRack('Pull requests actives', prRows);
+    const prRows = mine.map((pr) => renderPrRow(pr));
+    const activePrs = wrapRack('Pull requests actives', prRows, ['Commentaires', 'Fusion', 'Actions']);
     activePrs.className = 'pr-active';
     (focus ? prColumn : workColumn).appendChild(activePrs);
     if (focus === 'pullrequests') prColumn.appendChild(renderPullRequestHistory());
@@ -3228,16 +3429,96 @@ function renderOverview({ focus, refresh = true } = {}) {
 
   content.appendChild(sections);
   if (!focus) {
-    const shortcuts = state.resolvedActions.filter((action) => ['bug', 'feature', 'task', 'review'].includes(action.id));
     const tools = h('div', { class: 'overview-tools' });
-    if (shortcuts.length) tools.appendChild(h('section', { class: 'quick-actions', 'aria-labelledby': 'quick-actions-heading' }, [
-      h('div', {}, [h('h2', { id: 'quick-actions-heading' }, 'Actions Copilot'), h('p', { class: 'muted' }, 'Prépare une action à partir de ton contexte de travail.')]),
-      h('div', { class: 'quick-actions-list' }, shortcuts.map((action) => h('button', {
-        type: 'button', onclick: () => selectAction(action.id),
-      }, action.label))),
-    ]));
+    const calendarSummary = h('div', { class: 'calendar-summary', role: 'status' }, 'Chargement du calendrier…');
+    const renderCalendarSummary = (calendar) => {
+      calendarSummary.innerHTML = '';
+      if (!calendar?.range?.currentWeek || !calendar?.range?.today || !Array.isArray(calendar.entries)) throw new Error('Réponse du calendrier invalide.');
+      const days = Array.from({ length: 5 }, (_, i) => calendarDate(calendar.range.currentWeek, i));
+      const perDay = days.map((date) => {
+        const dayEntries = calendar.entries.filter((entry) => entry.date === date);
+        const hours = dayEntries.reduce((sum, entry) => sum + (typeof entry.hours === 'number' && Number.isFinite(entry.hours) ? entry.hours : 0), 0);
+        return { date, count: dayEntries.length, hours, entries: dayEntries };
+      });
+      const taskKey = (entry) => entry.workItemId ? `wi-${entry.workItemId}` : `t-${String(entry.title ?? '').trim().toLowerCase()}`;
+      const tasks = new Map();
+      for (const day of perDay) {
+        for (const entry of day.entries) {
+          const key = taskKey(entry);
+          const hours = typeof entry.hours === 'number' && Number.isFinite(entry.hours) ? entry.hours : 0;
+          const task = tasks.get(key) ?? { key, title: entry.title || 'Sans titre', workItemId: entry.workItemId, hours: 0, color: tasks.size % CALENDAR_TASK_COLORS };
+          task.hours += hours;
+          tasks.set(key, task);
+        }
+      }
+      const totalHours = perDay.reduce((sum, day) => sum + day.hours, 0);
+      const totalEntries = perDay.reduce((sum, day) => sum + day.count, 0);
+      const scale = Math.max(1, ...perDay.map((day) => day.hours));
+      const formatHours = (value) => `${Number(value.toFixed(2)).toLocaleString('fr-CA')} h`;
+      calendarSummary.appendChild(h('p', { class: 'calendar-chart-total' }, totalEntries
+        ? `${formatHours(totalHours)} inscrites · ${totalEntries} ${totalEntries === 1 ? 'entrée' : 'entrées'}`
+        : 'Aucune entrée cette semaine.'));
+      const week = h('div', { class: 'calendar-week' });
+      calendarSummary.appendChild(week);
+      week.appendChild(h('div', { class: 'calendar-chart', role: 'list', 'aria-label': 'Heures inscrites par jour ouvrable' }, perDay.map((day) => {
+        const isToday = day.date === calendar.range.today;
+        const future = day.date > calendar.range.today;
+        const label = calendarLabel(day.date, { weekday: 'long', day: 'numeric' });
+        const bar = h('span', { class: 'calendar-chart-bar' }, day.entries
+          .filter((entry) => typeof entry.hours === 'number' && Number.isFinite(entry.hours) && entry.hours > 0)
+          .map((entry) => {
+            const task = tasks.get(taskKey(entry));
+            const block = h('span', { class: `calendar-chart-block task-color-${task.color}`, title: `${task.title} · ${formatHours(entry.hours)}` });
+            block.style.flexGrow = String(entry.hours);
+            return block;
+          }));
+        bar.style.height = `${day.hours ? Math.max(6, (day.hours / scale) * 100) : 0}%`;
+        return h('div', {
+          class: `calendar-chart-day${isToday ? ' is-today' : ''}${future ? ' is-future' : ''}`, role: 'listitem',
+          'aria-label': `${label}${isToday ? ', aujourd’hui' : ''} : ${day.count ? `${formatHours(day.hours)}, ${day.count} ${day.count === 1 ? 'entrée' : 'entrées'}` : 'aucune entrée'}`,
+        }, [
+          h('span', { class: 'calendar-chart-value', 'aria-hidden': 'true' }, day.hours ? formatHours(day.hours) : day.count ? `${day.count} ent.` : '—'),
+          h('span', { class: 'calendar-chart-track', 'aria-hidden': 'true' }, bar),
+          h('span', { class: 'calendar-chart-label', 'aria-hidden': 'true' }, calendarLabel(day.date, { weekday: 'short' }).replace('.', '')),
+        ]);
+      })));
+      const legendTasks = [...tasks.values()].filter((task) => task.hours > 0).sort((a, b) => b.hours - a.hours);
+      if (legendTasks.length) {
+        const shown = legendTasks.slice(0, 6);
+        const legendHours = legendTasks.reduce((sum, task) => sum + task.hours, 0);
+        week.appendChild(h('div', { class: 'calendar-week-tasks' }, [
+          h('h3', {}, 'Répartition par tâche'),
+          h('ul', { class: 'calendar-chart-legend', 'aria-label': 'Heures par tâche cette semaine' }, [
+          ...shown.map((task) => {
+            const tag = /^\[([^\]]{1,12})\]\s*/.exec(task.title);
+            let name = tag ? task.title.slice(tag[0].length) : task.title;
+            if (task.workItemId) name = name.replace(new RegExp(`^#?${task.workItemId}\\s*[-–:·]?\\s*`), '');
+            // Seul le segment avant le premier « - » espacé est gardé (ex. « Données Entreprise »), sans couper « M-Files ».
+            name = name.split(/\s+[-–—]\s+/)[0].replace(/\s+/g, ' ').trim() || task.title;
+            const fullTitle = task.workItemId ? `#${task.workItemId} ${task.title}` : task.title;
+            return h('li', { title: `${fullTitle} · ${formatHours(task.hours)}` }, [
+              h('span', { class: `calendar-chart-swatch task-color-${task.color}`, 'aria-hidden': 'true' }),
+              h('span', { class: 'calendar-chart-task' }, [
+                ...(task.workItemId ? [h('span', { class: 'calendar-chart-task-id' }, `#${task.workItemId}`)] : []),
+                ...(tag ? [h('span', { class: 'calendar-chart-task-tag' }, tag[1])] : []),
+                h('span', { class: 'calendar-chart-task-name' }, name),
+              ]),
+              h('span', { class: 'calendar-chart-task-hours' }, formatHours(task.hours)),
+              h('span', { class: 'calendar-chart-share', 'aria-hidden': 'true' },
+                h('span', { class: `task-color-${task.color}`, style: `width:${Math.round((task.hours / legendHours) * 100)}%` })),
+            ]);
+          }),
+          ...(legendTasks.length > shown.length ? [h('li', { class: 'muted' }, `+ ${legendTasks.length - shown.length} autre${legendTasks.length - shown.length > 1 ? 's' : ''}`)] : []),
+          ]),
+        ]));
+      }
+    };
+    api('/api/calendar?overview=1').then(renderCalendarSummary).catch((error) => {
+      calendarSummary.textContent = `Calendrier indisponible : ${error.message}. Ouvre le calendrier pour réessayer.`;
+      calendarSummary.className = 'calendar-summary error';
+    });
     tools.appendChild(h('section', { class: 'quick-actions today-action', 'aria-labelledby': 'today-action-heading' }, [
-      h('div', {}, [h('h2', { id: 'today-action-heading' }, 'Aujourd’hui'), h('p', { class: 'muted' }, 'Consulte ton calendrier et prépare tes heures.')]),
+      h('div', {}, [h('h2', { id: 'today-action-heading' }, 'Calendrier · cette semaine'), calendarSummary]),
       h('button', { type: 'button', onclick: () => navigate('calendar') }, 'Ouvrir le calendrier'),
     ]));
     prColumn.appendChild(tools);
@@ -3312,7 +3593,7 @@ async function refreshDeploymentIndicators() {
   }
 }
 
-function buildRackBody(rows, { dateLabel = '', projectLabel = 'Projet', showTimes = false, showDeployment = false, showState = true, showPrDetails = false } = {}) {
+function buildRackBody(rows, { dateLabel = '', projectLabel = 'Projet', showTimes = false, showDeployment = false, showState = true, showPrDetails = false, prColumns = ['Commentaires', 'Fusion'] } = {}) {
   const rack = h('div', showPrDetails ? { class: 'rack', role: 'region', 'aria-label': 'Tableau des pull requests', tabindex: '0' } : { class: 'rack' }, [
     h('div', { class: 'rack-head' }, [
       h('span', { class: 'c-id' }, 'ID'),
@@ -3321,30 +3602,41 @@ function buildRackBody(rows, { dateLabel = '', projectLabel = 'Projet', showTime
       ...(showTimes ? [h('span', { class: 'c-analyst', title: 'Créateur de l’élément dans Azure DevOps' }, 'Analyste (créateur)')] : []),
       ...(showTimes ? [h('span', { class: 'c-workload' }, 'Type de tâche')] : []),
       ...(showState ? [h('span', { class: 'c-state' }, 'État')] : []),
-      ...(showTimes ? [h('span', { class: 'c-time-estimate' }, 'Estimation'), h('span', { class: 'c-subtask-estimate' }, 'Estimé sous-tâches'), h('span', { class: 'c-remaining' }, 'Restant'), h('span', { class: 'c-spent' }, 'Complété')] : []),
-      ...(showPrDetails ? [
-        h('span', {}, 'Revue'),
-        h('span', {}, 'Discussions'),
-        h('span', {}, 'Fusion'),
-        h('span', {}, 'Vérifications'),
-        h('span', {}, 'Pipelines'),
-      ] : [h('span', { class: 'c-when' }, dateLabel)]),
+      ...(showTimes ? [h('span', { class: 'c-time-estimate' }, 'Estimation'), h('span', { class: 'c-subtask-estimate', title: 'Valeurs disponibles, Azure sauf indication contraire' }, 'Estimé sous-tâches'), h('span', { class: 'c-remaining' }, 'Restant (Azure)'), h('span', { class: 'c-spent' }, 'Complété (Azure)')] : []),
+      ...(showPrDetails ? prColumns.map((label) => h('span', {}, label)) : [h('span', { class: 'c-when' }, dateLabel)]),
       ...(showDeployment ? [h('span', { class: 'c-deployment' }, 'Déploiement')] : []),
     ]),
   ]);
+  let body = rack;
+  if (showPrDetails) {
+    const header = rack.children[0];
+    header.setAttribute('role', 'row');
+    for (const cell of header.children) cell.setAttribute('role', 'columnheader');
+    body = h('div', { role: 'table', 'aria-label': 'Pull requests' });
+    body.appendChild(header);
+    rack.appendChild(body);
+  }
   if (rows.length === 0) {
-    rack.appendChild(h('div', { class: 'empty' }, 'Rien ici pour le moment.'));
+    body.appendChild(h('div', { class: 'empty' }, 'Rien ici pour le moment.'));
   } else {
-    rows.forEach((row) => rack.appendChild(row));
+    rows.forEach((row) => {
+      if (showPrDetails) {
+        row.setAttribute('role', 'row');
+        row.children[0].setAttribute('aria-hidden', 'true');
+        row.children[1].setAttribute('role', 'presentation');
+        for (const cell of row.children[1].children) cell.setAttribute('role', 'cell');
+      }
+      body.appendChild(row);
+    });
   }
   return rack;
 }
 
-function wrapRack(title, rows) {
+function wrapRack(title, rows, prColumns) {
   const wrap = h('div', {});
   wrap.appendChild(h('h2', {}, title));
   wrap.appendChild(h('p', { class: 'pr-scroll-hint muted' }, 'Défile horizontalement pour voir les autres colonnes.'));
-  wrap.appendChild(buildRackBody(rows, { projectLabel: 'Dépôt', showState: false, showPrDetails: true }));
+  wrap.appendChild(buildRackBody(rows, { projectLabel: 'Dépôt', showState: false, showPrDetails: true, ...(prColumns ? { prColumns } : {}) }));
   return wrap;
 }
 
@@ -3525,10 +3817,14 @@ function refreshRepositoryAssociations(retry = false) {
   const key = JSON.stringify([state.azureConnectionRevision, dashboard.accountKey, state.azureLoadedAt,
     scope.map(({ id, title, state, changedDate }) => ({ id, title, state, changedDate }))]);
   if (!repositoryTracking || repositoryTracking.key !== key) {
+    // Les dépôts déjà trouvés restent affichés jusqu'à la réponse suivante (même compte, même connexion).
+    const previous = repositoryTracking;
+    const kept = previous?.data && previous.revision === state.azureConnectionRevision
+      && previous.generation === azureGeneration && previous.account === dashboard.accountKey ? previous.data : null;
     clearRepositoryTracking();
     repositoryTracking = {
-      key, scope: new Set(scope.map(({ id }) => id)), revision: state.azureConnectionRevision,
-      generation: azureGeneration, data: null, error: null, request: null, timer: null, started: false,
+      key, scope: new Set(scope.map(({ id }) => id)), revision: state.azureConnectionRevision, account: dashboard.accountKey,
+      generation: azureGeneration, data: kept, error: null, request: null, timer: null, started: false,
     };
   }
   const tracking = repositoryTracking;
@@ -4139,164 +4435,6 @@ function renderCopilotConnection() {
     card, load, verify: () => request('verify'),
     dispose: () => { disposed = true; stopPolling(); },
   };
-}
-
-// ---------- copilot actions ----------
-
-async function selectAction(id) {
-  state.selectedActionId = id;
-  state.formValues = {};
-  const action = findSelectedAction();
-  if (!action) return renderOverview({});
-  if (action.fields.length === 0) {
-    await showPreview();
-  } else {
-    renderForm(action);
-  }
-}
-
-function renderForm(action) {
-  const content = h('div', {});
-  content.appendChild(h('div', { class: 'page-header' }, [h('div', {}, [h('h1', {}, action.label), h('div', { class: 'sub' }, action.description)])]));
-
-  const form = h('form', { class: 'action-form' });
-  const inputs = {};
-
-  for (const field of action.fields) {
-    const control = field.multiline ? h('textarea', { name: field.name, rows: '6' }) : h('input', { type: 'text', name: field.name });
-    inputs[field.name] = control;
-    form.appendChild(h('label', {}, [field.label + (field.required ? ' *' : ''), control]));
-  }
-
-  const error = h('p', { class: 'error' });
-  error.style.display = 'none';
-  form.appendChild(error);
-
-  const row = h('div', { class: 'row' });
-  row.appendChild(h('button', { type: 'submit', class: 'primary' }, "Voir l'aperçu"));
-  row.appendChild(h('button', { type: 'button', onclick: () => renderOverview({}) }, 'Retour'));
-  form.appendChild(row);
-
-  form.addEventListener('submit', async (event) => {
-    event.preventDefault();
-    const missing = action.fields.find((f) => f.required && !inputs[f.name].value.trim());
-    if (missing) {
-      error.textContent = `${missing.label} est obligatoire.`;
-      error.style.display = 'block';
-      return;
-    }
-    state.formValues = {};
-    for (const field of action.fields) {
-      state.formValues[field.name] = inputs[field.name].value;
-    }
-    await showPreview();
-  });
-
-  content.appendChild(form);
-  renderShell(`action:${action.id}`, content);
-}
-
-async function showPreview() {
-  const action = findSelectedAction();
-  let data;
-  try {
-    data = await api(`/api/actions/${action.id}/preview`, { method: 'POST', body: state.formValues });
-  } catch (err) {
-    alert(err.message);
-    return;
-  }
-  renderPreview(action, data.command);
-}
-
-function renderPreview(action, command) {
-  const content = h('div', {});
-  content.appendChild(h('div', { class: 'page-header' }, h('h1', {}, `Aperçu — ${action.label}`)));
-
-  const card = h('div', { class: 'card' });
-  card.appendChild(h('p', {}, ['agent : ', h('strong', {}, action.agent)]));
-  card.appendChild(h('p', {}, `outils autorisés : ${action.effectiveAllowTools.join(', ')}`));
-  if (action.effectiveDenyTools.length > 0) {
-    card.appendChild(h('p', {}, `outils refusés : ${action.effectiveDenyTools.join(', ')}`));
-  }
-  card.appendChild(h('p', { class: 'muted' }, 'commande exacte :'));
-  const pre = h('pre', { class: 'command' });
-  pre.textContent = command.displayCommand;
-  card.appendChild(pre);
-
-  const row = h('div', { class: 'row' });
-  row.appendChild(h('button', { class: 'primary', onclick: () => startLocal(action) }, 'Lancer ici'));
-  row.appendChild(h('button', { onclick: () => (action.fields.length > 0 ? renderForm(action) : renderOverview({})) }, 'Annuler'));
-  card.appendChild(row);
-
-  content.appendChild(card);
-  renderShell(`action:${action.id}`, content);
-}
-
-async function startLocal(action) {
-  let data;
-  try {
-    data = await api(`/api/actions/${action.id}/start-local`, { method: 'POST', body: state.formValues });
-  } catch (err) {
-    alert(err.message);
-    return;
-  }
-  renderTerminal(data.sessionId, data.displayCommand);
-}
-
-function renderTerminal(sessionId, displayCommand) {
-  const content = h('div', { class: 'screen-terminal' });
-  content.appendChild(h('div', { class: 'page-header' }, h('h1', {}, 'Session Copilot')));
-  const pre = h('pre', { class: 'command' });
-  pre.textContent = displayCommand;
-  content.appendChild(pre);
-  const status = h('p', { class: 'muted' }, 'session en cours…');
-  content.appendChild(status);
-  const termEl = h('div', { class: 'terminal' });
-  content.appendChild(termEl);
-
-  const backBtn = h('button', { disabled: 'true', onclick: () => renderOverview({}) }, "Retour à l'accueil");
-  content.appendChild(h('div', { class: 'row' }, backBtn));
-
-  renderShell('overview', content);
-
-  const term = new Terminal({ convertEol: true, cursorBlink: true });
-  const fitAddon = new FitAddon();
-  term.loadAddon(fitAddon);
-  term.open(termEl);
-  fitAddon.fit();
-
-  const protocol = location.protocol === 'https:' ? 'wss' : 'ws';
-  const ws = new WebSocket(`${protocol}://${location.host}/pty?session=${encodeURIComponent(sessionId)}`);
-
-  ws.addEventListener('open', () => {
-    ws.send(JSON.stringify({ type: 'resize', cols: term.cols, rows: term.rows }));
-  });
-
-  ws.addEventListener('message', (event) => {
-    const message = JSON.parse(event.data);
-    if (message.type === 'data') {
-      term.write(message.data);
-    } else if (message.type === 'exit') {
-      status.textContent = `Terminé (code ${message.exitCode})`;
-      backBtn.removeAttribute('disabled');
-    }
-  });
-
-  ws.addEventListener('close', () => {
-    backBtn.removeAttribute('disabled');
-  });
-  term.onData((data) => {
-    if (ws.readyState === WebSocket.OPEN) {
-      ws.send(JSON.stringify({ type: 'input', data }));
-    }
-  });
-
-  window.addEventListener('resize', () => {
-    fitAddon.fit();
-    if (ws.readyState === WebSocket.OPEN) {
-      ws.send(JSON.stringify({ type: 'resize', cols: term.cols, rows: term.rows }));
-    }
-  });
 }
 
 // ---------- boot ----------

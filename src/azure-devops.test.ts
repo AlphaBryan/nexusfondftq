@@ -454,7 +454,7 @@ describe('Azure DevOps dashboard', () => {
         }
         return json({ value: [
           { status: 'rejected', configuration: { isBlocking: false } },
-          { status: id === 2 ? 'rejected' : id === 3 ? 'queued' : 'approved', configuration: { isBlocking: true } },
+          { status: id === 2 ? 'rejected' : id === 3 ? 'queued' : 'approved', configuration: { isBlocking: true, ...(id === 2 ? { type: { id: 'C6A1889D-B943-4856-B76F-9E46BB6B0DF2' } } : {}) } },
         ] });
       }
       throw new Error(`Unexpected request: ${path}`);
@@ -462,10 +462,49 @@ describe('Azure DevOps dashboard', () => {
 
     const result = await getAzureDashboard(async () => 'Bearer test', fetchMock);
     expect(result.pullRequests.map((pr) => pr.policyStatus)).toEqual(['approved', 'blocked', 'pending', undefined, 'blocked']);
+    expect(result.pullRequests.map((pr) => pr.policyBlockers)).toEqual([
+      [], [{ kind: 'comments', status: 'blocked' }], [{ kind: 'other', status: 'pending' }], undefined, [{ kind: 'other', status: 'blocked' }],
+    ]);
     expect(result.pullRequests[0]).toMatchObject({ commentCount: 7, unresolvedThreadsAvailable: true, unresolvedThreadCount: 2, isDraft: false });
     expect(result.pullRequests[1]?.unresolvedThreadsAvailable).toBe(false);
     expect(result.pullRequests[1]?.unresolvedThreadCount).toBeUndefined();
     expect(result.errors).toContainEqual({ project: 'Projet', section: 'Politiques PR', message: '!4 : Azure DevOps : erreur HTTP 403' });
+  });
+
+  it('expose les approbations exigées par la politique de réviseurs et mes discussions ouvertes', async () => {
+    const reviewersPolicy = (minimumApproverCount: number, creatorVoteCounts: boolean, extra: object = {}) => ({
+      status: 'running',
+      configuration: { isBlocking: true, type: { id: 'FA4E907D-C16B-4A4C-9DFA-4906E5D171DD' }, settings: { minimumApproverCount, creatorVoteCounts }, ...extra },
+    });
+    const fetchMock: typeof fetch = async (input) => {
+      const url = new URL(String(input));
+      const path = url.pathname;
+      if (path.endsWith('/connectionData')) return json({ authenticatedUser: { id: userId } });
+      if (path.endsWith('/projects')) return json({ value: [{ id: 'p', name: 'Projet' }] });
+      if (path.endsWith('/wiql')) return json({ workItems: [] });
+      if (path.endsWith('/pullrequests')) return json({ value: url.searchParams.has('searchCriteria.creatorId') ? [] : [1, 2].map((id) => ({
+        pullRequestId: id, title: `PR ${id}`, repository: { id: 'repo', name: 'Repo' }, createdBy: { id: 'author' },
+        reviewers: [{ id: 'author', vote: 10 }, { id: 'r1', vote: 5 }, { id: 'r2', vote: -5 }, { id: userId, vote: 0 }],
+      })) });
+      if (path.endsWith('/statuses') || path.endsWith('/build/builds')) return json({ value: [] });
+      if (path.endsWith('/threads')) return json({ value: [
+        { id: 1, status: 'active', comments: [{ id: 1, commentType: 'text', author: { id: userId.toUpperCase() } }, { id: 2, commentType: 'text', author: { id: 'author' } }] },
+        { id: 2, status: 'fixed', comments: [{ id: 1, commentType: 'text', author: { id: userId } }] },
+        { id: 3, status: 'active', comments: [{ id: 1, commentType: 'text', author: { id: 'r1' } }, { id: 2, commentType: 'text', author: { id: userId } }] },
+      ] });
+      if (path.endsWith('/policy/evaluations')) {
+        const id = Number(url.searchParams.get('artifactId')?.split('/').at(-1));
+        return json({ value: id === 1
+          ? [reviewersPolicy(2, false), reviewersPolicy(4, true, { isEnabled: false }), reviewersPolicy(3, true, { isBlocking: false })]
+          : [{ status: 'approved', configuration: { isBlocking: true, type: { id: 'other' } } }] });
+      }
+      throw new Error(`Unexpected request: ${path}`);
+    };
+
+    const result = await getAzureDashboard(async () => 'Bearer test', fetchMock);
+    expect(result.pullRequests[0]).toMatchObject({ approvalCount: 1, requiredApprovals: 2, myOpenThreadCount: 1, unresolvedThreadCount: 2 });
+    expect(result.pullRequests[1]).toMatchObject({ approvalCount: 2, myOpenThreadCount: 1 });
+    expect(result.pullRequests[1]?.requiredApprovals).toBeUndefined();
   });
 
   it('charge la dernière exécution de chaque pipeline PR, ses révisions et les erreurs partielles', async () => {

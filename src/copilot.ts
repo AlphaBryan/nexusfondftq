@@ -13,7 +13,7 @@ import { REPOSITORY_RESPONSE_SCHEMA, type Repository } from './repository-associ
 import { ESTIMATE_RESPONSE_SCHEMA, CopilotEstimateResponseError, parseCopilotEstimate, type CopilotEstimate } from './copilot-estimate.js';
 import { REVIEW_RESPONSE_SCHEMA, CopilotReviewResponseError, parseCopilotReview, type CopilotReview } from './copilot-review.js';
 import { DEPLOYMENT_RESPONSE_SCHEMA, VERIFICATION_RESPONSE_SCHEMA, DeploymentVerificationResponseError, parseCopilotVerification, parseDeploymentVerification, type CopilotVerification, type DeploymentVerdict } from './copilot-verification.js';
-import { INVESTIGATION_RESPONSE_SCHEMA, InvestigationResponseError, investigationMarkdown, parseInvestigation, withoutObservation, type CopilotInvestigation, type InvestigationResult } from './copilot-investigation.js';
+import { INVESTIGATION_RESPONSE_SCHEMA, InvestigationResponseError, investigationMarkdown, investigationReport, parseInvestigation, withoutObservation, type CopilotInvestigation, type InvestigationResult } from './copilot-investigation.js';
 import { evaluateInvestigationPermission } from './investigation-guard.js';
 import type { compareWorkflowTool } from './bug-investigation.js';
 import { workloadSkill } from './workload-skills.js';
@@ -211,6 +211,15 @@ const cachedJobSchema = z.object({
     summary: z.string(), causeCount: z.number().int().nonnegative(), confirmedCount: z.number().int().nonnegative(),
     failureCount: z.number().int().nonnegative(), repository: z.object({ name: z.string(), project: z.string() }).strict(),
     clonePath: z.string(), head: z.string(), detailsHtml: z.string(),
+    report: z.object({
+      context: z.string(),
+      failures: z.array(z.object({ action: z.string(), count: z.number().int().nonnegative(), error: z.string() }).strict()),
+      causes: z.array(z.object({
+        title: z.string(), status: z.enum(['confirmed', 'hypothesis']), bugEvidence: z.string(),
+        codeEvidence: z.string(), azureEvidence: z.string(), fix: z.string(),
+      }).strict()),
+      decisions: z.array(z.string()), unverified: z.array(z.string()), nextSteps: z.array(z.string()), limitations: z.string(),
+    }).strict().optional(),
   }).strict().optional(),
 }).strict();
 
@@ -891,7 +900,7 @@ export class CopilotService {
             ? { connected: true, account: setup.azure.account, subscriptionId: setup.azure.subscriptionId, subscriptionName: setup.azure.subscriptionName, note: 'Session Azure CLI du hub déjà active : n’exécute jamais az login ni az account set. Passe --subscription explicitement ; liste les autres abonnements visibles avec az account list --all.' }
             : { connected: false, reason: setup.azure.reason },
           shell: process.platform === 'win32' ? 'powershell' : 'bash',
-        })}\n\nSuis l’ordre des preuves : ticket et captures, puis code et historique Git, puis exécutions Azure. Cite les preuves et indique explicitement ce qui n’a pas pu être vérifié.`
+        })}\n\nSuis l’ordre des preuves : ticket et captures, puis code et historique Git, puis exécutions Azure. Cite les preuves et indique explicitement ce qui n’a pas pu être vérifié.\n\nLe rapport est lu d’un coup d’œil dans une interface en cartes : sois bref et factuel. summary : 2 phrases au plus. Titre de cause : 10 mots au plus. Chaque preuve et correctif : 2 phrases au plus. decisions : 3 au plus ; nextSteps : 4 au plus, chacun commençant par un verbe ; unverified : 5 éléments courts au plus. Ne répète pas une même information dans plusieurs champs.`
         : isDeployment
         ? `Vérifie le déploiement en appliquant le skill ${skillName}. Sujet et environnement sélectionnés : ${JSON.stringify(deployment, (key, value: unknown) => key === 'accountKey' ? undefined : value)}. Contexte documentaire JSON :\n${context}\n\nMoyens fournis par le hub :\n${verificationBrief(analysis, setup, deployment?.subject, deployment)}\n\nIdentifie les preuves de la modification, du build, de l'artefact, du CD et si possible de l'exécution effective. N'invente aucune preuve.`
         :
@@ -1014,6 +1023,7 @@ export class CopilotService {
           failureCount: result.failures.length, repository: investigation.repository,
           clonePath: investigation.clonePath, head: investigation.head,
           detailsHtml: await marked.parse(report.details + noToolWarning),
+          report: investigationReport(result, redact),
         };
         job.output = `## Synthèse\n\n${report.summary}\n\n${report.details}${noToolWarning}`;
       } else {

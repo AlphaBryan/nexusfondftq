@@ -1046,8 +1046,14 @@ describe('Copilot', () => {
       const job = service.get(42, 'investigation')!;
       expect(job).toMatchObject({
         status: 'completed',
-        investigation: { causeCount: 1, confirmedCount: 1, failureCount: 1, clonePath, repository: { name: 'la-demo' } },
+        investigation: { causeCount: 1, confirmedCount: 1, failureCount: 1, clonePath, repository: { name: 'la-demo' },
+          report: {
+            causes: [{ title: 'subscriptionName codé en dur', status: 'confirmed', fix: '@parameters(\'Asb.SubscriptionName\')' }],
+            failures: [{ action: 'Init_variables', count: 3 }], nextSteps: ['Tester avec send-logic-app-test-message, avec consentement.'],
+            unverified: ['Entrées sécurisées.'],
+          } },
       });
+      expect(sdk.session.sendAndWait.mock.calls[0]![0].prompt).toContain('sois bref');
       expect(job.output).toContain('cannot be initialized \\| Integer');
       expect(job.output).toContain('Correctif proposé (non appliqué)');
       expect(existsSync(evidenceDirectory)).toBe(false);
