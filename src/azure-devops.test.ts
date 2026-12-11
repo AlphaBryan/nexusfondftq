@@ -138,9 +138,10 @@ describe('Azure DevOps dashboard', () => {
         return json({ workItems: url.pathname.startsWith('/p1/') ? Array.from({ length: 201 }, (_, i) => ({ id: i + 1 })) : [] });
       }
       if (url.pathname.endsWith('/workitemsbatch')) {
-        const body = JSON.parse(String(init?.body)) as { ids: number[]; errorPolicy: string };
+        const body = JSON.parse(String(init?.body)) as { ids: number[]; fields: string[]; errorPolicy: string };
         batchSizes.push(body.ids.length);
         expect(body.errorPolicy).toBe('Fail');
+        expect(body.fields).toContain('System.CreatedBy');
         return json({ value: body.ids.map((id) => ({
           id,
           fields: {
@@ -148,6 +149,8 @@ describe('Azure DevOps dashboard', () => {
             'System.State': 'Active',
             'System.WorkItemType': 'Task',
             'System.ChangedDate': '2026-11-20T00:00:00Z',
+            ...(id === 1 ? { 'System.CreatedBy': { displayName: '  Camille Exemple  ' } }
+              : id === 2 ? { 'System.CreatedBy': null } : {}),
           },
         })) });
       }
@@ -168,6 +171,8 @@ describe('Azure DevOps dashboard', () => {
         });
       }
       if (url.pathname.endsWith('/statuses')) return json({ value: [] });
+      if (url.pathname.endsWith('/policy/evaluations')) return json({ value: [] });
+      if (url.pathname.endsWith('/build/builds')) return json({ value: [] });
       throw new Error(`Unexpected request: ${url.pathname}`);
     };
 
@@ -178,6 +183,9 @@ describe('Azure DevOps dashboard', () => {
     expect(result.errors).toEqual([]);
     expect(result.workItems[0]?.url).toBe('https://fstq.visualstudio.com/p1/_workitems/edit/1');
     expect(result.workItems[0]?.changedDate).toBe('2026-11-20T00:00:00Z');
+    expect(result.workItems[0]?.createdBy).toBe('Camille Exemple');
+    expect(result.workItems[1]?.createdBy).toBeUndefined();
+    expect(result.workItems[2]?.createdBy).toBeUndefined();
     expect(result.pullRequests[0]?.url).toBe('https://fstq.visualstudio.com/p1/_git/repo/pullrequest/1');
     expect(result.pullRequests[0]?.commentCount).toBe(2);
     expect(result.pullRequests[0]?.commentIds).toEqual(['1:1', '2:1']);
@@ -214,13 +222,15 @@ describe('Azure DevOps dashboard', () => {
           { id: 3, fields: fields('Story', 'User Story', 99) },
           { id: 4, fields: fields('Parent inaccessible', 'Task', 11) },
         ] });
-        return json({ value: [{ id: 10, fields: { ...fields('Parent', 'User Story'), 'System.TeamProject': 'Autre projet' } }] });
+        return json({ value: [{ id: 10, fields: { ...fields('Parent', 'User Story'), 'System.TeamProject': 'Autre projet',
+          'System.CreatedBy': { displayName: 'Analyste parent' } } }] });
       }
       throw new Error(`Unexpected request: ${path}`);
     };
 
     const result = await getAzureDashboard(async () => 'Bearer test-token', fetchMock);
     expect(calls[0]?.fields).toContain('System.Parent');
+    expect(calls[1]?.fields).toContain('System.CreatedBy');
     expect(calls[1]?.ids).toEqual([10, 11]);
     expect(calls[1]?.errorPolicy).toBe('Omit');
     expect(result.workItems).toHaveLength(4);
@@ -231,6 +241,7 @@ describe('Azure DevOps dashboard', () => {
     expect(result.contextParents[0]).toMatchObject({
       id: 10,
       project: 'Autre projet',
+      createdBy: 'Analyste parent',
       url: 'https://fstq.visualstudio.com/Autre%20projet/_workitems/edit/10',
     });
     expect(result.errors).toEqual([{ project: 'Projet 1', section: 'Parents des tâches', message: 'Parents inaccessibles ou incomplets : 11' }]);
@@ -313,6 +324,8 @@ describe('Azure DevOps dashboard', () => {
       }
       if (path.includes('/threads')) return new Response(null, { status: 500 });
       if (path.endsWith('/statuses')) return json({ value: [] });
+      if (path.endsWith('/policy/evaluations')) return json({ value: [] });
+      if (path.endsWith('/build/builds')) return json({ value: [] });
       throw new Error(`Unexpected request: ${path}`);
     };
 
@@ -331,6 +344,8 @@ describe('Azure DevOps dashboard', () => {
       if (path.endsWith('/wiql')) return new Response(null, { status: 403 });
       if (path.endsWith('/threads')) return json({ value: [] });
       if (path.endsWith('/statuses')) return json({ value: [] });
+      if (path.endsWith('/policy/evaluations')) return json({ value: [] });
+      if (path.endsWith('/build/builds')) return json({ value: [] });
       if (path.endsWith('/pullrequests')) return json({ value: [
         { pullRequestId: 7, title: 'PR', repository: { id: 'repo', name: 'Repo' } },
       ] });
@@ -361,13 +376,21 @@ describe('Azure DevOps dashboard', () => {
         }] });
       }
       if (url.pathname.endsWith('/threads')) return json({ value: [
-        { id: 8, isResolved: false, comments: [{ id: 1, commentType: 'text' }] },
+        { id: 8, status: 'active', comments: [{ id: 1, commentType: 'text' }] },
       ] });
       if (url.pathname.endsWith('/statuses')) return json({ value: [
         { id: 1, state: 'failed', context: { name: 'Build CI' }, iterationId: 1, updatedDate: '2026-12-01T10:00:00Z' },
         { id: 3, state: 'succeeded', context: { name: 'Build CI' }, iterationId: 2, updatedDate: '2026-12-01T11:00:00Z' },
         { state: 'pending', context: { name: 'Analyse qualité' } },
+        { id: 4, state: 'succeeded', context: { name: 'Sécurité' }, iterationId: 1 },
+        { id: 5, context: { name: 'Sécurité' }, iterationId: 2 },
+        { id: 6, state: null, context: { name: 'Vérification externe' } },
       ] });
+      if (url.pathname.endsWith('/policy/evaluations')) {
+        expect(url.searchParams.get('artifactId')).toBe('vstfs:///CodeReview/CodeReviewId/p/88');
+        return json({ value: [{ status: 'running', configuration: { isBlocking: true } }] });
+      }
+      if (url.pathname.endsWith('/build/builds')) return json({ value: [] });
       throw new Error(`Unexpected request: ${url.pathname}`);
     };
 
@@ -383,13 +406,125 @@ describe('Azure DevOps dashboard', () => {
       unresolvedThreadsAvailable: true,
       unresolvedThreadCount: 1,
       mergeStatus: 'queued',
+      policyStatus: 'pending',
       checksAvailable: true,
       checks: [
         { name: 'Build CI', state: 'succeeded' },
         { name: 'Analyse qualité', state: 'pending' },
+        { name: 'Sécurité', state: 'unknown' },
+        { name: 'Vérification externe', state: 'unknown' },
       ],
     }]);
     expect(result.errors).toEqual([]);
+  });
+
+  it('compte les discussions Azure actives et évalue les politiques obligatoires sans masquer les erreurs', async () => {
+    const fetchMock: typeof fetch = async (input) => {
+      const url = new URL(String(input));
+      const path = url.pathname;
+      if (path.endsWith('/connectionData')) return json({ authenticatedUser: { id: userId } });
+      if (path.endsWith('/projects')) return json({ value: [{ id: 'p', name: 'Projet' }] });
+      if (path.endsWith('/wiql')) return json({ workItems: [] });
+      if (path.endsWith('/pullrequests')) return json({ value: url.searchParams.has('searchCriteria.creatorId')
+        ? Array.from({ length: 5 }, (_, i) => ({
+          pullRequestId: i + 1, title: `PR ${i + 1}`, repository: { id: 'repo', name: 'Repo' },
+          mergeStatus: 'succeeded', isDraft: false,
+        })) : [] });
+      if (path.endsWith('/statuses')) return json({ value: [] });
+      if (path.endsWith('/build/builds')) return json({ value: [] });
+      if (path.endsWith('/threads')) {
+        const id = Number(path.split('/').at(-2));
+        if (id === 2) return json({ value: [{ status: 'unknown', comments: [{ id: 1, commentType: 'text' }] }] });
+        return json({ value: [
+          { id: 1, status: 'active', comments: [{ id: 1, commentType: 'text' }, { id: 2, commentType: 'text' }] },
+          { id: 2, status: 'pending', comments: [{ id: 1, commentType: 'text' }] },
+          ...['fixed', 'wontFix', 'closed', 'byDesign'].map((status, i) => ({ id: i + 3, status, comments: [{ id: 1, commentType: 'text' }] })),
+          { status: 'active', comments: [{ commentType: 'system' }] },
+          { status: 'active', isDeleted: true, comments: [{ commentType: 'text' }] },
+          { status: 'active', comments: [{ commentType: 'text', isDeleted: true }] },
+        ] });
+      }
+      if (path.endsWith('/policy/evaluations')) {
+        const id = Number(url.searchParams.get('artifactId')?.split('/').at(-1));
+        if (id === 4) return new Response(null, { status: 403 });
+        if (id === 5) {
+          return json({ value: url.searchParams.get('$skip') === '0'
+            ? Array.from({ length: 100 }, () => ({ status: 'approved', configuration: { isBlocking: true } }))
+            : [{ status: 'rejected', configuration: { isBlocking: true } }] });
+        }
+        return json({ value: [
+          { status: 'rejected', configuration: { isBlocking: false } },
+          { status: id === 2 ? 'rejected' : id === 3 ? 'queued' : 'approved', configuration: { isBlocking: true } },
+        ] });
+      }
+      throw new Error(`Unexpected request: ${path}`);
+    };
+
+    const result = await getAzureDashboard(async () => 'Bearer test', fetchMock);
+    expect(result.pullRequests.map((pr) => pr.policyStatus)).toEqual(['approved', 'blocked', 'pending', undefined, 'blocked']);
+    expect(result.pullRequests[0]).toMatchObject({ commentCount: 7, unresolvedThreadsAvailable: true, unresolvedThreadCount: 2, isDraft: false });
+    expect(result.pullRequests[1]?.unresolvedThreadsAvailable).toBe(false);
+    expect(result.pullRequests[1]?.unresolvedThreadCount).toBeUndefined();
+    expect(result.errors).toContainEqual({ project: 'Projet', section: 'Politiques PR', message: '!4 : Azure DevOps : erreur HTTP 403' });
+  });
+
+  it('charge la dernière exécution de chaque pipeline PR, ses révisions et les erreurs partielles', async () => {
+    const queries: URLSearchParams[] = [];
+    const build = (id: number, definition: number, status: string, result: string | null, sourceVersion: string | null) => ({
+      id, definition: { id: definition, name: `Pipeline ${definition}` }, status, result, sourceVersion,
+    });
+    const fetchMock: typeof fetch = async (input) => {
+      const url = new URL(String(input));
+      const path = url.pathname;
+      if (path.endsWith('/connectionData')) return json({ authenticatedUser: { id: userId } });
+      if (path.endsWith('/projects')) return json({ value: [{ id: 'p', name: 'Projet' }] });
+      if (path.endsWith('/wiql')) return json({ workItems: [] });
+      if (path.endsWith('/pullrequests')) return json({ value: url.searchParams.has('searchCriteria.creatorId')
+        ? [1, 2, 3, 4].map((id) => ({
+          pullRequestId: id, title: `PR ${id}`, repository: { id: 'repo', name: 'Repo' },
+          mergeStatus: id === 4 ? 'queued' : 'succeeded', lastMergeCommit: { commitId: 'ABC' },
+        })) : [] });
+      if (path.endsWith('/threads') || path.endsWith('/statuses') || path.endsWith('/policy/evaluations')) return json({ value: [] });
+      if (path.endsWith('/build/builds')) {
+        queries.push(url.searchParams);
+        expect(url.searchParams.get('repositoryId')).toBe('repo');
+        expect(url.searchParams.get('repositoryType')).toBe('TfsGit');
+        expect(url.searchParams.get('queryOrder')).toBe('queueTimeDescending');
+        expect(url.searchParams.get('maxBuildsPerDefinition')).toBe('1');
+        const branch = url.searchParams.get('branchName');
+        if (branch === 'refs/pull/2/merge') return json({ value: [] });
+        if (branch === 'refs/pull/3/merge') return new Response(null, { status: 403 });
+        if (branch === 'refs/pull/4/merge') return json({ value: [build(14, 7, 'completed', 'succeeded', 'abc')] });
+        expect(branch).toBe('refs/pull/1/merge');
+        if (url.searchParams.has('continuationToken')) return json({ value: [
+          build(1, 1, 'completed', 'succeeded', 'abc'),
+          build(5, 5, 'completed', 'partiallySucceeded', 'abc'),
+          build(6, 6, 'completed', 'succeeded', null),
+        ] });
+        return json({ value: [
+          build(10, 1, 'completed', 'failed', 'abc'),
+          build(11, 2, 'inProgress', null, 'abc'),
+          build(12, 3, 'completed', 'succeeded', 'old'),
+          build(13, 4, 'completed', 'canceled', 'abc'),
+        ] }, { 'x-ms-continuationtoken': 'next' });
+      }
+      throw new Error(`Unexpected request: ${path}`);
+    };
+
+    const result = await getAzureDashboard(async () => 'Bearer test', fetchMock);
+    expect(queries.filter((query) => query.get('branchName') === 'refs/pull/1/merge')).toHaveLength(2);
+    expect(result.pullRequests[0]).toMatchObject({ pipelinesAvailable: true, pipelines: [
+      { name: 'Pipeline 1', status: 'failed', freshness: 'current', url: 'https://fstq.visualstudio.com/p/_build/results?buildId=10' },
+      { name: 'Pipeline 2', status: 'pending', freshness: 'current' },
+      { name: 'Pipeline 3', status: 'succeeded', freshness: 'outdated' },
+      { name: 'Pipeline 4', status: 'canceled', freshness: 'current' },
+      { name: 'Pipeline 5', status: 'partiallySucceeded', freshness: 'current' },
+      { name: 'Pipeline 6', status: 'succeeded', freshness: 'unknown' },
+    ] });
+    expect(result.pullRequests[1]).toMatchObject({ pipelinesAvailable: true, pipelines: [] });
+    expect(result.pullRequests[2]).toMatchObject({ pipelinesAvailable: false });
+    expect(result.pullRequests[3]).toMatchObject({ pipelinesAvailable: true, pipelines: [{ status: 'succeeded', freshness: 'unknown' }] });
+    expect(result.errors).toEqual([{ project: 'Projet', section: 'Pipelines PR', message: '!3 : Azure DevOps : erreur HTTP 403' }]);
   });
 
   it('transmet la méthode Basic choisie pour un PAT à Azure DevOps', async () => {

@@ -1,6 +1,6 @@
 import { Terminal } from '/vendor/xterm/xterm.mjs';
 import { FitAddon } from '/vendor/xterm-addon-fit/addon-fit.mjs';
-import { detectWorkload, groupWorkItems, isInMyCourt, isTestableByAnalyst } from '/work-items.js';
+import { detectWorkload, groupWorkItems, isInMyCourt, isInvestigableType, isTestableByAnalyst } from '/work-items.js';
 
 const WORKLOAD_LABELS = { 'logic-app': 'Logic App', 'azure-function': 'Azure Function', microservice: 'Microservice' };
 
@@ -46,6 +46,8 @@ let timeIndicators = [];
 let effortIndicators = [];
 let deploymentIndicators = [];
 let estimateTracking = null;
+let startupChecksPromise = null;
+let startupChecks = null;
 const effortDrafts = new Map();
 let greetingEl = null;
 let helpNavButton = null;
@@ -53,6 +55,7 @@ let helpNavDot = null;
 let analysisRequest = 0;
 let disposeCopilotView = null;
 const COPILOT_TERMINAL_KEY = 'nexus-fondftq:copilot-terminal';
+const THEME_KEY = 'nexus-fondftq:theme';
 const analysisCache = new Map();
 const ANALYSIS_CACHE_TTL = 5 * 60_000;
 let analysisPrefetch = null;
@@ -65,6 +68,18 @@ let calendarTimer = null;
 let calendarLastSyncAt = 0;
 let azureGeneration = 0;
 const AZURE_REFRESH_INTERVAL = 10 * 60_000;
+
+function readTheme() {
+  try {
+    return localStorage.getItem(THEME_KEY) === 'light' ? 'light' : 'dark';
+  } catch (error) {
+    console.warn('Impossible de lire la préférence de thème.', error);
+    return 'dark';
+  }
+}
+
+let currentTheme = readTheme();
+appEl.setAttribute('data-theme', currentTheme);
 
 // ---------- tiny DOM helper ----------
 
@@ -102,7 +117,11 @@ const ICONS = {
   calendar: '<rect x="3" y="4.5" width="14" height="12.5" rx="1.5"/><path d="M6.5 2.5v4M13.5 2.5v4M3 8h14M6.5 11h2M11.5 11h2M6.5 14h2"/>',
   refresh: '<path d="M16.5 7A7 7 0 1 0 17 12M16.5 2.5V7H12"/>',
   check: '<circle cx="10" cy="10" r="7.5"/><path d="m6.5 10 2.5 2.5 4.5-5"/>',
+  cross: '<circle cx="10" cy="10" r="7.5"/><path d="m7 7 6 6M13 7l-6 6"/>',
+  clock: '<circle cx="10" cy="10" r="7.5"/><path d="M10 5.5V10l3 2"/>',
   info: '<circle cx="10" cy="10" r="7.5"/><path d="M10 9v5M10 6v.2"/>',
+  sun: '<circle cx="10" cy="10" r="3.5"/><path d="M10 1.5v2M10 16.5v2M1.5 10h2M16.5 10h2M4 4l1.4 1.4M14.6 14.6 16 16M16 4l-1.4 1.4M5.4 14.6 4 16"/>',
+  moon: '<path d="M16.8 12.5A7.4 7.4 0 0 1 7.5 3.2a7.5 7.5 0 1 0 9.3 9.3Z"/>',
   help: '<circle cx="10" cy="10" r="7.5"/><path d="M7.5 7.3a2.5 2.5 0 1 1 3.7 2.2c-.8.5-1.2.9-1.2 1.8M10 14.3v.2"/>',
   star: '<path d="m10 2.5 2.25 4.65 5.1.74-3.68 3.58.87 5.08L10 14.15l-4.54 2.4.87-5.08-3.68-3.58 5.1-.74Z"/>',
 };
@@ -125,7 +144,7 @@ async function api(path, options = {}) {
   });
   const data = await response.json().catch(() => ({}));
   if (!response.ok) {
-    throw Object.assign(new Error(data.error ?? `erreur HTTP ${response.status}`), { status: response.status });
+    throw Object.assign(new Error(data.error ?? `erreur HTTP ${response.status}`), { status: response.status, ...(typeof data.code === 'string' ? { code: data.code } : {}) });
   }
   return data;
 }
@@ -138,6 +157,29 @@ async function loadState() {
   state.azureConnectionRevision = data.azureConnectionRevision;
   restoreAzureCache();
   return data;
+}
+
+function loadStartupChecks() {
+  if (!startupChecksPromise) {
+    startupChecksPromise = Promise.allSettled([
+      api('/api/setup'),
+      api('/api/connections/azure-devops'),
+      api('/api/connections/copilot'),
+      api('/api/connections/azure-portal'),
+    ]).then(([setup, azureDevOps, copilot, azurePortal]) => {
+      startupChecks = { setup, azureDevOps, copilot, azurePortal };
+      return startupChecks;
+    });
+  }
+  return startupChecksPromise;
+}
+
+function updateStartupCheck(key, value) {
+  if (startupChecks) startupChecks[key] = { status: 'fulfilled', value };
+}
+
+function startupCheckError(result) {
+  return result.reason instanceof Error ? result.reason.message : String(result.reason);
 }
 
 function findSelectedAction() {
@@ -176,8 +218,7 @@ const NAV_SECTIONS = [
   {
     group: 'Compte',
     items: [
-      { id: 'configuration', label: 'Configuration', icon: 'info' },
-      { id: 'connexions', label: 'Connexions', icon: 'person' },
+      { id: 'connexions', label: 'Connexions et outils', icon: 'person' },
     ],
   },
   {
@@ -189,10 +230,14 @@ const NAV_SECTIONS = [
 function renderShell(activeNavId, contentEl, dashboardVisible = false) {
   state.activeNav = activeNavId;
   state.dashboardVisible = dashboardVisible;
-  const rail = h('div', { class: 'rail' });
+  if (activeNavId !== 'overview' || !dashboardVisible) greetingEl = null;
+  const rail = h('nav', { class: 'rail', 'aria-label': 'Navigation principale' });
   notificationBadges = {};
   rail.appendChild(
-    h('div', { class: 'brand' }, [icon('overview', { filled: false, size: 16 }), h('span', {}, 'Dragon Slayers Board')]),
+    h('div', { class: 'brand' }, [
+      h('span', { class: 'brand-mark', 'aria-hidden': 'true' }, 'D'),
+      h('span', { class: 'brand-name' }, 'Dragon Board'),
+    ]),
   );
 
   for (const section of NAV_SECTIONS) {
@@ -204,6 +249,7 @@ function renderShell(activeNavId, contentEl, dashboardVisible = false) {
         {
           class: `nav-item${isActive ? ' active' : ''}`,
           'aria-label': item.label,
+          ...(isActive ? { 'aria-current': 'page' } : {}),
           onclick: () => navigate(item.id),
         },
         [icon(item.icon, { size: 16 }), h('span', { class: 'label' }, item.label)],
@@ -223,18 +269,43 @@ function renderShell(activeNavId, contentEl, dashboardVisible = false) {
     }
   }
 
-  greetingEl = h('div', { class: 'user-greeting' });
-  updateGreeting();
-  const main = h('div', { class: 'main' }, [greetingEl, contentEl]);
-  renderScreen(h('div', { class: 'shell' }, [rail, main]));
+  const themeMessage = h('span', { class: 'theme-message error', role: 'status' });
+  const themeButton = h('button', { type: 'button', class: 'theme-button', onclick: () => {
+    currentTheme = currentTheme === 'dark' ? 'light' : 'dark';
+    appEl.setAttribute('data-theme', currentTheme);
+    updateThemeButton();
+    try {
+      localStorage.setItem(THEME_KEY, currentTheme);
+      themeMessage.textContent = '';
+    } catch (error) {
+      console.warn('Impossible de mémoriser le thème.', error);
+      themeMessage.textContent = 'Préférence de thème non enregistrée sur ce navigateur.';
+    }
+  } });
+  function updateThemeButton() {
+    const label = currentTheme === 'dark' ? 'Mode clair' : 'Mode sombre';
+    const accessibleLabel = `Activer le ${label.toLowerCase()}`;
+    const themeIcon = icon(currentTheme === 'dark' ? 'sun' : 'moon');
+    themeIcon.setAttribute('aria-hidden', 'true');
+    themeButton.innerHTML = '';
+    themeButton.appendChild(themeIcon);
+    themeButton.setAttribute('aria-label', accessibleLabel);
+    themeButton.setAttribute('title', accessibleLabel);
+  }
+  updateThemeButton();
+  const topbar = h('header', { class: 'topbar' }, [
+    h('span', { class: 'topbar-title' }, 'Ton espace de travail'),
+    themeMessage, themeButton,
+  ]);
+  const main = h('main', { class: 'main', id: 'main-content' }, contentEl);
+  renderScreen(h('div', { class: 'shell' }, [rail, h('div', { class: 'workspace' }, [topbar, main])]));
   updateNotificationBadges();
 }
 
 function updateGreeting() {
   if (!greetingEl) return;
   const name = state.azure?.displayName?.trim();
-  greetingEl.textContent = name ? `Bonjour Slayer ${name.split(/\s+/)[0]} ${greetingSmile}` : '';
-  greetingEl.hidden = !name;
+  greetingEl.textContent = name ? `Bonjour Slayer ${name.split(/\s+/)[0]} ${greetingSmile}` : 'Overview';
 }
 
 const SETUP_NOTICE_KEY = 'nexus-fondftq:setup-notice-dismissed';
@@ -256,81 +327,6 @@ function dismissSetupNotice() {
   }
 }
 
-async function renderSetup() {
-  const checks = h('div', { class: 'setup-checks', 'aria-live': 'polite' }, h('p', { class: 'muted' }, 'Vérification des outils locaux…'));
-  const connections = h('div', { class: 'setup-checks', 'aria-live': 'polite' }, h('p', { class: 'muted' }, 'Vérification des connexions…'));
-  const organization = h('p', { class: 'muted' }, 'Chargement…');
-  const configPath = h('p', { class: 'muted' }, '');
-  const error = h('p', { class: 'error', role: 'alert' });
-  error.hidden = true;
-  const content = h('div', { class: 'setup-page' }, [
-    h('div', { class: 'page-header' }, h('div', {}, [
-      h('h1', {}, 'Configuration'),
-      h('div', { class: 'sub' }, 'Vérifie les prérequis, puis connecte tes services. Dragon Slayers Board reste local à ce poste.'),
-    ])),
-    error,
-    h('section', { 'aria-labelledby': 'setup-tools-heading' }, [
-      h('h2', { id: 'setup-tools-heading' }, 'Outils locaux'),
-      h('p', { class: 'muted' }, 'La vérification exécute uniquement les commandes de version. Elle ne se connecte pas à tes comptes.'),
-      checks,
-    ]),
-    h('section', { 'aria-labelledby': 'setup-connections-heading' }, [
-      h('h2', { id: 'setup-connections-heading' }, 'Connexions'),
-      h('p', { class: 'muted' }, 'Azure DevOps alimente le tableau de bord. Copilot est nécessaire aux actions d’analyse et de revue.'),
-      connections,
-      h('button', { type: 'button', class: 'primary', onclick: () => navigate('connexions') }, 'Ouvrir les connexions'),
-    ]),
-    h('section', { 'aria-labelledby': 'setup-org-heading' }, [
-      h('h2', { id: 'setup-org-heading' }, 'Organisation Azure DevOps'),
-      organization,
-      configPath,
-      h('p', { class: 'muted' }, 'Pour changer l’organisation, configure azureOrganization dans le fichier JSON indiqué, ou utilise NEXUS_AZURE_ORGANIZATION. Ne place aucun jeton ni secret dans ce fichier.'),
-    ]),
-  ]);
-  renderShell('configuration', content);
-
-  try {
-    const [setup, azureResult, copilotResult] = await Promise.allSettled([
-      api('/api/setup'),
-      api('/api/connections/azure-devops'),
-      api('/api/connections/copilot'),
-    ]);
-    if (setup.status === 'rejected') throw setup.reason;
-    checks.innerHTML = '';
-    for (const check of setup.value.checks) {
-      checks.appendChild(h('div', { class: 'setup-check' }, [
-        h('strong', {}, check.label),
-        h('span', { class: check.ready ? 'setup-state ready' : check.required ? 'setup-state missing' : 'setup-state optional' },
-          check.ready ? 'Prêt' : check.required ? 'À vérifier' : 'Optionnel'),
-        h('span', { class: 'muted' }, check.detail),
-      ]));
-    }
-    organization.textContent = setup.value.organization;
-    configPath.textContent = `Fichier de configuration : ${setup.value.configPath}`;
-    const connectionRows = [
-      { label: 'Azure DevOps', result: azureResult },
-      { label: 'GitHub Copilot', result: copilotResult },
-    ];
-    connections.innerHTML = '';
-    for (const { label, result } of connectionRows) {
-      const connected = result.status === 'fulfilled' && result.value.connected === true;
-      const detail = result.status === 'rejected'
-        ? result.reason instanceof Error ? result.reason.message : String(result.reason)
-        : connected ? 'Connecté' : 'Non connecté';
-      connections.appendChild(h('div', { class: 'setup-check' }, [
-        h('strong', {}, label),
-        h('span', { class: connected ? 'setup-state ready' : 'setup-state missing' }, connected ? 'Prêt' : 'À connecter'),
-        h('span', { class: 'muted' }, detail),
-      ]));
-    }
-  } catch (cause) {
-    error.textContent = `Impossible de charger le diagnostic : ${cause instanceof Error ? cause.message : String(cause)}`;
-    error.hidden = false;
-    checks.innerHTML = '';
-    connections.innerHTML = '';
-  }
-}
-
 function renderScreen(screenEl) {
   disposeCopilotView?.();
   disposeCopilotView = null;
@@ -343,8 +339,7 @@ function navigate(navId) {
     selectAction(navId.slice('action:'.length));
     return;
   }
-  if (navId === 'connexions') return renderConnections();
-  if (navId === 'configuration') return renderSetup();
+  if (navId === 'connexions' || navId === 'configuration') return renderConnections();
   if (navId === 'help') return renderHelp();
   if (navId === 'calendar') return openCalendar();
   if (navId === 'workitems') return renderOverview({ focus: 'workitems' });
@@ -361,10 +356,10 @@ const HELP_TOPICS = [
   ]],
   ['Retrouver mon travail et mes pull requests', [
     'Overview résume les tâches dans ta cour, les éléments testables et les PR actives. Dans Éléments de travail, filtre aussi par état ou affiche tous les groupes.',
-    'Déplie Sous-tâches pour voir celles qui te sont assignées. Le lien du numéro ouvre Azure DevOps ; le titre d’une tâche principale ouvre son analyse dans Dragon Slayers Board.',
+    'Déplie Sous-tâches pour voir celles qui te sont assignées. Le lien du numéro ouvre Azure DevOps ; le titre d’une tâche principale ouvre son analyse dans Dragon Board.',
     'Les points et compteurs signalent les nouveautés non lues. Ouvrir la tâche, son analyse ou la PR concernée marque les versions consultées comme lues.',
     'Pull requests réunit celles que tu as créées et celles qui te sont assignées pour revue. Les statuts CI, les politiques de fusion et ton vote sont affichés lorsqu’Azure les fournit ; une indisponibilité reste signalée.',
-    'Copier la demande de revue prépare un message à coller dans Teams ; complète la mention toi-même. Dragon Slayers Board n’envoie pas le message.',
+    'Copier la demande de revue prépare un message à coller dans Teams ; complète la mention toi-même. Dragon Board n’envoie pas le message.',
   ]],
   ['Créer une sous-tâche et suivre les heures', [
     'Sur une tâche principale, choisis Ajouter une sous-tâche, saisis son titre et décide si tu veux te l’assigner. Le secteur et l’itération du parent sont repris.',
@@ -376,9 +371,14 @@ const HELP_TOPICS = [
     'Les passages surlignés sont à examiner, pas un diff officiel. Consulte les sources et les avertissements ; Recharger l’analyse récupère les informations à jour.',
   ]],
   ['Implémenter ou investiguer', [
-    'Dans l’analyse, ouvre Implémenter avec Copilot, choisis un dépôt confirmé, une référence locale et un plan ou une investigation. Dragon Slayers Board crée une branche et un worktree séparés avant l’analyse.',
+    'Dans l’analyse, ouvre Implémenter avec Copilot, choisis un dépôt confirmé, une référence locale et un plan ou une investigation. Dragon Board crée une branche et un worktree séparés avant l’analyse.',
     'Échange avec Copilot et examine les permissions. Valide le plan avant de demander les modifications, puis consulte la revue, les fichiers et les tests. Aucun commit ni push automatique ; vérifie et publie toi-même les changements.',
   ]],
+  ['Investiguer un bug Logic App', [
+    'Sur un Bug ou une Issue de la liste des tâches, choisis Investiguer. Confirme le dépôt associé : Dragon Board cherche son clone local, vérifie que son remote correspond au dépôt Azure DevOps et te demande le chemin s’il ne le trouve pas. Le chemin est mémorisé pour ce dépôt et redemandé s’il devient invalide.',
+    'Copilot lit le ticket, ses commentaires et ses captures, puis le code et l’historique Git du clone et les exécutions Azure de la Logic App. Le rapport distingue causes confirmées et hypothèses, avec preuves, correctif proposé non appliqué et limites.',
+    'L’investigation est en lecture seule : aucune modification du code ni d’Azure, aucun message Service Bus, aucune donnée envoyée à un service tiers. Pour valider un correctif par un message de test, utilise séparément le skill send-logic-app-test-message, avec ton consentement.',
+  ], { id: 'investigation', featured: true, newVersion: '2026-12-10' }],
   ['Vérifier un déploiement', [
     'Depuis une PR terminée, ouvre la vérification du déploiement, choisis TI ou TI MIG et lance-la.',
     'Copilot recherche les preuves entre la modification, le build et le déploiement. Examine les sources et les limites : une vérification ne déploie rien et ne remplace pas un test fonctionnel.',
@@ -460,11 +460,11 @@ function renderHelp() {
   const content = h('div', { class: 'help-page' }, [
     h('div', { class: 'page-header' }, h('div', {}, [
       h('h1', {}, 'Aide et avis'),
-      h('div', { class: 'sub' }, 'Retrouve les parcours de Dragon Slayers Board et partage tes idées.'),
+      h('div', { class: 'sub' }, 'Retrouve les parcours de Dragon Board et partage tes idées.'),
     ])),
     h('p', { class: 'help-shortcut' }, h('a', { href: '#help-feedback-heading' }, 'Proposer une idée ou donner un avis')),
     h('section', { 'aria-labelledby': 'help-guide-heading' }, [
-      h('h2', { id: 'help-guide-heading' }, 'Comment utiliser Dragon Slayers Board'),
+      h('h2', { id: 'help-guide-heading' }, 'Comment utiliser Dragon Board'),
       h('p', { class: 'muted' }, 'Choisis un sujet pour afficher les étapes. Les étoiles indiquent les fonctions en vedette ; « Nouveau » disparaît après consultation.'),
       notice, topics,
     ]),
@@ -504,7 +504,7 @@ function renderHelpFeedback() {
   const copy = h('button', { type: 'button', class: 'primary', onclick: async () => {
     const text = message.value.trim();
     if (!text) { setStatus('Écris ton message avant de le copier.', true); message.focus(); return; }
-    const labels = { feature: 'Suggestion de fonctionnalité', avis: 'Avis sur Dragon Slayers Board', probleme: 'Problème rencontré' };
+    const labels = { feature: 'Suggestion de fonctionnalité', avis: 'Avis sur Dragon Board', probleme: 'Problème rencontré' };
     const selectedKind = kind.value;
     const draft = `${labels[selectedKind]}\n\n${text}`;
     copy.disabled = true;
@@ -972,7 +972,7 @@ function renderImplementation(id) {
     ]));
     content.appendChild(transcript);
     if (job.inspectedFiles?.length) content.appendChild(h('details', { class: 'implementation-tests' }, [
-      h('summary', {}, `Fichiers consultés par Dragon Slayers Board · ${job.inspectedFiles.length}`),
+      h('summary', {}, `Fichiers consultés par Dragon Board · ${job.inspectedFiles.length}`),
       h('pre', {}, job.inspectedFiles.join('\n')),
     ]));
     if (job.toolFailures?.length) content.appendChild(h('details', { class: 'implementation-tests' }, [
@@ -1105,6 +1105,18 @@ const COPILOT_KIND_CONFIG = {
     runningStatus: 'Vérification du déploiement en cours…',
     completedStatus: 'Vérification terminée · Consulte les preuves et les limites.',
     idleStatus: 'Aucune vérification du déploiement lancée.',
+  },
+  investigation: {
+    endpointSuffix: '/investigation',
+    heading: 'Investigation du bug',
+    actionLabel: 'Lancer l’investigation',
+    relaunchLabel: 'Relancer l’investigation',
+    runningLabel: 'Investigation en cours…',
+    cancelNoun: 'l’investigation',
+    description: 'Lit le ticket et ses captures, le code et l’historique Git du clone, puis les exécutions Azure de la Logic App. Lecture seule : rien n’est modifié ni envoyé.',
+    runningStatus: 'Investigation en cours (ticket, code, exécutions Azure). Tu peux quitter cette page et y revenir.',
+    completedStatus: 'Investigation terminée · Causes, preuves et limites ci-dessous.',
+    idleStatus: 'Aucune investigation lancée pour ce bug.',
   },
 };
 
@@ -1252,11 +1264,11 @@ function renderVerificationSummary(verification) {
   ]);
 }
 
-function renderFindingDetails(html) {
-  return renderFindings(renderAnalysisHtml(html, 'https://fstq.visualstudio.com', []));
+function renderFindingDetails(html, options) {
+  return renderFindings(renderAnalysisHtml(html, 'https://fstq.visualstudio.com', []), options);
 }
 
-function renderFindings(source) {
+function renderFindings(source, { headingSummary = false } = {}) {
   const result = h('div', { class: 'verification-findings' });
   let point = null;
   let heading = null;
@@ -1282,7 +1294,7 @@ function renderFindings(source) {
       heading = element;
       point = h('details', { class: 'verification-point' });
       point.appendChild(h('summary', {}, element.textContent));
-    } else if (point && tag === 'p' && !hasSummary) {
+    } else if (point && tag === 'p' && !hasSummary && !headingSummary) {
       const text = element.textContent.trim();
       if (!text) continue;
       const sentence = text.match(/^.*?[.!?](?=\s|$)/)?.[0] || text;
@@ -1355,7 +1367,7 @@ function renderCopilotAction(id, kind, onChange, options = {}) {
     status.className = 'muted';
     status.setAttribute('role', 'status');
     const running = job?.status === 'running';
-    start.disabled = loading || busy || running;
+    start.disabled = loading || busy || running || (options.canStart ? !options.canStart() : false);
     start.setAttribute('aria-busy', String(busy || running));
     start.innerHTML = '';
     start.appendChild(icon('refresh', { size: 15 }));
@@ -1417,6 +1429,7 @@ function renderCopilotAction(id, kind, onChange, options = {}) {
         }
         else if (kind === 'validation' && job.status === 'completed' && job.review) output.appendChild(renderReviewSummary(job.review));
         else if ((kind === 'verification' || kind === 'deploiement') && job.status === 'completed' && job.verification) output.appendChild(renderVerificationSummary(job.verification));
+        else if (kind === 'investigation' && job.status === 'completed' && job.investigation) output.appendChild(renderInvestigationSummary(job.investigation));
         else if (job.status === 'completed' && job.html) output.appendChild(renderAnalysisHtml(job.html, 'https://fstq.visualstudio.com', []));
         lastOutput = currentOutput;
       }
@@ -1465,7 +1478,7 @@ function renderCopilotAction(id, kind, onChange, options = {}) {
   async function change(action) {
     if (busy || disposed) return;
     if (action === 'start' && options.startBody && !options.startBody()) {
-      showError(new Error('Choisis TI ou TI MIG avant de lancer la vérification.'));
+      showError(new Error(options.startError ?? 'Choisis TI ou TI MIG avant de lancer la vérification.'));
       return;
     }
     busy = true;
@@ -1489,6 +1502,7 @@ function renderCopilotAction(id, kind, onChange, options = {}) {
       busy = false;
       update();
       showError(error);
+      options.onError?.(error);
     }
   }
   start.addEventListener('click', () => change('start'));
@@ -1502,7 +1516,7 @@ function renderCopilotAction(id, kind, onChange, options = {}) {
     }
   };
   void refresh();
-  return { panel, start, cancel, dispose, change, snapshot: () => ({ kind, job, loading, busy, error: trackingError }) };
+  return { panel, start, cancel, dispose, change, refreshControls: update, snapshot: () => ({ kind, job, loading, busy, error: trackingError }) };
 }
 
 function renderDeploymentAction(id, subject) {
@@ -1550,6 +1564,233 @@ function openDeployment(subject, item) {
   const deployment = renderDeploymentAction(item.id, subject);
   content.appendChild(deployment.panel);
   disposeCopilotView = deployment.dispose;
+}
+
+// ---------- investigation des bugs ----------
+
+function renderInvestigateButton(item) {
+  return h('button', {
+    type: 'button', class: 'work-item-toggle investigate-button',
+    title: 'Investiguer ce bug en lecture seule (ticket, code, exécutions Azure)',
+    'aria-label': `Investiguer #${item.id}`,
+    onclick: () => openInvestigation(item),
+  }, [icon('search', { size: 14 }), 'Investiguer']);
+}
+
+function renderInvestigationSummary(investigation) {
+  return h('div', { class: 'copilot-verification-summary investigation-summary' }, [
+    h('h3', {}, 'Synthèse'),
+    h('p', {}, investigation.summary),
+    h('table', { class: 'copilot-summary-table copilot-verification-table' }, [
+      h('caption', {}, 'Résultat de l’investigation'),
+      h('thead', {}, h('tr', {}, [h('th', { scope: 'col' }, 'Catégorie'), h('th', { scope: 'col' }, 'Nombre')])),
+      h('tbody', {}, [
+        ['Causes confirmées', investigation.confirmedCount],
+        ['Hypothèses', investigation.causeCount - investigation.confirmedCount],
+        ['Échecs distincts observés', investigation.failureCount],
+      ].map(([label, count]) => h('tr', {}, [h('th', { scope: 'row' }, label), h('td', {}, count.toLocaleString('fr-CA'))]))),
+    ]),
+    h('p', { class: 'muted' }, `Clone : ${investigation.clonePath} · ${investigation.head.slice(0, 10)} · ${investigation.repository.name}`),
+    h('p', { class: 'muted' }, 'Aucun correctif n’a été appliqué. Les hypothèses restent à confirmer.'),
+    renderFindingDetails(investigation.detailsHtml, { headingSummary: true }),
+  ]);
+}
+
+function openInvestigation(item) {
+  const id = item.id;
+  let disposed = false;
+  let repositoryId = '';
+  let clone = { loading: false, data: null, error: '' };
+  let cloneRequest = 0;
+  let editingPath = false;
+  let pathDraft = '';
+  let savingPath = false;
+  let lastRepositories = '';
+  const includeImages = h('input', { type: 'checkbox' });
+  includeImages.checked = true;
+  const repositoryContent = h('div', { class: 'investigation-step-content' });
+  const cloneContent = h('div', { class: 'investigation-step-content', 'aria-live': 'polite' });
+  const content = h('div', { class: 'analysis-page investigation-page' }, [
+    h('div', { class: 'page-header' }, [
+      h('div', {}, [h('h1', {}, `Investigation · #${id} — ${item.title}`),
+        h('div', { class: 'sub' }, [item.type, item.project].filter(Boolean).join(' · '))]),
+      h('button', { type: 'button', onclick: () => navigate('workitems') }, 'Retour aux tâches'),
+    ]),
+  ]);
+  renderShell(`investigation:${id}`, content);
+  const ready = () => !!repositoryId && clone.data?.status === 'found' && clone.data.repository.id === repositoryId;
+  const action = renderCopilotAction(id, 'investigation', () => {}, {
+    canStart: ready,
+    startBody: () => ready()
+      ? { azureConnectionRevision: state.azureConnectionRevision, repositoryId, includeImages: includeImages.checked } : null,
+    startError: 'Confirme le dépôt et un clone local vérifié avant de lancer l’investigation.',
+    onError: (error) => { if (error.code === 'clone-required') loadClone(); },
+  });
+  action.panel.open = true;
+
+  async function loadClone() {
+    if (!repositoryId) return;
+    const request = ++cloneRequest;
+    clone = { loading: true, data: null, error: '' };
+    renderClone();
+    try {
+      const data = await api(`/api/azure-devops/repositories/${encodeURIComponent(repositoryId)}/clone`);
+      if (disposed || request !== cloneRequest) return;
+      clone = { loading: false, data, error: '' };
+      editingPath = data.status !== 'found';
+      if (data.previousPath && !pathDraft) pathDraft = data.previousPath;
+    } catch (error) {
+      if (disposed || request !== cloneRequest) return;
+      clone = { loading: false, data: null, error: error.message };
+    }
+    renderClone();
+  }
+
+  async function savePath(notice) {
+    if (savingPath || !repositoryId) return;
+    if (!pathDraft.trim()) { notice.textContent = 'Indique le chemin du clone.'; notice.hidden = false; return; }
+    savingPath = true;
+    renderClone();
+    const request = ++cloneRequest;
+    try {
+      const data = await api(`/api/azure-devops/repositories/${encodeURIComponent(repositoryId)}/clone`, { method: 'POST', body: { path: pathDraft.trim() } });
+      if (disposed || request !== cloneRequest) return;
+      clone = { loading: false, data, error: '' };
+      editingPath = false;
+    } catch (error) {
+      if (disposed || request !== cloneRequest) return;
+      clone = { ...clone, error: error.message };
+    } finally { savingPath = false; }
+    renderClone();
+  }
+
+  function renderClone() {
+    if (disposed) return;
+    action.refreshControls();
+    cloneContent.innerHTML = '';
+    if (!repositoryId) { cloneContent.appendChild(h('p', { class: 'muted' }, 'Choisis d’abord le dépôt.')); return; }
+    if (clone.loading) { cloneContent.appendChild(h('p', { class: 'muted', role: 'status' }, 'Recherche et vérification du clone local…')); return; }
+    const data = clone.data;
+    if (data?.status === 'found') {
+      cloneContent.appendChild(h('p', {}, [h('strong', {}, 'Clone vérifié : '), data.path]));
+      cloneContent.appendChild(h('p', { class: 'muted' }, `HEAD ${data.head.slice(0, 10)} · remote conforme à ${data.repository.name}${data.dirty ? ' · changements locaux non commités' : ''}${data.source === 'saved' ? ' · chemin mémorisé' : ' · trouvé dans le dossier des dépôts'}`));
+      if (!editingPath) cloneContent.appendChild(h('button', { type: 'button', onclick: () => { editingPath = true; pathDraft = data.path; renderClone(); } }, 'Utiliser un autre chemin'));
+    } else if (data?.status === 'missing') {
+      cloneContent.appendChild(h('p', { class: 'error', role: 'alert' }, data.reason));
+    }
+    if (clone.error) cloneContent.appendChild(h('p', { class: 'error', role: 'alert' }, clone.error));
+    if (editingPath || !data) {
+      const input = h('input', { type: 'text', autocomplete: 'off', spellcheck: 'false', placeholder: 'C:\\chemin\\vers\\le-clone', 'aria-label': 'Chemin du clone local' });
+      input.value = pathDraft;
+      input.addEventListener('input', () => { pathDraft = input.value; });
+      const notice = h('p', { class: 'error', role: 'alert' });
+      notice.hidden = true;
+      cloneContent.appendChild(h('label', { class: 'implementation-image' }, [h('span', {}, 'Chemin absolu du clone local'), input]));
+      cloneContent.appendChild(h('p', { class: 'muted' }, 'Le remote origin doit correspondre au dépôt Azure DevOps. Le chemin est mémorisé pour ce dépôt et redemandé s’il devient invalide.'));
+      cloneContent.appendChild(notice);
+      cloneContent.appendChild(h('div', { class: 'row' }, [
+        h('button', { type: 'button', class: 'primary', ...(savingPath ? { disabled: 'true' } : {}), onclick: () => savePath(notice) },
+          savingPath ? 'Vérification…' : 'Vérifier et mémoriser'),
+        ...(data?.status === 'found' ? [h('button', { type: 'button', onclick: () => { editingPath = false; renderClone(); } }, 'Annuler')] : []),
+      ]));
+    }
+  }
+
+  function selectRepository(value) {
+    if (value === repositoryId) return;
+    repositoryId = value;
+    editingPath = false;
+    pathDraft = '';
+    clone = { loading: false, data: null, error: '' };
+    if (repositoryId) void loadClone();
+    else renderClone();
+  }
+
+  function renderRepositories() {
+    if (disposed) return;
+    const tracking = repositoryTracking;
+    const association = tracking?.data?.items[id];
+    const snapshot = JSON.stringify([association, tracking?.error, tracking?.confirming?.has(id), tracking?.confirmError?.id === id && tracking.confirmError.message, repositoryId]);
+    if (snapshot === lastRepositories) return;
+    lastRepositories = snapshot;
+    repositoryContent.innerHTML = '';
+    if (!association) {
+      repositoryContent.appendChild(h('p', { class: 'muted' }, tracking?.error
+        ? `Recherche des dépôts indisponible : ${tracking.error}`
+        : tracking?.data?.status === 'running' || tracking?.request ? 'Recherche des dépôts associés…'
+          : 'Aucun dépôt associé connu. Actualise la recherche depuis la liste des tâches.'));
+      selectRepository('');
+      return;
+    }
+    if (association.confirmed) {
+      if (!association.matches.length) {
+        repositoryContent.appendChild(h('p', { class: 'muted' }, 'Tu as indiqué qu’aucun dépôt ne correspond à ce bug.'));
+        selectRepository('');
+      } else if (association.matches.length === 1) {
+        repositoryContent.appendChild(h('p', {}, ['Dépôt validé : ', h('a', { href: association.matches[0].repository.url, target: '_blank', rel: 'noopener noreferrer' }, association.matches[0].repository.name)]));
+        selectRepository(association.matches[0].repository.id);
+      } else {
+        repositoryContent.appendChild(h('p', { class: 'muted' }, 'Plusieurs dépôts validés : choisis celui de la Logic App.'));
+        for (const match of association.matches) {
+          const radio = h('input', { type: 'radio', name: `investigation-repository-${id}` });
+          radio.checked = match.repository.id === repositoryId;
+          radio.addEventListener('change', () => { if (radio.checked) { selectRepository(match.repository.id); lastRepositories = ''; renderRepositories(); } });
+          repositoryContent.appendChild(h('label', { class: 'implementation-choice' }, [radio, h('span', {}, `${match.repository.name} · ${match.repository.project}`)]));
+        }
+        if (!association.matches.some((match) => match.repository.id === repositoryId)) selectRepository('');
+      }
+      repositoryContent.appendChild(h('button', {
+        type: 'button', ...(tracking.confirming?.has(id) ? { disabled: 'true' } : {}),
+        onclick: () => confirmRepositoryAssociation({ id }, null),
+      }, 'Modifier la validation'));
+    } else if (association.matches.length) {
+      selectRepository('');
+      repositoryContent.appendChild(h('p', { class: 'muted' }, 'Dépôts suggérés, non validés. Confirme celui à investiguer.'));
+      for (const match of association.matches) {
+        repositoryContent.appendChild(h('div', { class: 'analysis-repository-option' }, [
+          h('span', {}, [
+            h('a', { href: match.repository.url, target: '_blank', rel: 'noopener noreferrer' }, match.repository.name),
+            h('span', { class: 'repository-source' }, [match.repository.project, match.reason].filter(Boolean).join(' · ')),
+          ]),
+          h('button', {
+            type: 'button', ...(tracking.confirming?.has(id) ? { disabled: 'true' } : {}),
+            onclick: () => confirmRepositoryAssociation({ id }, [match.repository.id]),
+          }, 'Confirmer ce dépôt'),
+        ]));
+      }
+    } else {
+      selectRepository('');
+      repositoryContent.appendChild(h('p', { class: 'muted' }, 'Aucun dépôt proposé pour ce bug. Ajoute un lien vers le dépôt ou une PR dans Azure DevOps, puis actualise.'));
+    }
+    if (tracking?.confirmError?.id === id) repositoryContent.appendChild(h('p', { class: 'error', role: 'alert' }, tracking.confirmError.message));
+  }
+
+  content.appendChild(h('section', { class: 'copilot-panel investigation-panel', 'aria-label': 'Investigation du bug' }, [
+    h('h2', {}, 'Investiguer le bug'),
+    h('p', { class: 'muted' }, `${COPILOT_KIND_CONFIG.investigation.description} Pour l’instant, seuls les bugs Logic App (Standard) sont pris en charge.`),
+    h('ol', { class: 'investigation-steps' }, [
+      h('li', {}, [h('h3', {}, 'Dépôt associé'), repositoryContent]),
+      h('li', {}, [h('h3', {}, 'Clone local'), cloneContent]),
+      h('li', {}, [
+        h('h3', {}, 'Lancement'),
+        h('label', { class: 'investigation-option' }, [includeImages,
+          h('span', {}, 'Inclure les captures du ticket. Elles sont téléchargées depuis Azure DevOps dans un dossier local temporaire, lues par Copilot puis supprimées ; elles ne sont envoyées à aucun autre service.')]),
+        h('p', { class: 'muted' }, 'Lectures du clone et commandes Azure en lecture : automatiques. Écritures, mutations Azure, envoi de messages et destinations tierces : refusés. Cas ambigus : soumis à ton autorisation ci-dessous.'),
+        h('div', { class: 'row' }, [action.start, action.cancel]),
+      ]),
+    ]),
+    action.panel,
+  ]));
+  repositoryIndicators.push(renderRepositories);
+  renderRepositories();
+  renderClone();
+  if (!repositoryTracking && state.azure) refreshRepositoryAssociations();
+  else if (repositoryTracking) scheduleRepositoryPolling(repositoryTracking);
+  disposeCopilotView = () => {
+    disposed = true;
+    repositoryIndicators = repositoryIndicators.filter((entry) => entry !== renderRepositories);
+    action.dispose();
+  };
 }
 
 // ---------- calendrier ----------
@@ -2039,7 +2280,8 @@ function renderRackRow(item, contextOnly = false, toggle = null, group = { item,
     effortIndicator.className = alerts.some((alert) => alert.reason !== 'unknown') ? 'effort-alert' : 'effort-alert unknown';
   });
   const workload = showRepositories && !isSubtask ? detectWorkload(item.title) : null;
-  const titleContent = [titleLink, ...(toggle ? [toggle] : []), ...(showRepositories && !isSubtask && item.type ? [renderSubtaskCreator(item)] : []), effortIndicator];
+  const titleContent = [titleLink, ...(toggle ? [toggle] : []), ...(showRepositories && !isSubtask && item.type ? [renderSubtaskCreator(item)] : []),
+    ...(showRepositories && !isSubtask && !contextOnly && isInvestigableType(item.type) ? [renderInvestigateButton(item)] : []), effortIndicator];
   return strip({
     clipFlag: flag === 'quiet' ? null : flag,
     href: null,
@@ -2047,6 +2289,7 @@ function renderRackRow(item, contextOnly = false, toggle = null, group = { item,
       h('span', { class: 'c-id' }, [idLink, indicator]),
       h('span', { class: 'c-title' }, titleContent),
       ...(showRepositories ? [renderRepositoryCell(item)] : []),
+      ...(showRepositories ? [h('span', { class: 'c-analyst', title: 'Créateur de l’élément dans Azure DevOps' }, item.createdBy || 'Indisponible')] : []),
       ...(showRepositories ? [h('span', { class: 'c-workload', ...(!isSubtask ? { title: 'Suggestion basée uniquement sur le titre' } : {}) },
         isSubtask ? '' : workload ? WORKLOAD_LABELS[workload] : 'Non déterminé')] : []),
       h('span', { class: 'c-state' }, item.state),
@@ -2121,7 +2364,7 @@ function renderSubtaskCreator(item) {
       result.hidden = false;
     } catch (error) {
       notice.textContent = error.status === 404
-        ? 'La création de sous-tâches n’est pas disponible sur ce serveur. Redémarre Dragon Slayers Board, puis réessaie.'
+        ? 'La création de sous-tâches n’est pas disponible sur ce serveur. Redémarre Dragon Board, puis réessaie.'
         : error instanceof TypeError
           ? 'La réponse est indisponible : la sous-tâche a peut-être été créée. Vérifie le parent dans Azure DevOps avant de réessayer.'
           : error.message;
@@ -2398,6 +2641,7 @@ function isCachedDashboard(data) {
   const isWorkItem = (item) => item && typeof item.id === 'number'
     && ['title', 'state', 'project', 'url', 'changedDate'].every((field) => typeof item[field] === 'string')
     && (item.type === undefined || typeof item.type === 'string')
+    && (item.createdBy === undefined || typeof item.createdBy === 'string')
     && (item.effort === undefined || (item.effort && Number.isSafeInteger(item.effort.revision) && item.effort.revision > 0
       && ['originalEstimate', 'remaining', 'completed'].every((field) => item.effort[field] === null
         || (typeof item.effort[field] === 'number' && Number.isFinite(item.effort[field]) && item.effort[field] >= 0))));
@@ -2407,13 +2651,20 @@ function isCachedDashboard(data) {
     && (pr.reviewRequested === undefined || typeof pr.reviewRequested === 'boolean')
     && (pr.reviewerVote === undefined || pr.reviewerVote === null || typeof pr.reviewerVote === 'number')
     && (pr.mergeStatus === undefined || pr.mergeStatus === null || typeof pr.mergeStatus === 'string')
+    && (pr.isDraft === undefined || typeof pr.isDraft === 'boolean')
+    && (pr.policyStatus === undefined || ['approved', 'pending', 'blocked'].includes(pr.policyStatus))
     && (pr.unresolvedThreadsAvailable === undefined || typeof pr.unresolvedThreadsAvailable === 'boolean')
     && (pr.unresolvedThreadCount === undefined || (Number.isSafeInteger(pr.unresolvedThreadCount) && pr.unresolvedThreadCount >= 0))
     && (pr.reviewerVotes === undefined || (pr.reviewerVotes && ['approved', 'suggestions', 'waitingForAuthor', 'rejected', 'noVote']
       .every((field) => Number.isSafeInteger(pr.reviewerVotes[field]) && pr.reviewerVotes[field] >= 0)))
     && (pr.checksAvailable === undefined || typeof pr.checksAvailable === 'boolean')
     && (pr.checks === undefined || (Array.isArray(pr.checks) && pr.checks.every((check) => check
-      && typeof check.name === 'string' && typeof check.state === 'string')));
+      && typeof check.name === 'string' && typeof check.state === 'string')))
+    && (pr.pipelinesAvailable === undefined || typeof pr.pipelinesAvailable === 'boolean')
+    && (pr.pipelines === undefined || (Array.isArray(pr.pipelines) && pr.pipelines.every((pipeline) => pipeline
+      && typeof pipeline.name === 'string' && typeof pipeline.url === 'string'
+      && ['succeeded', 'failed', 'pending', 'canceled', 'partiallySucceeded', 'unknown'].includes(pipeline.status)
+      && ['current', 'outdated', 'unknown'].includes(pipeline.freshness))));
   const isError = (err) => err && ['project', 'section', 'message'].every((field) => typeof err[field] === 'string');
   return data && Array.isArray(data.workItems) && data.workItems.every(isWorkItem)
     && (data.accountKey === undefined || typeof data.accountKey === 'string')
@@ -2734,9 +2985,12 @@ function renderOverview({ focus, refresh = true } = {}) {
     onclick: () => refreshManually(focus),
   }, [refreshIcon, manualAzureRequest ? 'Actualisation…' : 'Actualiser']);
   refreshButton.disabled = Boolean(manualAzureRequest);
+  const title = h('h1', {}, focus === 'pullrequests' ? 'Pull requests' : focus === 'workitems' ? 'Éléments de travail' : 'Overview');
+  greetingEl = focus ? null : title;
+  updateGreeting();
   const header = h('div', { class: 'page-header' }, [
-    h('div', {}, [
-      h('h1', {}, focus === 'pullrequests' ? 'Pull requests' : focus === 'workitems' ? 'Éléments de travail' : 'Overview'),
+    h('div', { class: 'overview-heading' }, [
+      title,
       h('div', { class: 'sub' }, new URL(state.azureOrganization ?? 'https://fstq.visualstudio.com').host
         + new URL(state.azureOrganization ?? 'https://fstq.visualstudio.com').pathname.replace(/\/$/, '')),
     ]),
@@ -2747,9 +3001,9 @@ function renderOverview({ focus, refresh = true } = {}) {
 
   if (!state.setupNoticeDismissed && !setupNoticeDismissed()) {
     content.appendChild(h('section', { class: 'setup-notice', 'aria-label': 'Premiers pas' }, [
-      h('strong', {}, 'Nouveau Slayer sur le Dragon Slayers Board ?'),
+      h('strong', {}, 'Nouveau Slayer sur le Dragon Board ?'),
       h('span', {}, 'Vérifie les outils requis et les connexions avant ta première action.'),
-      h('button', { type: 'button', onclick: () => navigate('configuration') }, 'Vérifier la configuration'),
+      h('button', { type: 'button', onclick: () => navigate('connexions') }, 'Vérifier la configuration'),
       h('button', { type: 'button', class: 'setup-dismiss', onclick: () => {
         dismissSetupNotice();
         state.setupNoticeDismissed = true;
@@ -2773,10 +3027,15 @@ function renderOverview({ focus, refresh = true } = {}) {
   const groups = groupWorkItems(d.workItems, d.contextParents ?? []);
   const myCourt = groups.filter((group) => isInMyCourt(group.item));
   const testable = groups.filter((group) => isTestableByAnalyst(group.item)).length;
-  const tiles = h('div', { class: focus === 'workitems' ? 'tiles work-item-tiles' : 'tiles' }, [
-    h('div', { class: 'tile' }, [h('div', { class: 'n' }, String(myCourt.length)), h('div', { class: 'l' }, 'Dans ma cour')]),
-    h('div', { class: 'tile' }, [h('div', { class: 'n' }, String(testable)), h('div', { class: 'l' }, 'Testable par l’analyste')]),
-    ...(focus === 'workitems' ? [] : [h('div', { class: 'tile' }, [h('div', { class: 'n' }, String(d.pullRequests.length)), h('div', { class: 'l' }, 'Pull requests actives')])]),
+  const reviewCount = d.pullRequests.filter((pr) => pr.reviewRequested && pr.createdByMe === false).length;
+  const incompleteWork = d.errors.some((error) => ['Elements de travail', 'Parents des tâches'].includes(error.section));
+  const incompletePrs = d.errors.some((error) => ['Pull requests', 'PR à réviser'].includes(error.section));
+  const count = (value, incomplete) => incomplete ? '—' : String(value);
+  const tiles = h('div', { class: focus === 'workitems' ? 'tiles work-item-tiles' : !focus ? 'tiles overview-tiles' : 'tiles' }, [
+    h('div', { class: 'tile' }, [h('div', { class: 'n' }, count(myCourt.length, incompleteWork)), h('div', { class: 'l' }, 'Dans ma cour')]),
+    ...(!focus ? [h('div', { class: 'tile' }, [h('div', { class: 'n' }, count(reviewCount, incompletePrs)), h('div', { class: 'l' }, 'PR à réviser')])] : []),
+    h('div', { class: 'tile' }, [h('div', { class: 'n' }, count(testable, incompleteWork)), h('div', { class: 'l' }, 'Testable par l’analyste')]),
+    ...(focus === 'workitems' ? [] : [h('div', { class: 'tile' }, [h('div', { class: 'n' }, count(d.pullRequests.length, incompletePrs)), h('div', { class: 'l' }, 'Pull requests actives')])]),
   ]);
   content.appendChild(tiles);
 
@@ -2799,10 +3058,16 @@ function renderOverview({ focus, refresh = true } = {}) {
     content.appendChild(banner);
   }
 
-  const sections = h('div', { class: 'sections' });
+  const sections = h('div', { class: focus ? 'sections' : 'sections overview-dashboard-sections' });
+  const workColumn = focus ? sections : h('div', { class: 'overview-column' });
+  const prColumn = focus ? sections : h('div', { class: 'overview-column' });
+  if (!focus) {
+    sections.appendChild(workColumn);
+    sections.appendChild(prColumn);
+  }
 
   if (!focus || focus === 'workitems') {
-    sections.appendChild(renderWorkItemsSection(groups, focus));
+    workColumn.appendChild(renderWorkItemsSection(groups, focus));
   }
   if (!focus || focus === 'pullrequests') {
     const renderPrRow = (pr) => {
@@ -2831,44 +3096,81 @@ function renderOverview({ focus, refresh = true } = {}) {
         voteCounts.rejected ? `${voteCounts.rejected} rejet${voteCounts.rejected > 1 ? 's' : ''}` : '',
         voteCounts.noVote ? `${voteCounts.noVote} sans avis` : '',
       ].filter(Boolean).join(' · ') : '';
-      const unresolvedLabel = pr.unresolvedThreadsAvailable === true
+      const unresolvedLabel = pr.unresolvedThreadsAvailable === true && Number.isSafeInteger(pr.unresolvedThreadCount) && pr.unresolvedThreadCount >= 0
         ? pr.unresolvedThreadCount
-          ? `${pr.unresolvedThreadCount} commentaire${pr.unresolvedThreadCount > 1 ? 's' : ''} non résolu${pr.unresolvedThreadCount > 1 ? 's' : ''}`
-          : 'Aucun commentaire non résolu'
-        : 'Commentaires non résolus indisponibles';
+          ? `${pr.unresolvedThreadCount} discussion${pr.unresolvedThreadCount > 1 ? 's' : ''} à traiter`
+          : 'Aucune discussion à traiter'
+        : 'Discussions : état indisponible';
       const failedChecks = (pr.checks ?? []).filter((check) => ['failed', 'error'].includes(check.state));
       const pendingChecks = (pr.checks ?? []).filter((check) => check.state === 'pending');
-      const observedChecks = (pr.checks ?? []).filter((check) => !['notApplicable', 'notSet', 'notFound'].includes(check.state));
+      const canceledChecks = (pr.checks ?? []).filter((check) => ['canceled', 'cancelled'].includes(check.state));
+      const unknownChecks = (pr.checks ?? []).filter((check) => check.state === 'unknown');
+      const observedChecks = (pr.checks ?? []).filter((check) => !['notApplicable', 'notSet', 'notFound', 'unknown'].includes(check.state));
       const checkLabel = pr.checksAvailable === false ? { text: 'Vérifications indisponibles', className: 'unavailable' }
         : failedChecks.length ? { text: `${failedChecks.length} vérification${failedChecks.length > 1 ? 's' : ''} en échec`, className: 'failed' }
           : pendingChecks.length ? { text: `${pendingChecks.length} vérification${pendingChecks.length > 1 ? 's' : ''} en cours`, className: 'pending' }
-            : observedChecks.length ? { text: 'Vérifications réussies', className: 'passed' }
-              : { text: 'Aucun statut publié', className: 'unavailable' };
-      const mergeLabels = {
-        queued: { text: 'Fusion en attente', className: 'pending' },
-        conflicts: { text: 'Conflits', className: 'failed' },
-        rejected: { text: 'Fusion bloquée', className: 'failed' },
-        succeeded: { text: 'Aucun conflit détecté', className: 'passed' },
-      };
-      const mergeLabel = mergeLabels[pr.mergeStatus] ?? null;
-      const signals = [
+            : canceledChecks.length ? { text: `${canceledChecks.length} vérification${canceledChecks.length > 1 ? 's' : ''} annulée${canceledChecks.length > 1 ? 's' : ''}`, className: 'pending' }
+              : observedChecks.length && !unknownChecks.length ? { text: 'Vérifications réussies', className: 'passed' } : null;
+      const mergeLabel = pr.isDraft ? { text: 'Brouillon', className: 'pending' }
+        : pr.mergeStatus === 'conflicts' ? { text: 'Conflits', className: 'failed' }
+          : pr.mergeStatus === 'rejected' || pr.mergeStatus === 'failure' ? { text: 'Fusion bloquée', className: 'failed' }
+            : pr.policyStatus === 'blocked' ? { text: 'Politiques non satisfaites', className: 'failed' }
+              : pr.policyStatus === 'pending' ? { text: 'Politiques en cours', className: 'pending' }
+                : pr.mergeStatus === 'queued' ? { text: 'Calcul de fusion en cours', className: 'pending' }
+                  : pr.policyStatus === 'approved' && pr.mergeStatus === 'succeeded'
+                    ? { text: pr.isDraft === false ? 'Fusion possible · politiques satisfaites' : 'Politiques satisfaites · aucun conflit', className: 'passed' }
+                    : { text: 'Fusion à vérifier', className: 'unavailable' };
+      const reviewSignals = [
         ...(pr.reviewRequested && !pr.createdByMe ? [{ text: 'Révision demandée', className: 'pending' }] : []),
         ...(voteLabel ? [{ text: voteLabel, className: 'review-vote' }] : []),
-        ...(voteSummary ? [{ text: `Votes : ${voteSummary}`, className: 'review-vote' }] : []),
-        { text: unresolvedLabel, className: pr.unresolvedThreadsAvailable && pr.unresolvedThreadCount > 0 ? 'pending' : '' },
-        mergeLabel,
+        { text: voteCounts ? (voteSummary ? `Votes : ${voteSummary}` : 'Aucun avis') : 'Avis indisponibles', className: 'review-vote' },
+      ];
+      const checkSignals = [
         checkLabel,
+        ...(unknownChecks.length ? [{ text: `${unknownChecks.length} vérification${unknownChecks.length > 1 ? 's' : ''} à l’état inconnu`, className: 'unavailable' }] : []),
       ].filter(Boolean);
-      const meta = h('span', { class: 'pr-review-meta', 'aria-label': signals.map((signal) => signal.text).join(' · ') },
-        signals.map((signal) => h('span', { class: signal.className }, signal.text)));
+      const signalElements = (signals) => signals.map((signal) => h('span', { class: signal.className }, signal.text));
+      const statusElement = (signal) => {
+        const glyph = icon({ passed: 'check', failed: 'cross', pending: 'clock' }[signal.className] ?? 'info', { size: 18 });
+        glyph.setAttribute('aria-hidden', 'true');
+        return h('span', {
+          class: `pr-status-icon ${signal.className}`,
+          role: 'img', 'aria-label': signal.text, title: signal.text, tabindex: '0',
+        }, glyph);
+      };
+      const pipelineLabels = {
+        succeeded: 'réussi', failed: 'en échec', pending: 'en cours',
+        canceled: 'annulé', partiallySucceeded: 'partiellement réussi', unknown: 'résultat inconnu',
+      };
+      const pipelineMeta = [
+        ...(pr.pipelinesAvailable !== true || !Array.isArray(pr.pipelines)
+          ? [h('span', {}, 'état indisponible')]
+          : pr.pipelines.length === 0 ? [h('span', {}, 'aucune exécution PR trouvée')]
+            : pr.pipelines.map((pipeline) => {
+              const freshness = pipeline.freshness === 'outdated' ? ' · autre révision'
+                : pipeline.freshness === 'unknown' ? ' · révision inconnue' : '';
+              const className = pipeline.freshness !== 'current' ? ''
+                : pipeline.status === 'succeeded' ? 'passed'
+                  : pipeline.status === 'failed' ? 'failed' : 'pending';
+              return h('a', { class: className, href: pipeline.url, target: '_blank', rel: 'noopener noreferrer' },
+                `${pipeline.name} : ${pipelineLabels[pipeline.status]}${freshness}`);
+            })),
+      ];
       const row = strip({
         clipFlag: newComments ? 'new' : null,
         href: null,
         cells: [
           h('span', { class: 'c-id' }, `!${pr.id}`),
-          h('div', { class: 'c-title' }, [titleLink, renderPullRequestReviewCopy(pr), ...(signals.length ? [meta] : [])]),
+          h('div', { class: 'c-title' }, [titleLink, renderPullRequestReviewCopy(pr)]),
           h('span', { class: 'c-project', title: pr.repository }, pr.repository),
-          commentLabel,
+          h('div', { class: 'pr-review-meta' }, signalElements(reviewSignals)),
+          h('div', { class: 'pr-review-meta' }, [
+            ...signalElements([{ text: unresolvedLabel, className: pr.unresolvedThreadsAvailable && pr.unresolvedThreadCount > 0 ? 'pending' : '' }]),
+            commentLabel,
+          ]),
+          h('div', { class: 'pr-review-meta pr-status-list' }, [statusElement(mergeLabel)]),
+          h('div', { class: 'pr-review-meta pr-status-list' }, checkSignals.length ? checkSignals.map(statusElement) : [h('span', { title: 'Aucun statut de vérification exploitable' }, '—')]),
+          h('div', { class: 'pr-review-meta pr-pipelines' }, pipelineMeta),
         ],
       });
       row.className = 'strip pr-review-row';
@@ -2881,17 +3183,17 @@ function renderOverview({ focus, refresh = true } = {}) {
     };
     const mine = d.pullRequests.filter((pr) => pr.createdByMe !== false);
     const assignedToMe = d.pullRequests.filter((pr) => pr.reviewRequested && pr.createdByMe === false);
-    const prRows = mine.map(renderPrRow);
-    const activePrs = wrapRack('Pull requests actives', prRows, 'Dépôt');
-    activePrs.className = 'pr-active';
-    sections.appendChild(activePrs);
     if (assignedToMe.length) {
       const reviewRows = assignedToMe.map(renderPrRow);
-      const reviews = wrapRack('À réviser par moi', reviewRows, 'Dépôt');
+      const reviews = wrapRack('À réviser par moi', reviewRows);
       reviews.className = 'pr-active pr-review-requests';
-      sections.appendChild(reviews);
+      prColumn.appendChild(reviews);
     }
-    if (focus === 'pullrequests') sections.appendChild(renderPullRequestHistory());
+    const prRows = mine.map(renderPrRow);
+    const activePrs = wrapRack('Pull requests actives', prRows);
+    activePrs.className = 'pr-active';
+    (focus ? prColumn : workColumn).appendChild(activePrs);
+    if (focus === 'pullrequests') prColumn.appendChild(renderPullRequestHistory());
   }
 
   function renderPullRequestHistory() {
@@ -2925,6 +3227,21 @@ function renderOverview({ focus, refresh = true } = {}) {
   }
 
   content.appendChild(sections);
+  if (!focus) {
+    const shortcuts = state.resolvedActions.filter((action) => ['bug', 'feature', 'task', 'review'].includes(action.id));
+    const tools = h('div', { class: 'overview-tools' });
+    if (shortcuts.length) tools.appendChild(h('section', { class: 'quick-actions', 'aria-labelledby': 'quick-actions-heading' }, [
+      h('div', {}, [h('h2', { id: 'quick-actions-heading' }, 'Actions Copilot'), h('p', { class: 'muted' }, 'Prépare une action à partir de ton contexte de travail.')]),
+      h('div', { class: 'quick-actions-list' }, shortcuts.map((action) => h('button', {
+        type: 'button', onclick: () => selectAction(action.id),
+      }, action.label))),
+    ]));
+    tools.appendChild(h('section', { class: 'quick-actions today-action', 'aria-labelledby': 'today-action-heading' }, [
+      h('div', {}, [h('h2', { id: 'today-action-heading' }, 'Aujourd’hui'), h('p', { class: 'muted' }, 'Consulte ton calendrier et prépare tes heures.')]),
+      h('button', { type: 'button', onclick: () => navigate('calendar') }, 'Ouvrir le calendrier'),
+    ]));
+    prColumn.appendChild(tools);
+  }
   for (const update of effortIndicators) update();
   renderShell(focus ?? 'overview', content, true);
   void refreshDeploymentIndicators();
@@ -2995,16 +3312,23 @@ async function refreshDeploymentIndicators() {
   }
 }
 
-function buildRackBody(rows, { dateLabel = '', projectLabel = 'Projet', showTimes = false, showDeployment = false, showState = true } = {}) {
-  const rack = h('div', { class: 'rack' }, [
+function buildRackBody(rows, { dateLabel = '', projectLabel = 'Projet', showTimes = false, showDeployment = false, showState = true, showPrDetails = false } = {}) {
+  const rack = h('div', showPrDetails ? { class: 'rack', role: 'region', 'aria-label': 'Tableau des pull requests', tabindex: '0' } : { class: 'rack' }, [
     h('div', { class: 'rack-head' }, [
       h('span', { class: 'c-id' }, 'ID'),
       h('span', { class: 'c-title' }, 'Titre'),
       ...(projectLabel ? [h('span', { class: 'c-project' }, projectLabel)] : []),
+      ...(showTimes ? [h('span', { class: 'c-analyst', title: 'Créateur de l’élément dans Azure DevOps' }, 'Analyste (créateur)')] : []),
       ...(showTimes ? [h('span', { class: 'c-workload' }, 'Type de tâche')] : []),
       ...(showState ? [h('span', { class: 'c-state' }, 'État')] : []),
       ...(showTimes ? [h('span', { class: 'c-time-estimate' }, 'Estimation'), h('span', { class: 'c-subtask-estimate' }, 'Estimé sous-tâches'), h('span', { class: 'c-remaining' }, 'Restant'), h('span', { class: 'c-spent' }, 'Complété')] : []),
-      h('span', { class: 'c-when' }, dateLabel),
+      ...(showPrDetails ? [
+        h('span', {}, 'Revue'),
+        h('span', {}, 'Discussions'),
+        h('span', {}, 'Fusion'),
+        h('span', {}, 'Vérifications'),
+        h('span', {}, 'Pipelines'),
+      ] : [h('span', { class: 'c-when' }, dateLabel)]),
       ...(showDeployment ? [h('span', { class: 'c-deployment' }, 'Déploiement')] : []),
     ]),
   ]);
@@ -3016,10 +3340,11 @@ function buildRackBody(rows, { dateLabel = '', projectLabel = 'Projet', showTime
   return rack;
 }
 
-function wrapRack(title, rows, projectLabel = 'Projet') {
+function wrapRack(title, rows) {
   const wrap = h('div', {});
   wrap.appendChild(h('h2', {}, title));
-  wrap.appendChild(buildRackBody(rows, { projectLabel, showState: false }));
+  wrap.appendChild(h('p', { class: 'pr-scroll-hint muted' }, 'Défile horizontalement pour voir les autres colonnes.'));
+  wrap.appendChild(buildRackBody(rows, { projectLabel: 'Dépôt', showState: false, showPrDetails: true }));
   return wrap;
 }
 
@@ -3027,7 +3352,9 @@ function renderWorkItemsSection(groups, focus) {
   const showRepositories = focus === 'workitems';
   timeIndicators = [];
   const wrap = h('div', { class: showRepositories ? 'work-items-repositories' : 'work-items-overview' });
-  wrap.appendChild(h('h2', {}, 'Éléments de travail'));
+  const heading = h('h2', {}, 'Éléments de travail');
+  const overviewHeader = showRepositories ? null : h('div', { class: 'overview-work-header' }, heading);
+  wrap.appendChild(overviewHeader ?? heading);
   if (showRepositories) {
     wrap.appendChild(renderRepositoryProgress());
     if (typeof state.azure?.accountKey === 'string') refreshRepositoryAssociations();
@@ -3068,7 +3395,7 @@ function renderWorkItemsSection(groups, focus) {
     chip(MY_COURT_FILTER, 'Dans ma cour', grouped(isInMyCourt).length),
     chip(ANALYST_FILTER, 'Testable par l’analyste', grouped(isTestableByAnalyst).length),
   ]);
-  wrap.appendChild(filterRow);
+  (overviewHeader ?? wrap).appendChild(filterRow);
   if (focus === 'workitems') {
     const additionalFilters = h('div', { class: 'filter-row additional-filters', id: 'additional-work-item-filters' }, [
       chip('all', 'Tous', groups.length),
@@ -3114,7 +3441,7 @@ function updateRepositoryIndicators() {
 
 function repositoriesVisible() {
   return (state.dashboardVisible && state.activeNav === 'workitems')
-    || /^analysis:\d+$/.test(state.activeNav);
+    || /^(?:analysis|investigation):\d+$/.test(state.activeNav);
 }
 
 function renderAnalysisRepositories(id) {
@@ -3358,12 +3685,16 @@ function renderRepositoryCell(item) {
 // ---------- connexions ----------
 
 async function renderConnections() {
+  const startupPromise = loadStartupChecks();
   const content = h('div', {});
-  content.appendChild(h('div', { class: 'page-header' }, h('h1', {}, 'Compte et connexions')));
+  content.appendChild(h('div', { class: 'page-header' }, h('div', {}, [
+    h('h1', {}, 'Connexions et outils'),
+    h('div', { class: 'sub' }, 'Connecte tes services et vérifie les prérequis de ce poste.'),
+  ])));
 
   const card = h('div', { class: 'card azure-devops-connection' });
   card.appendChild(h('h3', {}, 'Azure DevOps'));
-  card.appendChild(h('p', { class: 'muted' }, 'Organisation : fstq.visualstudio.com'));
+  card.appendChild(h('p', { class: 'muted' }, `Organisation : ${state.azureOrganization ?? 'https://fstq.visualstudio.com'}`));
   const status = h('p', { class: 'muted', role: 'status', 'aria-live': 'polite' }, 'Vérification de la connexion Azure DevOps…');
   card.appendChild(status);
 
@@ -3372,7 +3703,7 @@ async function renderConnections() {
   methods.open = true;
   card.appendChild(methods);
   methods.appendChild(h('h3', {}, 'Connexion Microsoft'));
-  methods.appendChild(h('p', { class: 'muted' }, 'Connecte-toi dans le navigateur avec le compte autorisé pour Azure DevOps. Azure CLI doit être installé ; Dragon Slayers Board utilise son propre profil, sans changer ta session CLI habituelle.'));
+  methods.appendChild(h('p', { class: 'muted' }, 'Connecte-toi dans le navigateur avec le compte autorisé pour Azure DevOps. Azure CLI doit être installé ; Dragon Board utilise son propre profil, sans changer ta session CLI habituelle.'));
   const browserButton = h('button', { type: 'button' }, 'Se connecter avec Microsoft');
   methods.appendChild(browserButton);
   methods.appendChild(h('h3', {}, 'Azure CLI existante'));
@@ -3401,20 +3732,62 @@ async function renderConnections() {
   card.appendChild(message);
   const disconnectButton = h('button', { type: 'button' }, 'Déconnecter Azure DevOps');
   card.appendChild(disconnectButton);
-  card.appendChild(h('p', { class: 'muted' }, 'La déconnexion retire le PAT ou déconnecte le profil Microsoft associé à Dragon Slayers Board, sans déconnecter Azure CLI des autres outils.'));
+  card.appendChild(h('p', { class: 'muted' }, 'La déconnexion retire le PAT ou déconnecte le profil Microsoft associé à Dragon Board, sans déconnecter Azure CLI des autres outils.'));
 
   const copilotConnection = renderCopilotConnection();
   const portalConnection = renderAzurePortalConnection();
-  content.appendChild(h('div', { class: 'connections-grid' }, [card, copilotConnection.card, portalConnection.card]));
+  content.appendChild(h('section', { 'aria-labelledby': 'connections-heading' }, [
+    h('h2', { id: 'connections-heading' }, 'Connexions'),
+    h('div', { class: 'connections-grid' }, [card, copilotConnection.card, portalConnection.card]),
+  ]));
+  const checks = h('div', { class: 'setup-checks', 'aria-live': 'polite' }, h('p', { class: 'muted' }, 'Vérification des outils locaux…'));
+  const organization = h('p', { class: 'muted' }, 'Chargement…');
+  const configPath = h('p', { class: 'muted' }, '');
+  const setupError = h('p', { class: 'error', role: 'alert' });
+  setupError.hidden = true;
+  content.appendChild(h('div', { class: 'setup-page connections-diagnostics' }, [
+    setupError,
+    h('section', { 'aria-labelledby': 'setup-tools-heading' }, [
+      h('h2', { id: 'setup-tools-heading' }, 'Outils locaux'),
+      h('p', { class: 'muted' }, 'La vérification exécute uniquement les commandes de version. Elle ne se connecte pas à tes comptes.'),
+      checks,
+    ]),
+    h('section', { 'aria-labelledby': 'setup-org-heading' }, [
+      h('h2', { id: 'setup-org-heading' }, 'Organisation Azure DevOps'),
+      organization,
+      configPath,
+      h('p', { class: 'muted' }, 'Pour changer l’organisation, configure azureOrganization dans le fichier JSON indiqué, ou utilise NEXUS_AZURE_ORGANIZATION. Ne place aucun jeton ni secret dans ce fichier.'),
+    ]),
+  ]));
+  for (const button of [browserButton, cliButton, patButton, disconnectButton]) button.disabled = true;
   renderShell('connexions', content);
   disposeCopilotView = () => { copilotConnection.dispose(); portalConnection.dispose(); };
-  void copilotConnection.verify();
-  void portalConnection.verify();
-
-  for (const button of [browserButton, cliButton, patButton, disconnectButton]) button.disabled = true;
+  const startup = await startupPromise;
+  copilotConnection.load(startup.copilot);
+  portalConnection.load(startup.azurePortal);
+  if (startup.setup.status === 'fulfilled' && Array.isArray(startup.setup.value.checks)) {
+    checks.innerHTML = '';
+    for (const check of startup.setup.value.checks) {
+      checks.appendChild(h('div', { class: 'setup-check' }, [
+        h('strong', {}, check.label),
+        h('span', { class: check.ready ? 'setup-state ready' : check.required ? 'setup-state missing' : 'setup-state optional' },
+          check.ready ? 'Prêt' : check.required ? 'À vérifier' : 'Optionnel'),
+        h('span', { class: 'muted' }, check.detail),
+      ]));
+    }
+    organization.textContent = startup.setup.value.organization;
+    configPath.textContent = `Fichier de configuration : ${startup.setup.value.configPath}`;
+  } else {
+    const detail = startup.setup.status === 'rejected' ? startupCheckError(startup.setup) : 'Réponse de diagnostic invalide.';
+    setupError.textContent = `Impossible de charger le diagnostic : ${detail}`;
+    setupError.hidden = false;
+    checks.innerHTML = '';
+    organization.textContent = 'Diagnostic indisponible.';
+  }
 
   const labels = { cli: 'Azure CLI', pat: 'jeton personnel', none: 'aucune' };
   function showMethod(method, connected) {
+    updateStartupCheck('azureDevOps', { method, connected });
     methods.open = !connected;
     methodsSummary.textContent = connected ? 'Changer de connexion' : 'Choisir une méthode de connexion';
     status.innerHTML = '';
@@ -3433,7 +3806,7 @@ async function renderConnections() {
     status.innerHTML = '';
     status.textContent = body.method === 'browser' ? 'Connexion Microsoft en cours…' : 'Vérification de la connexion Azure DevOps…';
     message.className = 'muted';
-    message.textContent = body.method === 'browser' ? 'Termine la connexion dans le navigateur Microsoft. Dragon Slayers Board attend sa confirmation…' : 'Vérification en cours…';
+    message.textContent = body.method === 'browser' ? 'Termine la connexion dans le navigateur Microsoft. Dragon Board attend sa confirmation…' : 'Vérification en cours…';
     try {
       const result = await api('/api/connections/azure-devops', { method: 'POST', body });
       azureGeneration++;
@@ -3483,16 +3856,14 @@ async function renderConnections() {
   });
   disconnectButton.addEventListener('click', () => changeConnection({ method: 'none' }));
 
-  try {
-    const result = await api('/api/connections/azure-devops');
-    showMethod(result.method, result.connected);
-  } catch (err) {
+  if (startup.azureDevOps.status === 'fulfilled') {
+    showMethod(startup.azureDevOps.value.method, startup.azureDevOps.value.connected);
+  } else {
     status.className = 'error';
-    status.textContent = `Impossible de lire la connexion : ${err.message}`;
+    status.textContent = `Impossible de lire la connexion : ${startupCheckError(startup.azureDevOps)}`;
     methods.open = true;
-  } finally {
-    for (const button of [browserButton, cliButton, patButton, disconnectButton]) button.disabled = false;
   }
+  for (const button of [browserButton, cliButton, patButton, disconnectButton]) button.disabled = false;
 }
 
 function renderAzurePortalConnection() {
@@ -3545,6 +3916,7 @@ function renderAzurePortalConnection() {
     apply.textContent = busy === 'subscription' ? 'Vérification de l’abonnement…' : 'Utiliser cet abonnement';
   }
   function show(result) {
+    updateStartupCheck('azurePortal', result);
     current = result;
     const running = result.loginFlow?.status === 'running';
     status.innerHTML = '';
@@ -3556,7 +3928,7 @@ function renderAzurePortalConnection() {
       status.appendChild(label);
       status.appendChild(h('span', { class: 'copilot-connection-check', 'aria-hidden': 'true' }, icon('check', { size: 20 })));
     } else {
-      status.textContent = running ? 'Termine la connexion dans la fenêtre Microsoft. Dragon Slayers Board attend sa confirmation…'
+      status.textContent = running ? 'Termine la connexion dans la fenêtre Microsoft. Dragon Board attend sa confirmation…'
         : result.loginFlow?.status === 'failed' ? result.loginFlow.error : 'Azure Portal n’est pas connecté.';
       if (result.loginFlow?.status === 'failed') status.className = 'error';
     }
@@ -3597,7 +3969,15 @@ function renderAzurePortalConnection() {
     button.addEventListener('click', () => request(action));
   }
   for (const button of [login, check]) button.disabled = true;
-  return { card, verify: () => request('verify'), dispose: () => { disposed = true; stopPolling(); } };
+  function load(result) {
+    if (result.status === 'fulfilled') show(result.value);
+    else {
+      status.className = 'error';
+      status.textContent = `Impossible de vérifier Azure Portal : ${startupCheckError(result)}`;
+      buttons();
+    }
+  }
+  return { card, load, verify: () => request('verify'), dispose: () => { disposed = true; stopPolling(); } };
 }
 
 function renderCopilotConnection() {
@@ -3621,7 +4001,7 @@ function renderCopilotConnection() {
     h('p', {}, '1. Copie ce code :'),
     code, h('div', { class: 'row' }, copy),
     h('p', {}, ['2. ', authorize]),
-    h('p', { class: 'muted' }, '3. Valide sur GitHub. Dragon Slayers Board détectera automatiquement la connexion. Ne saisis que le code affiché ici.'),
+    h('p', { class: 'muted' }, '3. Valide sur GitHub. Dragon Board détectera automatiquement la connexion. Ne saisis que le code affiché ici.'),
     expiry,
   ]);
   device.hidden = true;
@@ -3639,7 +4019,7 @@ function renderCopilotConnection() {
   });
   const card = h('div', { class: 'card copilot-connection' }, [
     h('h3', {}, 'GitHub Copilot'),
-    h('p', { class: 'muted' }, 'Dragon Slayers Board utilise le compte de Copilot CLI. Un abonnement Copilot autorisant cette utilisation est nécessaire.'),
+    h('p', { class: 'muted' }, 'Dragon Board utilise le compte de Copilot CLI. Un abonnement Copilot autorisant cette utilisation est nécessaire.'),
     status,
     h('div', { class: 'row' }, [login, check, cancel]),
     device, flowError,
@@ -3650,6 +4030,9 @@ function renderCopilotConnection() {
     preference,
     h('p', { class: 'muted' }, 'Les identifiants restent gérés par Copilot CLI. Pour déconnecter ce compte des outils CLI : copilot logout.'),
   ]);
+  login.disabled = true;
+  check.disabled = true;
+  cancel.disabled = true;
   function stopPolling() {
     if (polling !== null) window.clearInterval(polling);
     polling = null;
@@ -3669,6 +4052,7 @@ function renderCopilotConnection() {
     cancel.textContent = busy === 'cancel' ? 'Annulation…' : 'Annuler la connexion';
   }
   function show(result) {
+    updateStartupCheck('copilot', result);
     current = result;
     const flow = result.loginFlow;
     const waiting = flow?.status === 'waiting';
@@ -3743,8 +4127,16 @@ function renderCopilotConnection() {
   });
   check.addEventListener('click', () => request('verify'));
   cancel.addEventListener('click', () => request('cancel'));
+  function load(result) {
+    if (result.status === 'fulfilled') show(result.value);
+    else {
+      status.className = 'error';
+      status.textContent = `Impossible de vérifier Copilot : ${startupCheckError(result)}`;
+      buttons();
+    }
+  }
   return {
-    card, verify: () => request('verify'),
+    card, load, verify: () => request('verify'),
     dispose: () => { disposed = true; stopPolling(); },
   };
 }
@@ -3910,8 +4302,31 @@ function renderTerminal(sessionId, displayCommand) {
 // ---------- boot ----------
 
 const STARTUP_INSTANCE_KEY = 'nexus-fondftq:startup-instance';
+const STARTUP_MESSAGE_KEY = 'nexus-fondftq:startup-message';
+const STARTUP_MESSAGES = [
+  'On réveille le dragon… il cherche son café.',
+  'Le dragon polit ses écailles avant la bataille.',
+  'Le dragon rassemble ses parchemins.',
+  'Le dragon vérifie si son café est prêt.',
+  'Le dragon compte ses trésors numériques.',
+  'Un instant… le dragon retrouve ses lunettes.',
+  'Le dragon prépare son envol.',
+  'Les lutins rangent les tickets du dragon.',
+];
+const STARTUP_MINIMUM_MS = 2500;
 let startupGeneration = 0;
 let startupVisible = false;
+let startupStatusEl = null;
+let startupContinueEl = null;
+let startupContinue = null;
+let startupTimers = [];
+let lastStartupMessage = null;
+let startupMessage = '';
+
+function clearStartupTimers() {
+  for (const timer of startupTimers) window.clearTimeout(timer);
+  startupTimers = [];
+}
 
 function startupInstance() {
   try { return localStorage.getItem(STARTUP_INSTANCE_KEY); }
@@ -3926,19 +4341,46 @@ function rememberStartup(instanceId) {
   catch (error) { console.warn('Impossible de mémoriser le démarrage.', error); }
 }
 
+function chooseStartupMessage() {
+  let previous = lastStartupMessage;
+  if (previous === null) {
+    try { previous = localStorage.getItem(STARTUP_MESSAGE_KEY); }
+    catch (error) { console.warn('Impossible de lire la phrase du démarrage précédent.', error); }
+  }
+  const choices = STARTUP_MESSAGES.filter((message) => message !== previous);
+  lastStartupMessage = choices[Math.floor(Math.random() * choices.length)];
+  try { localStorage.setItem(STARTUP_MESSAGE_KEY, lastStartupMessage); }
+  catch (error) { console.warn('Impossible de mémoriser la phrase de démarrage.', error); }
+  return lastStartupMessage;
+}
+
 function renderStartup(message, error = false, canContinue = false) {
+  if (startupVisible && !error && startupStatusEl) {
+    startupStatusEl.textContent = message;
+    startupContinueEl.hidden = !canContinue;
+    return;
+  }
   startupVisible = true;
-  const content = h('main', { class: 'startup-screen' }, [
+  startupStatusEl = h('div', { class: `startup-status${error ? ' is-error' : ''}`, role: error ? 'alert' : 'status', 'aria-live': 'polite' }, message);
+  startupContinueEl = h('button', { type: 'button', class: 'startup-continue', onclick: () => startupContinue?.() }, 'Continuer pendant le chargement');
+  startupContinueEl.hidden = !canContinue;
+  const content = h('main', { class: `startup-screen${error ? ' is-error' : ''}` }, [
     h('div', { class: 'startup-content' }, [
-      h('h1', {}, 'Dragon Slayers'),
-      h('p', { class: 'startup-description' }, 'Ton espace de travail, prêt pour la journée.'),
-      h('div', { class: `startup-status${error ? ' is-error' : ''}`, role: error ? 'alert' : 'status', 'aria-live': 'polite' }, message),
+      h('div', { class: 'startup-scene', 'aria-hidden': 'true' }, [
+        h('div', { class: 'startup-orbit startup-orbit-outer' }),
+        h('div', { class: 'startup-orbit startup-orbit-inner' }),
+        h('div', { class: 'startup-trail startup-trail-one' }),
+        h('div', { class: 'startup-trail startup-trail-two' }),
+        h('img', { class: 'startup-logo', src: '/assets/dragon-slayers-logo.png', alt: '', width: '768', height: '1152' }),
+      ]),
+      h('h1', {}, 'Dragon Board'),
+      h('p', { class: 'startup-description' }, error
+        ? 'Impossible de préparer ton espace de travail.'
+        : startupMessage),
+      startupStatusEl,
       ...(!error ? [h('div', { class: 'startup-progress', 'aria-hidden': 'true' }, h('span'))] : []),
       ...(error ? [h('button', { type: 'button', onclick: () => { void init(); } }, 'Réessayer')]
-        : canContinue ? [h('button', { type: 'button', class: 'startup-continue', onclick: () => {
-          startupVisible = false;
-          renderOverview({ refresh: false });
-        } }, 'Continuer pendant le chargement')] : []),
+        : [startupContinueEl]),
     ]),
   ]);
   renderScreen(content);
@@ -3946,25 +4388,53 @@ function renderStartup(message, error = false, canContinue = false) {
 
 async function init() {
   const generation = ++startupGeneration;
+  clearStartupTimers();
+  startupVisible = false;
+  let minimumElapsed = false;
+  let stateReady = false;
+  let azureReady = false;
+  let instanceId = null;
+  const finishStartup = () => {
+    if (generation !== startupGeneration || !startupVisible || !stateReady) return;
+    startupVisible = false;
+    clearStartupTimers();
+    if (instanceId) rememberStartup(instanceId);
+    renderOverview({ refresh: false });
+  };
+  const startAnimation = () => {
+    startupMessage = chooseStartupMessage();
+    renderStartup('Préparation de l’application…');
+    startupTimers.push(window.setTimeout(() => {
+      minimumElapsed = true;
+      if (azureReady) finishStartup();
+    }, STARTUP_MINIMUM_MS));
+  };
+  startupContinue = finishStartup;
   const previousInstance = startupInstance();
-  if (!previousInstance) renderStartup('Préparation de l’application…');
+  if (!previousInstance) startAnimation();
+  void loadStartupChecks();
   try {
     const data = await loadState();
     if (generation !== startupGeneration) return;
-    if (typeof data.instanceId === 'string' && data.instanceId !== previousInstance && !state.azure) {
+    if (typeof data.instanceId === 'string' && data.instanceId !== previousInstance) {
+      instanceId = data.instanceId;
+      if (!startupVisible) startAnimation();
+      stateReady = true;
       renderStartup('Chargement des tâches et des pull requests…', false, true);
       void refreshAzure().then(() => {
         if (generation !== startupGeneration) return;
+        azureReady = true;
         rememberStartup(data.instanceId);
-        if (startupVisible) {
-          startupVisible = false;
-          renderOverview({ refresh: false });
-        }
+        if (minimumElapsed) finishStartup();
       }).catch((error) => {
-        if (generation === startupGeneration) renderStartup(`Erreur de chargement : ${error.message}`, true);
+        if (generation === startupGeneration && startupVisible) {
+          clearStartupTimers();
+          renderStartup(`Erreur de chargement : ${error.message}`, true);
+        }
       });
     } else {
       startupVisible = false;
+      clearStartupTimers();
       if (typeof data.instanceId === 'string' && state.azure) rememberStartup(data.instanceId);
       renderOverview({});
     }
@@ -3972,7 +4442,10 @@ async function init() {
       if (state.azure && document.visibilityState !== 'hidden') refreshAzure();
     }, AZURE_REFRESH_INTERVAL);
   } catch (err) {
-    if (generation === startupGeneration) renderStartup(`Erreur de chargement : ${err.message}`, true);
+    if (generation === startupGeneration) {
+      clearStartupTimers();
+      renderStartup(`Erreur de chargement : ${err.message}`, true);
+    }
   }
 }
 

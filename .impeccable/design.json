@@ -1,137 +1,69 @@
 {
   "schemaVersion": 2,
-  "generatedAt": "2026-12-01T22:55:00Z",
-  "title": "Design System: Dragon Slayers Board",
+  "generatedAt": "2026-12-10T19:27:21Z",
+  "title": "Design System: Dragon Board",
   "extensions": {
-    "colorMeta": {
-      "interactive": {
-        "role": "primary",
-        "displayName": "Interactive Off-White",
-        "canonical": "#e9e7e1",
-        "tonalRamp": ["#0f1113", "#15171a", "#1b1e22", "#20242a", "#2a2e34", "#6c7076", "#9b9fa6", "#e9e7e1"]
-      },
-      "status-critical": {
-        "role": "secondary",
-        "displayName": "Taquet Critique",
-        "canonical": "#d8604a",
-        "tonalRamp": ["#2a110c", "#3a1711", "#5a241a", "#7a3425", "#a84934", "#d8604a", "#e68e7c", "#f3c2b7"]
-      },
-      "status-attention": {
-        "role": "secondary",
-        "displayName": "Taquet À Surveiller",
-        "canonical": "#e8a23c",
-        "tonalRamp": ["#2b1d0a", "#3a2a10", "#5c4118", "#7e5820", "#b67a2c", "#e8a23c", "#f0c175", "#f8e0b3"]
-      },
-      "status-new": {
-        "role": "secondary",
-        "displayName": "Taquet Récent",
-        "canonical": "#5b9fd6",
-        "tonalRamp": ["#0d1a24", "#122235", "#1c3650", "#275072", "#3c74a3", "#5b9fd6", "#8fc0e5", "#c4ddf2"]
-      },
-      "status-healthy": {
-        "role": "tertiary",
-        "displayName": "Vert Sain",
-        "canonical": "#5fae7a",
-        "tonalRamp": ["#0f1f16", "#162e1f", "#234832", "#306246", "#487d5e", "#5fae7a", "#92cba9", "#c6e6d3"]
-      },
-      "text": {
-        "role": "neutral",
-        "displayName": "Ground Charcoal → Text",
-        "canonical": "#e9e7e1",
-        "tonalRamp": ["#0f1113", "#15171a", "#1b1e22", "#20242a", "#2a2e34", "#6c7076", "#9b9fa6", "#e9e7e1"]
-      }
-    },
-    "typographyMeta": {
-      "display": { "displayName": "Display", "purpose": "Grands nombres des tuiles KPI, toujours en mono tabulaire." },
-      "headline": { "displayName": "Headline", "purpose": "Titre de page (h1)." },
-      "body": { "displayName": "Body", "purpose": "Tout le texte de contenu — navigation, boutons, champs, cellules de rack." },
-      "label": { "displayName": "Label", "purpose": "Libellés de groupe, en-têtes de colonnes, compteurs." }
-    },
-    "shadows": [],
-    "motion": [],
     "breakpoints": [
-      { "name": "tiles-2col", "value": "860px" },
+      { "name": "overview-stack", "value": "860px" },
       { "name": "rail-collapse", "value": "700px" }
     ]
   },
   "components": [
     {
-      "name": "Primary Button",
+      "name": "Bouton principal",
       "kind": "button",
       "refersTo": "button-primary",
-      "description": "Action principale d'un écran (ex. lancer une commande Copilot).",
-      "html": "<button class=\"ds-btn-primary\">Lancer ici</button>",
-      "css": ".ds-btn-primary { font-family: 'IBM Plex Sans', sans-serif; font-size: 13px; font-weight: 600; padding: 8px 14px; border-radius: 6px; border: 1px solid var(--interactive, #e9e7e1); background: var(--interactive, #e9e7e1); color: var(--ground, #15171a); cursor: pointer; } .ds-btn-primary:hover { filter: brightness(1.06); } .ds-btn-primary:focus-visible { outline: 2px solid var(--interactive, #e9e7e1); outline-offset: 2px; }"
+      "description": "Action principale d'un parcours.",
+      "html": "<button class=\"ds-primary\">Lancer ici</button>",
+      "css": ".ds-primary { font: 600 14px 'IBM Plex Sans', sans-serif; padding: 8px 14px; border: 1px solid var(--action, #2266ff); border-radius: var(--radius, 8px); background: var(--action, #2266ff); color: var(--action-ink, #fff); cursor: pointer; } .ds-primary:hover { filter: brightness(1.06); } .ds-primary:focus-visible { outline: 2px solid var(--interactive, #a8c4ff); outline-offset: 2px; }"
     },
     {
-      "name": "Secondary Button",
+      "name": "Bouton secondaire",
       "kind": "button",
-      "refersTo": "button-secondary",
-      "description": "Action secondaire (annuler, retour).",
-      "html": "<button class=\"ds-btn-secondary\">Annuler</button>",
-      "css": ".ds-btn-secondary { font-family: 'IBM Plex Sans', sans-serif; font-size: 13px; padding: 8px 14px; border-radius: 6px; border: 1px solid var(--border, #2a2e34); background: var(--raised, #1b1e22); color: var(--text, #e9e7e1); cursor: pointer; } .ds-btn-secondary:hover { border-color: var(--text-faint, #6c7076); } .ds-btn-secondary:focus-visible { outline: 2px solid var(--interactive, #e9e7e1); outline-offset: 2px; }"
+      "description": "Action secondaire ou raccourci.",
+      "html": "<button class=\"ds-secondary\">Actualiser</button>",
+      "css": ".ds-secondary { font: 14px 'IBM Plex Sans', sans-serif; padding: 8px 14px; border: 1px solid var(--border, #344a62); border-radius: var(--radius, 8px); background: var(--raised, #192a3e); color: var(--text, #f0f5fc); cursor: pointer; } .ds-secondary:hover { border-color: var(--text-faint, #a6b7ca); } .ds-secondary:focus-visible { outline: 2px solid var(--interactive, #a8c4ff); outline-offset: 2px; }"
     },
     {
-      "name": "Text Input",
+      "name": "Champ de texte",
       "kind": "input",
-      "refersTo": "input-text",
-      "description": "Champ de saisie d'un formulaire d'action.",
-      "html": "<input class=\"ds-input\" type=\"text\" placeholder=\"Décris le bug\" />",
-      "css": ".ds-input { font-family: 'IBM Plex Sans', sans-serif; font-size: 13px; padding: 9px 10px; border-radius: 6px; border: 1px solid var(--border, #2a2e34); background: var(--rail, #0f1113); color: var(--text, #e9e7e1); caret-color: var(--interactive, #e9e7e1); } .ds-input:focus { border-color: var(--interactive, #e9e7e1); outline: none; }"
+      "description": "Saisie d'un formulaire d'action.",
+      "html": "<label class=\"ds-label\">Description <input class=\"ds-input\" type=\"text\"></label>",
+      "css": ".ds-label { display: flex; flex-direction: column; gap: 6px; color: var(--text-dim, #bdcbdb); font: 14px 'IBM Plex Sans', sans-serif; } .ds-input { font: inherit; padding: 9px 10px; border: 1px solid var(--border, #344a62); border-radius: var(--radius, 8px); background: var(--rail, #101f32); color: var(--text, #f0f5fc); caret-color: var(--interactive, #a8c4ff); } .ds-input:focus { border-color: var(--interactive, #a8c4ff); } .ds-input:focus-visible { outline: 2px solid var(--interactive, #a8c4ff); outline-offset: 2px; }"
     },
     {
-      "name": "Sidebar Nav Item",
+      "name": "Navigation active",
       "kind": "nav",
       "refersTo": "nav-item-active",
-      "description": "Item de navigation de la sidebar, état actif.",
-      "html": "<button class=\"ds-nav-item ds-nav-item--active\"><svg width=\"16\" height=\"16\" viewBox=\"0 0 20 20\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.6\" stroke-linecap=\"round\" stroke-linejoin=\"round\" class=\"ds-nav-icon\"><rect x=\"2.5\" y=\"2.5\" width=\"6.5\" height=\"6.5\" rx=\"1.2\"/><rect x=\"11\" y=\"2.5\" width=\"6.5\" height=\"6.5\" rx=\"1.2\"/><rect x=\"2.5\" y=\"11\" width=\"6.5\" height=\"6.5\" rx=\"1.2\"/><rect x=\"11\" y=\"11\" width=\"6.5\" height=\"6.5\" rx=\"1.2\"/></svg><span>Overview</span></button>",
-      "css": ".ds-nav-item { display: flex; align-items: center; gap: 10px; width: 100%; padding: 7px 10px; border-radius: 5px; border: none; background: transparent; color: var(--text-dim, #9b9fa6); font-family: 'IBM Plex Sans', sans-serif; font-size: 13px; text-align: left; cursor: pointer; } .ds-nav-item:hover { background: var(--raised, #1b1e22); color: var(--text, #e9e7e1); } .ds-nav-item--active { background: var(--raised, #1b1e22); color: var(--text, #e9e7e1); } .ds-nav-item--active .ds-nav-icon { color: var(--interactive, #e9e7e1); } .ds-nav-item:focus-visible { outline: 2px solid var(--interactive, #e9e7e1); outline-offset: 2px; }"
+      "description": "Page sélectionnée dans le rail de navigation.",
+      "html": "<nav class=\"ds-rail\"><button class=\"ds-nav\" aria-current=\"page\">Overview</button></nav>",
+      "css": ".ds-rail { padding: 12px; background: var(--nav-ground, #163253); } .ds-nav { width: 100%; padding: 9px 10px; border: 0; border-radius: 6px; background: var(--nav-active, #274c79); color: #fff; font: 700 14px 'IBM Plex Sans', sans-serif; text-align: left; cursor: pointer; } .ds-nav:hover { background: var(--nav-active, #274c79); } .ds-nav:focus-visible { outline: 2px solid #fff; outline-offset: 2px; }"
     },
     {
-      "name": "KPI Tile",
+      "name": "Indicateur",
       "kind": "card",
-      "refersTo": "kpi-tile",
-      "description": "Tuile de statistique en tête d'écran, chiffre en mono tabulaire.",
-      "html": "<div class=\"ds-tile\"><div class=\"ds-tile-n\">4</div><div class=\"ds-tile-l\">Besoin d'attention</div></div>",
-      "css": ".ds-tile { background: var(--raised, #1b1e22); border: 1px solid var(--border, #2a2e34); border-radius: 6px; padding: 14px 16px; } .ds-tile-n { font-family: 'IBM Plex Mono', monospace; font-variant-numeric: tabular-nums; font-size: 26px; font-weight: 600; color: var(--status-attention, #e8a23c); line-height: 1.1; } .ds-tile-l { font-size: 11px; color: var(--text-dim, #9b9fa6); margin-top: 5px; }"
-    },
-    {
-      "name": "Rack Strip (signature)",
-      "kind": "custom",
-      "refersTo": "strip-clip-attention",
-      "description": "Ligne de rack avec taquet structurel coloré par état — le composant signature du système.",
-      "html": "<a class=\"ds-strip\" href=\"#\"><div class=\"ds-clip ds-clip--attention\"></div><div class=\"ds-strip-body\"><span class=\"ds-strip-id\">#48175</span><span class=\"ds-strip-title\">Diagnostic Service Bus</span><span class=\"ds-strip-state\">À surveiller</span></div></a>",
-      "css": ".ds-strip { display: flex; align-items: stretch; text-decoration: none; border-bottom: 1px solid var(--border-soft, #1f2328); } .ds-strip:hover { background: var(--raised-elevated, #20242a); } .ds-clip { flex: none; width: 6px; align-self: stretch; background: var(--border, #2a2e34); } .ds-clip--attention { background: var(--status-attention, #e8a23c); } .ds-clip--critical { background: var(--status-critical, #d8604a); } .ds-clip--new { background: var(--status-new, #5b9fd6); } .ds-strip-body { display: flex; align-items: center; flex: 1; min-width: 0; padding: 10px 16px; gap: 16px; } .ds-strip-id { font-family: 'IBM Plex Mono', monospace; font-variant-numeric: tabular-nums; color: var(--text-faint, #6c7076); font-size: 13px; } .ds-strip-title { flex: 1; color: var(--text, #e9e7e1); font-weight: 500; font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; } .ds-strip-state { color: var(--text-dim, #9b9fa6); font-size: 13px; }"
+      "refersTo": "card",
+      "description": "Indicateur du tableau de bord.",
+      "html": "<div class=\"ds-card\"><div class=\"ds-number\">2</div><div class=\"ds-caption\">Dans ma cour</div></div>",
+      "css": ".ds-card { padding: 18px 20px; border: 1px solid var(--border, #344a62); border-radius: var(--radius, 8px); background: var(--raised, #192a3e); color: var(--text, #f0f5fc); } .ds-number { font: 600 28px/1.1 'IBM Plex Mono', monospace; font-variant-numeric: tabular-nums; } .ds-caption { margin-top: 5px; color: var(--text-dim, #bdcbdb); font: 11px 'IBM Plex Sans', sans-serif; }"
     }
   ],
   "narrative": {
-    "northStar": "La Rangée (The Strip Rack)",
-    "overview": "Dragon Slayers Board emprunte au rack de bandes de progression de vol des tours de contrôle aérien : chaque élément de travail est une bande dans un rack, et son état se lit à la couleur du taquet qui la tient — jamais à un badge décoratif posé dessus. Le système refuse l'arrangement par défaut des dashboards générés par IA (tuiles arrondies à icône-pastille, badges colorés flottants, un accent qui n'a aucun rapport avec les données) : ici, la couleur ne fait jamais de la décoration, elle porte toujours un sens — l'état d'un élément de travail, et rien d'autre. C'est un outil d'opérations, pas un produit de persuasion : densité et lisibilité priment sur l'expression. Surfaces plates sans ombre, chiffres réellement tabulaires, une seule famille de traits pour les icônes. Le ton des composants est précis et sans décor.",
+    "overview": "Dragon Board est un espace de travail opérationnel : les tâches, les révisions et les actions restent faciles à repérer. La navigation marine, le bleu Nexus et une touche orange donnent une identité commune aux vues, sans remplacer les informations par des éléments décoratifs.",
     "keyCharacteristics": [
-      "Fond charcoal/graphite sombre, jamais de blanc pur ni de dégradé.",
-      "Trois couleurs réservées exclusivement au sens des données — jamais un accent générique.",
-      "Un accent d'interaction neutre pour toute action/sélection/focus.",
-      "Chiffres en police mono tabulaire partout où une donnée est comptée ou mesurée.",
-      "Hiérarchie typographique portée par le poids et la casse, pas par une prolifération de tailles."
+      "Mode sombre par défaut et mode clair au choix.",
+      "Surfaces bordées, typographie utilitaire et densité adaptée aux données.",
+      "Les données manquantes ou partielles restent distinguables d'une valeur nulle."
     ],
-    "rules": [
-      { "name": "La Règle de la Donnée Seule", "body": "Les trois couleurs de statut ne décorent jamais un bouton, un lien, un focus ou une sélection de navigation.", "section": "colors" },
-      { "name": "La Règle du Rang par le Poids", "body": "La hiérarchie entre deux textes du même registre se joue au poids et à la casse, jamais à une taille intermédiaire inventée. Échelle fermée à 4 crans : 11 / 13 / 19 / 26px.", "section": "typography" },
-      { "name": "La Règle du Plat par Défaut", "body": "Aucun box-shadow n'apparaît dans le système. Une surface se distingue par sa teinte de fond et sa bordure, jamais par une ombre.", "section": "elevation" }
-    ],
+    "rules": [],
     "dos": [
-      "Do réserver --amber / --red / --blue exclusivement à l'état réel d'un élément de travail.",
-      "Do utiliser --interactive pour toute action générique (bouton primaire, focus, curseur, lien, sélection de navigation).",
-      "Do afficher tout nombre compté ou mesuré en IBM Plex Mono avec font-variant-numeric: tabular-nums.",
-      "Do construire un taquet d'état comme un vrai élément structurel, jamais comme une bordure ou une ombre interne.",
-      "Do porter la hiérarchie de rang par le poids/la casse, dans l'échelle fermée à 4 tailles."
+      "Préserver le contraste, le focus clavier et les noms accessibles dans les deux thèmes.",
+      "Réutiliser les variables et composants existants pour garder une interface cohérente.",
+      "Afficher explicitement les erreurs et les données partielles."
     ],
     "donts": [
-      "Don't réutiliser une couleur de statut comme accent de marque, de focus ou de bouton générique.",
-      "Don't ajouter une barre sur un bord via border-left, box-shadow: inset ou un pseudo-élément — anti-pattern side-tab.",
-      "Don't utiliser un emoji ou un glyphe Unicode comme icône.",
-      "Don't introduire une ombre portée nulle part dans l'interface.",
-      "Don't ajouter une taille de police en dehors de l'échelle 11 / 13 / 19 / 26px."
+      "Ne pas présenter de données fictives ou incomplètes comme des résultats réels.",
+      "Ne pas faire dépendre la compréhension d'un état uniquement de sa couleur."
     ]
   }
 }

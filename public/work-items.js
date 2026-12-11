@@ -1,4 +1,4 @@
-/** @typedef {{id: number, title: string, state: string, project: string, changedDate: string | null, type?: string, parentId?: number, url?: string}} WorkItem */
+/** @typedef {{id: number, title: string, state: string, project: string, changedDate: string | null, type?: string, parentId?: number, url?: string, createdBy?: string}} WorkItem */
 /** @typedef {{item: WorkItem, children: WorkItemGroup[], contextOnly: boolean}} WorkItemGroup */
 
 const DEVELOPER_WORK_ITEM_STATES = new Set(['active', 'actif', 'revue de code', 'prêt au sprint', 'new']);
@@ -17,6 +17,11 @@ export function detectWorkload(title) {
 /** @param {{state: string}} item */
 export function isInMyCourt(item) {
   return DEVELOPER_WORK_ITEM_STATES.has(item.state.trim().toLowerCase());
+}
+
+/** Types Azure DevOps qui peuvent être investigués (bugs et issues). @param {string | undefined} type */
+export function isInvestigableType(type) {
+  return /^(?:bug|bogue|issue|probl[eè]me)$/i.test((type ?? '').trim());
 }
 
 /** @param {{state: string}} item */

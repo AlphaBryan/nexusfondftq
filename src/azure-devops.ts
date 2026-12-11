@@ -18,6 +18,7 @@ const workItemSchema = z.object({
     'System.State': z.string(),
     'System.WorkItemType': z.string(),
     'System.ChangedDate': z.string(),
+    'System.CreatedBy': z.object({ displayName: z.string().nullable().optional() }).nullable().optional(),
     'System.Parent': z.number().optional(),
     'System.TeamProject': z.string().optional(),
     'Microsoft.VSTS.Scheduling.OriginalEstimate': z.number().finite().nonnegative().nullable().optional(),
@@ -31,10 +32,19 @@ const pullRequestSchema = z.object({
   repository: z.object({ id: z.string(), name: z.string() }),
   reviewers: z.array(z.object({ id: z.string(), vote: z.number().optional() })).optional(),
   mergeStatus: z.string().optional(),
+  isDraft: z.boolean().optional(),
+  lastMergeCommit: z.object({ commitId: z.string().nullable().optional() }).nullable().optional(),
+});
+const pullRequestBuildSchema = z.object({
+  id: z.number().int().positive(),
+  definition: z.object({ id: z.number().int().positive(), name: z.string() }),
+  status: z.string(),
+  result: z.string().nullable().optional(),
+  sourceVersion: z.string().nullable().optional(),
 });
 const pullRequestStatusSchema = z.object({
   id: z.number().optional(),
-  state: z.enum(['notApplicable', 'notSet', 'pending', 'succeeded', 'failed', 'error', 'canceled', 'cancelled', 'notFound']),
+  state: z.enum(['notApplicable', 'notSet', 'pending', 'succeeded', 'failed', 'error', 'canceled', 'cancelled', 'notFound']).nullable().optional(),
   context: z.object({ name: z.string(), genre: z.string().optional() }).optional(),
   description: z.string().optional(),
   iterationId: z.number().int().positive().optional(),
@@ -42,8 +52,14 @@ const pullRequestStatusSchema = z.object({
 });
 const prThreadSchema = z.object({
   id: z.number().optional(),
+  status: z.string().optional(),
+  isDeleted: z.boolean().optional(),
   isResolved: z.boolean().optional(),
   comments: z.array(z.object({ id: z.number().optional(), commentType: z.string().optional(), isDeleted: z.boolean().optional() })).default([]),
+});
+const policyEvaluationSchema = z.object({
+  status: z.enum(['queued', 'running', 'approved', 'rejected', 'notApplicable', 'broken']),
+  configuration: z.object({ isBlocking: z.boolean(), isEnabled: z.boolean().optional() }),
 });
 type Project = z.infer<typeof projectSchema>;
 
@@ -55,6 +71,7 @@ interface WorkItem {
   project: string;
   url: string;
   changedDate: string;
+  createdBy?: string;
   parentId?: number;
   effort?: { revision: number; originalEstimate: number | null; remaining: number | null; completed: number | null; updatedAt?: string | null };
 }
@@ -80,7 +97,16 @@ export interface AzureDashboard {
     reviewerVote?: number | null;
     reviewerVotes?: { approved: number; suggestions: number; waitingForAuthor: number; rejected: number; noVote: number };
     mergeStatus?: string | null;
-    checks?: Array<{ name: string; state: z.infer<typeof pullRequestStatusSchema>['state']; description?: string }>;
+    isDraft?: boolean;
+    policyStatus?: 'approved' | 'pending' | 'blocked';
+    pipelinesAvailable?: boolean;
+    pipelines?: Array<{
+      name: string;
+      url: string;
+      status: 'succeeded' | 'failed' | 'pending' | 'canceled' | 'partiallySucceeded' | 'unknown';
+      freshness: 'current' | 'outdated' | 'unknown';
+    }>;
+    checks?: Array<{ name: string; state: NonNullable<z.infer<typeof pullRequestStatusSchema>['state']> | 'unknown'; description?: string }>;
     checksAvailable?: boolean;
   }>;
   errors: Array<{ project: string; section: string; message: string }>;
@@ -191,20 +217,88 @@ export async function getAzureDashboard(
       `/${projectPath}/_apis/git/repositories/${encodeURIComponent(repositoryId)}/pullRequests/${pullRequestId}/threads?api-version=7.1`,
       collection(prThreadSchema),
     );
-    const comments = threads.data.value.flatMap((thread) => thread.comments
+    const visibleThreads = threads.data.value.filter((thread) => !thread.isDeleted);
+    const comments = visibleThreads.flatMap((thread) => thread.comments
       .filter((comment) => comment.commentType !== 'system' && !comment.isDeleted)
       .map((comment) => thread.id !== undefined && comment.id !== undefined ? `${thread.id}:${comment.id}` : null));
-    const activeThreads = threads.data.value.filter((thread) =>
+    const activeThreads = visibleThreads.filter((thread) =>
       thread.comments.some((comment) => comment.commentType !== 'system' && !comment.isDeleted));
-    const unresolvedThreadsAvailable = activeThreads.every((thread) => typeof thread.isResolved === 'boolean');
+    const threadResolved = (thread: z.infer<typeof prThreadSchema>) => {
+      if (thread.status === 'active' || thread.status === 'pending') return false;
+      if (['fixed', 'wontFix', 'closed', 'byDesign'].includes(thread.status ?? '')) return true;
+      if (thread.status === undefined && typeof thread.isResolved === 'boolean') return thread.isResolved;
+      return null;
+    };
+    const resolvedStates = activeThreads.map(threadResolved);
+    const unresolvedThreadsAvailable = resolvedStates.every((resolved) => resolved !== null);
     return {
       commentCount: comments.length,
       ...(comments.every((id): id is string => id !== null) ? { commentIds: comments } : {}),
       unresolvedThreadsAvailable,
       ...(unresolvedThreadsAvailable
-        ? { unresolvedThreadCount: activeThreads.filter((thread) => !thread.isResolved).length }
+        ? { unresolvedThreadCount: resolvedStates.filter((resolved) => resolved === false).length }
         : {}),
     };
+  }
+
+  async function loadPolicies(projectPath: string, projectId: string, pullRequestId: number) {
+    const evaluations: z.infer<typeof policyEvaluationSchema>[] = [];
+    for (let skip = 0; ; skip += PAGE_SIZE) {
+      const params = new URLSearchParams({
+        artifactId: `vstfs:///CodeReview/CodeReviewId/${projectId}/${pullRequestId}`,
+        'api-version': '7.1-preview.1',
+        '$top': String(PAGE_SIZE),
+        '$skip': String(skip),
+      });
+      const page = await call(`/${projectPath}/_apis/policy/evaluations?${params}`, collection(policyEvaluationSchema));
+      evaluations.push(...page.data.value);
+      if (page.data.value.length < PAGE_SIZE) break;
+    }
+    const blocking = evaluations.filter(({ configuration }) => configuration.isBlocking && configuration.isEnabled !== false);
+    if (blocking.some(({ status }) => status === 'rejected' || status === 'broken')) return 'blocked' as const;
+    if (blocking.some(({ status }) => status === 'queued' || status === 'running')) return 'pending' as const;
+    return 'approved' as const;
+  }
+
+  async function loadPullRequestBuilds(projectPath: string, item: z.infer<typeof pullRequestSchema>) {
+    const builds = new Map<number, z.infer<typeof pullRequestBuildSchema>>();
+    const seenTokens = new Set<string>();
+    let continuation: string | null = null;
+    do {
+      const params = new URLSearchParams({
+        'api-version': '7.1',
+        branchName: `refs/pull/${item.pullRequestId}/merge`,
+        repositoryId: item.repository.id,
+        repositoryType: 'TfsGit',
+        queryOrder: 'queueTimeDescending',
+        maxBuildsPerDefinition: '1',
+        '$top': String(PAGE_SIZE),
+      });
+      if (continuation) params.set('continuationToken', continuation);
+      const page = await call(`/${projectPath}/_apis/build/builds?${params}`, collection(pullRequestBuildSchema));
+      for (const build of page.data.value) {
+        if (!builds.has(build.definition.id)) builds.set(build.definition.id, build);
+      }
+      continuation = page.response.headers.get('x-ms-continuationtoken');
+      if (continuation && seenTokens.has(continuation)) throw new Error('Azure DevOps : pagination des pipelines invalide');
+      if (continuation) seenTokens.add(continuation);
+    } while (continuation);
+
+    return [...builds.values()].map((build): NonNullable<AzureDashboard['pullRequests'][number]['pipelines']>[number] => {
+      const status = build.status === 'completed'
+        ? (['succeeded', 'failed', 'canceled', 'partiallySucceeded'] as const).find((result) => result === build.result) ?? 'unknown'
+        : ['inProgress', 'notStarted', 'postponed', 'cancelling'].includes(build.status) ? 'pending' : 'unknown';
+      const currentCommit = item.mergeStatus === 'succeeded' ? item.lastMergeCommit?.commitId : undefined;
+      const freshness = currentCommit && build.sourceVersion
+        ? currentCommit.toLowerCase() === build.sourceVersion.toLowerCase() ? 'current' : 'outdated'
+        : 'unknown';
+      return {
+        name: build.definition.name,
+        url: `${ORGANIZATION}/${projectPath}/_build/results?buildId=${build.id}`,
+        status,
+        freshness,
+      };
+    });
   }
 
   const { identity, projects } = await loadScope(call);
@@ -227,7 +321,7 @@ export async function getAzureDashboard(
             collection(workItemSchema),
             {
               ids: ids.slice(i, i + 200),
-              fields: ['System.Title', 'System.State', 'System.WorkItemType', 'System.ChangedDate', 'System.Parent',
+              fields: ['System.Title', 'System.State', 'System.WorkItemType', 'System.ChangedDate', 'System.CreatedBy', 'System.Parent',
                 'Microsoft.VSTS.Scheduling.OriginalEstimate', 'Microsoft.VSTS.Scheduling.RemainingWork', 'Microsoft.VSTS.Scheduling.CompletedWork'],
               errorPolicy: 'Fail',
             },
@@ -240,6 +334,7 @@ export async function getAzureDashboard(
             project: project.name,
             url: `${ORGANIZATION}/${projectPath}/_workitems/edit/${item.id}`,
             changedDate: item.fields['System.ChangedDate'],
+            createdBy: item.fields['System.CreatedBy']?.displayName?.trim() || undefined,
             parentId: item.fields['System.Parent'],
             ...(item.rev && item.fields['System.WorkItemType'].trim().toLowerCase() === 'task' && item.fields['System.Parent']
               ? { effort: {
@@ -304,7 +399,7 @@ export async function getAzureDashboard(
               collection(workItemSchema),
               {
                 ids: batchIds,
-                fields: ['System.Title', 'System.State', 'System.WorkItemType', 'System.ChangedDate', 'System.TeamProject'],
+                fields: ['System.Title', 'System.State', 'System.WorkItemType', 'System.ChangedDate', 'System.CreatedBy', 'System.TeamProject'],
                 errorPolicy: 'Omit',
               },
             );
@@ -325,6 +420,7 @@ export async function getAzureDashboard(
                 project: parentProject,
                 url: `${ORGANIZATION}/${encodeURIComponent(parentProject)}/_workitems/edit/${item.id}`,
                 changedDate: item.fields['System.ChangedDate'],
+                createdBy: item.fields['System.CreatedBy']?.displayName?.trim() || undefined,
               });
             }
           } catch (error) {
@@ -398,20 +494,32 @@ export async function getAzureDashboard(
                 if (!previous || currentIteration > previousIteration
                   || (currentIteration === previousIteration && currentDate >= previousDate)) latest.set(key, status);
                 return latest;
-              }, new Map<string, z.infer<typeof pullRequestStatusSchema>>()).values()].map(({ state, context, description }) => ({
+              }, new Map<string, z.infer<typeof pullRequestStatusSchema>>()).values()].map(({ state, context, description }): NonNullable<AzureDashboard['pullRequests'][number]['checks']>[number] => ({
                 name: context?.name ?? 'Vérification',
-                state,
+                state: state ?? 'unknown',
                 ...(description ? { description } : {}),
               })),
               failed: false,
               error: null as unknown,
             }), (error: unknown) => ({ checks: undefined, failed: true, error }));
-            const [comments, statuses] = await Promise.all([commentsTask, statusesTask]);
+            const policiesTask = loadPolicies(projectPath, project.id, item.pullRequestId)
+              .then((value) => ({ value, failed: false, error: null as unknown }),
+                (error: unknown) => ({ value: undefined, failed: true, error }));
+            const pipelinesTask = loadPullRequestBuilds(projectPath, item)
+              .then((value) => ({ value, failed: false, error: null as unknown }),
+                (error: unknown) => ({ value: undefined, failed: true, error }));
+            const [comments, statuses, policies, pipelines] = await Promise.all([commentsTask, statusesTask, policiesTask, pipelinesTask]);
             if (comments.failed) {
               detailErrors[index]!.push({ project: project.name, section: 'Commentaires PR', message: `!${item.pullRequestId} : ${message(comments.error)}` });
             }
             if (statuses.failed) {
               detailErrors[index]!.push({ project: project.name, section: 'Vérifications PR', message: `!${item.pullRequestId} : ${message(statuses.error)}` });
+            }
+            if (policies.failed) {
+              detailErrors[index]!.push({ project: project.name, section: 'Politiques PR', message: `!${item.pullRequestId} : ${message(policies.error)}` });
+            }
+            if (pipelines.failed) {
+              detailErrors[index]!.push({ project: project.name, section: 'Pipelines PR', message: `!${item.pullRequestId} : ${message(pipelines.error)}` });
             }
             const reviewer = item.reviewers?.find(({ id }) => id.toLowerCase() === identity.data.authenticatedUser.id.toLowerCase());
             const reviewerVotes = item.reviewers?.reduce((votes, reviewer) => {
@@ -435,6 +543,10 @@ export async function getAzureDashboard(
               reviewerVote: reviewer?.vote ?? null,
               ...(reviewerVotes ? { reviewerVotes } : {}),
               mergeStatus: item.mergeStatus ?? null,
+              ...(item.isDraft !== undefined ? { isDraft: item.isDraft } : {}),
+              ...(policies.value ? { policyStatus: policies.value } : {}),
+              pipelinesAvailable: !pipelines.failed,
+              ...(pipelines.value ? { pipelines: pipelines.value } : {}),
               ...(statuses.checks ? { checks: statuses.checks } : {}),
               checksAvailable: !statuses.failed,
             };
