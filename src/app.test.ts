@@ -3,10 +3,11 @@ import { runInNewContext } from 'node:vm';
 import { describe, expect, it, vi } from 'vitest';
 
 class Element {
+  static activeElement?: Element;
   children: Element[] = [];
   parentElement?: Element;
   content = { childNodes: [] };
-  listeners: Record<string, (event?: { preventDefault: () => void; key?: string; stopPropagation?: () => void }) => unknown> = {};
+  listeners: Record<string, (event?: { preventDefault: () => void; key?: string; stopPropagation?: () => void; pointerType?: string; target?: Element }) => unknown> = {};
   className = '';
   textContent = '';
   disabled = false;
@@ -15,7 +16,9 @@ class Element {
   open = false;
   value = '';
   attributes: Record<string, string> = {};
-  style: Record<string, string> = {};
+  style: Record<string, string | ((name: string, value: string) => void)> = {
+    setProperty: (name: string, value: string) => { this.style[name] = value; },
+  };
 
   constructor(public tag: string) {}
 
@@ -26,17 +29,37 @@ class Element {
   get firstElementChild(): Element {
     return new Element('svg');
   }
+  get lastElementChild(): Element | undefined { return this.children[this.children.length - 1]; }
   getAttribute(name: string): string | undefined { return this.attributes[name]; }
+  removeAttribute(name: string): void { delete this.attributes[name]; }
   remove(): void { if (this.parentElement) this.parentElement.children = this.parentElement.children.filter((child) => child !== this); }
   setAttribute(name: string, value: string): void { this.attributes[name] = value; }
   addEventListener(name: string, callback: () => unknown): void {
-    this.listeners[name] = callback;
+    const previous = this.listeners[name];
+    this.listeners[name] = (event) => {
+      const actual = event ?? { currentTarget: this, preventDefault() {}, stopPropagation() {} };
+      const result = previous?.(actual);
+      const next = (callback as (event: unknown) => unknown)(actual);
+      return result && typeof (result as Promise<unknown>).then === 'function' ? result : next;
+    };
   }
   appendChild(child: Element): void {
-    if (this.tag === 'body') child.parentElement = this;
+    child.remove();
+    child.parentElement = this;
     this.children.push(child);
   }
-  focus(): void {}
+  contains(child?: Element): boolean { return this === child || this.children.some((item) => item.contains(child)); }
+  closest(selector: string): Element | undefined {
+    if (selector === 'dialog[open]' && this.tag === 'dialog' && this.open) return this;
+    return this.parentElement?.closest(selector);
+  }
+  querySelector(selector: string): Element | undefined {
+    return find(this, (item) => selector.startsWith('.') && item.className.split(' ').includes(selector.slice(1)));
+  }
+  getBoundingClientRect(): { left: number; top: number; width: number; height: number; right: number; bottom: number } {
+    return { left: 100, top: 100, width: 80, height: 32, right: 180, bottom: 132 };
+  }
+  focus(): void { Element.activeElement = this; }
   select(): void {}
   showModal(): void { this.open = true; }
   close(): void { this.open = false; }
@@ -60,6 +83,7 @@ const response = (body: object, status = 200) =>
   new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
 
 function app(fetchMock: typeof fetch, session = new Map<string, string>(), storage = new Map<string, string>(), options: {
+  notesFetch?: typeof fetch;
   overviewCalendar?: typeof fetch;
   writeClipboard?: (text: string) => Promise<void>;
   writeRichClipboard?: (items: Array<{ getType: (type: string) => Promise<Blob> }>) => Promise<void>;
@@ -77,15 +101,17 @@ function app(fetchMock: typeof fetch, session = new Map<string, string>(), stora
 } = {}) {
   const root = new Element('root');
   const body = new Element('body');
+  const windowListeners = new Map<string, Set<(event: never) => void>>();
   body.appendChild(root);
   body.attributes = root.attributes;
   const scope = readFileSync(new URL('../public/work-items.js', import.meta.url), 'utf8').replace(/^export /gm, '');
   const source = scope + '\n' + readFileSync(new URL('../public/app.js', import.meta.url), 'utf8')
     .replace(/^import .*;\r?\n/gm, '')
-    .replace(/\r?\ninit\(\);\s*$/, '\nglobalThis.testApp = { renderInvestigationFix, renderInvestigationCode, renderStatsRanks, renderBadge, statisticsRank, state, navigate, renderOverview, refreshAzure, refreshPullRequestHistory, renderConnections, openCalendar, syncCalendar, openAnalysis, openStatistics, init, readWorkTime, workTimeTotals, renderTimeCells, effortAlerts, renderFindings, setEstimates: (estimates, loading = false, error = "") => { estimateTracking = { estimates, loading, error }; }, updateTimes: () => timeIndicators.forEach((update) => update()) };');
+    .replace(/\r?\ninit\(\);\s*$/, '\nglobalThis.testApp = { renderRowActions, calendarTaskBreakdown, renderCalendar, calendarTaskPicker, renderInvestigationFix, renderInvestigationCode, renderStatsRanks, renderBadge, statisticsRank, state, navigate, renderOverview, refreshAzure, refreshPullRequestHistory, renderConnections, openCalendar, syncCalendar, openAnalysis, openStatistics, init, readWorkTime, workTimeTotals, renderTimeCells, effortAlerts, renderFindings, setEstimates: (estimates, loading = false, error = "") => { estimateTracking = { estimates, loading, error }; }, updateTimes: () => timeIndicators.forEach((update) => update()) };');
   const context = {
     document: {
       body,
+      get activeElement() { return Element.activeElement; },
       documentElement: { clientWidth: 800 },
       get visibilityState() { return options.visibilityState?.() ?? 'visible'; },
       getElementById: () => root,
@@ -126,12 +152,15 @@ function app(fetchMock: typeof fetch, session = new Map<string, string>(), stora
       writeText: options.writeClipboard ?? (async () => {}),
       ...(options.writeRichClipboard ? { write: options.writeRichClipboard } : {}),
     } },
-    fetch: (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => String(input).endsWith('/api/calendar?overview=1')
+    fetch: (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => String(input).includes('/api/notes/')
+      ? options.notesFetch?.(input, init) ?? Promise.resolve(response({ counts: {}, notes: [] }))
+      : String(input).endsWith('/api/calendar?overview=1')
       ? options.overviewCalendar?.(input, init) ?? Promise.resolve(response({ range: { currentWeek: '2026-12-07', today: '2026-12-10' }, entries: [] }))
       : String(input).includes('/api/connections/azure-portal')
       ? options.portalFetch?.(input, init) ?? Promise.resolve(response({ connected: false, subscriptionId: null, subscriptions: [] }))
       : fetchMock(input, init),
     window: {
+      innerWidth: 800,
       innerHeight: 700,
       setInterval: options.setInterval ?? (() => 1),
       clearInterval: options.clearInterval ?? (() => {}),
@@ -141,21 +170,28 @@ function app(fetchMock: typeof fetch, session = new Map<string, string>(), stora
       }),
       clearTimeout: options.clearTimeout ?? (() => {}),
       requestAnimationFrame: (callback: () => void) => { callback(); return 1; },
-      addEventListener: () => {},
-      removeEventListener: () => {},
+      addEventListener: (name: string, callback: (event: never) => void) => {
+        if (!windowListeners.has(name)) windowListeners.set(name, new Set());
+        windowListeners.get(name)!.add(callback);
+      },
+      removeEventListener: (name: string, callback: (event: never) => void) => windowListeners.get(name)?.delete(callback),
       open: options.openWindow ?? (() => null),
       confirm: options.confirm ?? (() => true),
     },
   };
   runInNewContext(source, context);
-  return { root: body, ...((context as typeof context & {
+  return { root: body, windowListeners, ...((context as typeof context & {
     testApp: {
+      renderRowActions: (subject: string, buttons: Element[]) => Element;
+      calendarTaskPicker: (tasks: object[], entries: object[], start: string, editing?: object) => { element: Element; input: Element; selected: () => { id: number } | null };
       renderInvestigationFix: (fix: object | null, onFix: () => void) => Element;
       renderInvestigationCode: (investigation: object) => Element;
       renderStatsRanks: (stats: object) => Element;
       renderBadge: (badge: object, stats?: object) => Element;
       statisticsRank: (stats: object) => number;
-      state: { activeNav: string; azure: object | null; azureError: string | null; azureConnectionRevision: string | null; resolvedActions: object[] };
+      state: { activeNav: string; azure: object | null; azureError: string | null; azureConnectionRevision: string | null; resolvedActions: object[]; calendar: { entries: object[]; range: { start: string; currentWeek: string; today: string } } | null; calendarWeek: string };
+      calendarTaskBreakdown: (entries: object[]) => { rows: Array<{ key: string; title: string; workItemId: number | null; hours: number; days: number; share: number; dailyHours: Array<[string, number]> }>; totalHours: number; entriesWithoutHours: number };
+      renderCalendar: () => void;
       navigate: (id: string) => void;
       renderOverview: (options?: object) => void;
       refreshAzure: () => Promise<void>;
@@ -499,7 +535,7 @@ describe('pull requests à réviser', () => {
     expect(table.attributes.tabindex).toBe('0');
     const header = find(section, (element) => element.className === 'rack-head')!;
     expect(header.children.map((cell) => cell.children[0]?.textContent)).toEqual([
-      'ID', 'Titre', 'Dépôt', 'Mon vote', 'Mes commentaires', 'Fusion',
+      'ID', 'Titre', 'Dépôt', 'Mon vote', 'Mes commentaires', 'Fusion', 'Actions',
     ]);
     const cells = find(section, (element) => element.className === 'strip pr-review-row')!.children[1]!.children;
     expect(cells).toHaveLength(header.children.length);
@@ -588,7 +624,7 @@ describe('pull requests à réviser', () => {
     expect(find(ui.root, (element) => element.textContent === 'Problème détecté')).toBeUndefined();
   });
 
-  it('range la copie de la demande de revue dans une colonne Actions de mes PR seulement', () => {
+  it('réserve la dernière colonne aux actions des deux listes de PR', () => {
     const base = { title: 'PR', project: 'Projet', repository: 'Repo', url: 'https://example.com/pr', commentCount: 0 };
     const ui = app(vi.fn());
     ui.state.azure = { ...dashboard, pullRequests: [
@@ -601,7 +637,10 @@ describe('pull requests à réviser', () => {
     const actions = find(row(1), (element) => element.className === 'c-actions')!;
     expect(namedButton(actions, 'Copier la demande de revue')).toBeDefined();
     expect(namedButton(row(2), 'Copier la demande de revue')).toBeUndefined();
-    expect(find(row(2), (element) => element.className === 'c-actions')).toBeUndefined();
+    const reviewCells = row(2).children[1]!.children;
+    const reviewActions = reviewCells[reviewCells.length - 1]!;
+    expect(reviewActions.className).toBe('c-actions');
+    expect(find(reviewActions, (element) => element.className === 'note-button')).toBeDefined();
   });
 
   it('distingue zéro commentaire, données inconnues et statut de fusion incomplet', () => {
@@ -713,6 +752,168 @@ function badge(root: Element, label = 'Éléments de travail') {
 function namedButton(root: Element, text: string) {
   return find(root, (element) => element.tag === 'button' && (element.textContent === text || element.attributes['aria-label']?.startsWith(`${text} pour la PR`) || element.children.some((child) => child.textContent === text)))!;
 }
+
+describe('recherche de tâches du calendrier', () => {
+  const tasks = [
+    { id: 123, title: 'Révision sécurité réseau', state: 'Active', changedDate: '2026-12-09T12:00:00Z', url: 'https://example.com/123' },
+    { id: 456, title: 'Réseau client', state: 'Terminé', changedDate: '2026-12-01T12:00:00Z', url: 'https://example.com/456' },
+    { id: 789, title: 'Autre tâche', state: 'Terminé', changedDate: '2026-11-01T12:00:00Z', url: 'https://example.com/789' },
+  ];
+  const entries = [{ date: '2026-12-02', workItemId: 456 }];
+  const text = (element: Element): string => element.textContent + element.children.map(text).join('');
+  const options = (element: Element): Element[] => {
+    const found: Element[] = [];
+    const visit = (node: Element) => { if (node.attributes.role === 'option') found.push(node); node.children.forEach(visit); };
+    visit(element); return found;
+  };
+  const setup = (editing?: object) => app(vi.fn()).calendarTaskPicker(tasks, entries, '2026-12-07', editing);
+
+  it('filtre par numéro et par mots sans accents et surligne les correspondances', () => {
+    const picker = setup();
+    for (const query of ['#123', '123', 'RESEAU securite']) {
+      picker.input.value = query; picker.input.listeners.input!();
+      const results = options(picker.element);
+      expect(results).toHaveLength(2);
+      expect(text(results[0]!)).toContain('#123');
+      expect(find(results[0]!, (el) => el.tag === 'mark')).toBeDefined();
+    }
+    picker.input.value = 'reseau inconnu'; picker.input.listeners.input!();
+    expect(options(picker.element)).toHaveLength(1);
+  });
+
+  it('classe les signaux et conserve les groupes en recherche', () => {
+    const picker = setup(); picker.input.listeners.focus!();
+    let results = options(picker.element);
+    expect(results.map(text)).toEqual([
+      expect.stringContaining('#123'), expect.stringContaining('#456'), expect.stringContaining('#789'),
+    ]);
+    expect(text(results[0]!)).toContain('Dans ta cour · Modifiée cette semaine');
+    expect(text(results[1]!)).toContain('Déjà au calendrier');
+    picker.input.value = 'reseau'; picker.input.listeners.input!();
+    results = options(picker.element);
+    expect(text(results[0]!)).toContain('#123');
+    expect(text(results[1]!)).toContain('#456');
+    expect(text(picker.element)).toContain('Probablement touchées cette semaine');
+  });
+
+  it('permet la navigation au clavier, la sélection et la saisie manuelle', () => {
+    const picker = setup(); picker.input.listeners.focus!();
+    const key = (key: string) => picker.input.listeners.keydown!({ key, preventDefault: () => {} });
+    key('ArrowDown'); key('ArrowDown'); key('Enter');
+    expect(picker.selected()?.id).toBe(456);
+    expect(picker.input.value).toContain('#456');
+    expect(text(picker.element)).not.toContain('T\u00e2che Azure s\u00e9lectionn\u00e9e');
+    expect(text(picker.element)).not.toContain('Effacer la s\u00e9lection');
+    picker.input.value = 'R\u00e9union \u00e9quipe'; picker.input.listeners.input!();
+    expect(picker.selected()).toBeNull();
+    const manual = options(picker.element).at(-1)!;
+    expect(text(manual)).toContain('Utiliser « Réunion équipe » comme saisie manuelle');
+    manual.listeners.click!();
+    expect(picker.selected()).toBeNull();
+    expect(picker.input.value).toBe('Réunion équipe');
+    picker.input.value = ''; picker.input.listeners.input!();
+    expect(picker.selected()).toBeNull();
+  });
+
+  it('conserve les charges utiles lors de l’ajout Azure et de la modification manuelle', async () => {
+    const calendar = { range: { start: '2026-11-23', currentWeek: '2026-11-30', end: '2026-12-06', today: '2026-12-06' },
+      entries: [{ id: 'm', date: '2026-12-01', title: 'Manuel initial' }] };
+    const fetchMock = vi.fn<typeof fetch>(async (input, init) => init?.method === 'POST' || init?.method === 'PUT'
+      ? response({}) : response(String(input).endsWith('/api/calendar') ? calendar : dashboard));
+    const ui = app(fetchMock);
+    ui.state.azure = { ...dashboard, workItems: tasks };
+    await ui.openCalendar();
+    namedButton(ui.root, 'Ajouter une tâche').listeners.click!();
+    const input = find(ui.root, (el) => el.attributes.id === 'calendar-task')!;
+    input.value = '123'; input.listeners.input!();
+    input.listeners.keydown!({ key: 'ArrowDown', preventDefault: () => {} });
+    input.listeners.keydown!({ key: 'Enter', preventDefault: () => {} });
+    await find(ui.root, (el) => el.tag === 'form')!.listeners.submit!({ preventDefault: () => {} });
+    const post = fetchMock.mock.calls.find(([, init]) => init?.method === 'POST')!;
+    expect(JSON.parse(String(post[1]?.body))).toEqual({ date: '2026-12-06', title: tasks[0]!.title, workItemId: 123, url: tasks[0]!.url });
+    namedButton(ui.root, 'Modifier').listeners.click!();
+    const manual = find(ui.root, (el) => el.attributes.id === 'calendar-task')!;
+    expect(manual.value).toBe('Manuel initial');
+    manual.value = 'Manuel modifié'; manual.listeners.input!();
+    await find(ui.root, (el) => el.tag === 'form')!.listeners.submit!({ preventDefault: () => {} });
+    const put = fetchMock.mock.calls.find(([, init]) => init?.method === 'PUT')!;
+    expect(JSON.parse(String(put[1]?.body))).toEqual({ date: '2026-12-01', title: 'Manuel modifié' });
+  });
+  it('préremplit les entrées Azure et manuelles', () => {
+    const azure = setup({ workItemId: 123, title: 'Ancien titre' });
+    expect(azure.selected()?.id).toBe(123);
+    expect(azure.input.value).toContain('Révision sécurité réseau');
+    const manual = setup({ title: 'Point équipe' });
+    expect(manual.selected()).toBeNull();
+    expect(manual.input.value).toBe('Point équipe');
+  });
+  it('ouvre et ferme la modale avec retour du focus', async () => {
+    const calendar = { range: { start: '2026-11-23', currentWeek: '2026-11-30', end: '2026-12-06', today: '2026-12-06' }, entries: [] };
+    const ui = app(vi.fn<typeof fetch>().mockResolvedValue(response(calendar)));
+    await ui.openCalendar();
+    const trigger = namedButton(ui.root, 'Ajouter une t\u00e2che');
+    trigger.listeners.click!();
+    const dialog = find(ui.root, (el) => el.className === 'calendar-dialog')!;
+    expect(dialog.open).toBe(true);
+    expect(Element.activeElement?.attributes.id).toBe('calendar-task');
+    dialog.listeners.cancel!({ preventDefault() {} });
+    expect(dialog.open).toBe(false);
+    expect(Element.activeElement).toBe(trigger);
+    trigger.listeners.click!();
+    namedButton(ui.root, 'Annuler').listeners.click!();
+    expect(Element.activeElement).toBe(trigger);
+    expect(find(ui.root, (el) => el.className === 'calendar-dialog')).toBeUndefined();
+  });
+
+  it('retire les champs Azure si le texte de la t\u00e2che li\u00e9e est modifi\u00e9', async () => {
+    const calendar = { range: { start: '2026-11-23', currentWeek: '2026-11-30', end: '2026-12-06', today: '2026-12-06' },
+      entries: [{ id: 'a', date: '2026-12-01', title: tasks[0]!.title, workItemId: 123, url: tasks[0]!.url }] };
+    const fetchMock = vi.fn<typeof fetch>(async (_input, init) => init?.method === 'PUT' ? response({}) : response(calendar));
+    const ui = app(fetchMock); ui.state.azure = { ...dashboard, workItems: tasks };
+    await ui.openCalendar();
+    namedButton(ui.root, 'Modifier').listeners.click!();
+    const dialog = find(ui.root, (el) => el.className === 'calendar-dialog')!;
+    expect(text(dialog)).not.toContain('T\u00e2che Azure s\u00e9lectionn\u00e9e');
+    expect(text(dialog)).not.toContain('Effacer la s\u00e9lection');
+    const input = find(dialog, (el) => el.attributes.id === 'calendar-task')!;
+    expect(input.value).toBe('#123 \u2014 R\u00e9vision s\u00e9curit\u00e9 r\u00e9seau');
+    input.value = 'T\u00e2che modifi\u00e9e'; input.listeners.input!();
+    await find(dialog, (el) => el.tag === 'form')!.listeners.submit!({ preventDefault() {} });
+    const put = fetchMock.mock.calls.find(([, init]) => init?.method === 'PUT')!;
+    expect(JSON.parse(String(put[1]?.body))).toEqual({ date: '2026-12-01', title: 'T\u00e2che modifi\u00e9e' });
+  });
+
+  it('conserve la charge utile Azure lorsque seule la dur\u00e9e change', async () => {
+    const calendar = { range: { start: '2026-11-23', currentWeek: '2026-11-30', end: '2026-12-06', today: '2026-12-06' },
+      entries: [{ id: 'a', date: '2026-12-01', title: tasks[0]!.title, workItemId: 123, url: tasks[0]!.url }] };
+    const fetchMock = vi.fn<typeof fetch>(async (_input, init) => init?.method === 'PUT' ? response({}) : response(calendar));
+    const ui = app(fetchMock); ui.state.azure = { ...dashboard, workItems: tasks }; await ui.openCalendar();
+    namedButton(ui.root, 'Modifier').listeners.click!();
+    const dialog = find(ui.root, (el) => el.className === 'calendar-dialog')!;
+    find(dialog, (el) => el.attributes.id === 'calendar-hours')!.value = '3';
+    await find(dialog, (el) => el.tag === 'form')!.listeners.submit!({ preventDefault() {} });
+    const put = fetchMock.mock.calls.find(([, init]) => init?.method === 'PUT')!;
+    expect(JSON.parse(String(put[1]?.body))).toEqual({ date: '2026-12-01', title: tasks[0]!.title, workItemId: 123, url: tasks[0]!.url, hours: 3 });
+  });
+
+  it('ne ferme le fond que lorsque le formulaire est intact', async () => {
+    const calendar = { range: { start: '2026-11-23', currentWeek: '2026-11-30', end: '2026-12-06', today: '2026-12-06' }, entries: [] };
+    const ui = app(vi.fn<typeof fetch>().mockResolvedValue(response(calendar))); await ui.openCalendar();
+    const trigger = namedButton(ui.root, 'Ajouter une t\u00e2che'); trigger.listeners.click!();
+    let dialog = find(ui.root, (el) => el.className === 'calendar-dialog')!;
+    Object.assign(dialog, { getBoundingClientRect: () => ({ left: 10, top: 10, right: 100, bottom: 100 }) });
+    const input = find(dialog, (el) => el.attributes.id === 'calendar-task')!;
+    input.value = 'brouillon'; input.listeners.input!();
+    dialog.listeners.click!({ target: dialog, clientX: 0, clientY: 0 } as never);
+    expect(dialog.open).toBe(true);
+    namedButton(dialog, 'Annuler').listeners.click!(); trigger.listeners.click!();
+    dialog = find(ui.root, (el) => el.className === 'calendar-dialog')!;
+    Object.assign(dialog, { getBoundingClientRect: () => ({ left: 10, top: 10, right: 100, bottom: 100 }) });
+    dialog.listeners.click!({ target: dialog, clientX: 0, clientY: 0 } as never);
+    expect(dialog.open).toBe(false); expect(Element.activeElement).toBe(trigger);
+  });
+
+});
 
 describe('aide et avis', () => {
   const topic = (root: Element, title: string) => find(root, (element) => element.className === 'help-topic'
@@ -871,8 +1072,8 @@ describe('navigation du tableau de bord', () => {
     const buttonFor = (id: number) => find(ui.root, (element) => element.attributes['aria-label'] === `Vérifier le déploiement de la PR !${id}`)!;
     const statusFor = (id: number) => {
       const history = find(ui.root, (element) => element.className === 'pr-history')!;
-      const control = find(history, (element) => element.className === 'deployment-control' && element.children.includes(buttonFor(id)))!;
-      return control.children[1]!;
+      const row = find(history, (element) => element.className === 'strip' && !!find(element, (child) => child.textContent === `!${id}`))!;
+      return find(row, (element) => element.className.startsWith('deployment-status'))!;
     };
     await vi.waitFor(() => expect(statusFor(10).textContent).toBe('Déployé'));
     expect(statusFor(10).className).toContain('deployed');
@@ -2175,7 +2376,13 @@ describe('navigation du tableau de bord', () => {
     expect(find(history, (element) => element.attributes['aria-label'] === 'Vérifier le déploiement de la PR !12')).toBeUndefined();
     const header = find(history, (element) => element.className === 'rack-head')!;
     expect(header.children[2]?.children[0]?.textContent).toBe('Dépôt');
-    expect(header.children.map((cell) => cell.children[0]?.textContent)).toEqual(['ID', 'Titre', 'Dépôt', 'Créée le', 'Déploiement']);
+    expect(header.children.map((cell) => cell.children[0]?.textContent)).toEqual(['ID', 'Titre', 'Dépôt', 'Créée le', 'Déploiement', 'Actions']);
+    const cells = find(history, (element) => element.className === 'strip')!.children[1]!.children;
+    expect(cells).toHaveLength(header.children.length);
+    expect(find(cells[4]!, (element) => element.className.startsWith('deployment-status'))).toBeDefined();
+    expect(find(cells[4]!, (element) => element.className === 'row-actions-trigger')).toBeUndefined();
+    expect(find(cells[5]!, (element) => element.className === 'row-actions-trigger')).toBeDefined();
+    expect(find(history, (element) => element.attributes.role === 'region')?.attributes.tabindex).toBe('0');
     const repository = find(history, (element) => element.className === 'c-project' && element.attributes.title === 'Repo');
     expect(repository?.children[0]?.textContent).toBe('Repo');
     expect(find(history, (element) => element.textContent === 'Projet')).toBeUndefined();
@@ -2202,7 +2409,72 @@ describe('navigation du tableau de bord', () => {
     fail = false;
     namedButton(ui.root, 'Actualiser').listeners.click!();
     await vi.waitFor(() => expect(find(ui.root, (element) => element.textContent === 'Projet — Historique PR : Accès refusé')).toBeDefined());
+    const history = find(ui.root, (element) => element.className === 'pr-history')!;
+    expect(find(history, (element) => element.className === 'empty')?.attributes['aria-colspan']).toBe('6');
     expect(fetchMock.mock.calls.filter(([input]) => String(input).endsWith('/history'))).toHaveLength(2);
+  });
+
+  it('additionne les heures de la semaine affichée, y compris la fin de semaine, et signale les heures manquantes', async () => {
+    const calendar = {
+      range: { start: '2026-11-23', currentWeek: '2026-11-30', end: '2026-12-06', today: '2026-12-06' },
+      entries: [
+        { id: 'old', date: '2026-11-25', title: 'Avant', hours: 2 },
+        { id: 'a', date: '2026-11-30', title: 'A', hours: 4.5 },
+        { id: 'b', date: '2026-11-30', title: 'B', hours: 1.5 },
+        { id: 'c', date: '2026-12-01', title: 'C', hours: 4 },
+        { id: 'd', date: '2026-12-02', title: 'Sans heures' },
+        { id: 'e', date: '2026-12-05', title: 'Samedi', hours: 1 },
+      ],
+    };
+    const ui = app(async (input) => response(String(input).endsWith('/api/calendar') ? calendar
+      : String(input).endsWith('/api/calendar/sync') ? { added: 0 } : dashboard));
+    await ui.openCalendar();
+    await ui.syncCalendar();
+    const text = (name: string) => find(ui.root, (element) => element.className === name)?.children[0]?.textContent;
+    expect(text('calendar-day-total')).toBe('6 h / 7,5 h');
+    expect(text('calendar-week-total')).toBe('11 h / 37,5 h');
+    expect(text('calendar-week-state')).toBe('26,5 h restantes');
+    expect(text('calendar-hours-note')).toContain('pas d’heures');
+    const bar = find(ui.root, (element) => element.attributes.role === 'progressbar')!;
+    expect(bar.attributes['aria-valuenow']).toBe('11');
+    expect(bar.attributes['aria-valuetext']).toContain('26,5 h restantes');
+    namedButton(ui.root, 'Semaine précédente').listeners.click!();
+    expect(text('calendar-week-total')).toBe('2 h / 37,5 h');
+    expect(text('calendar-hours-note')).toBeUndefined();
+  });
+
+  it('actualise les totaux après modification et distingue les objectifs atteints ou dépassés', async () => {
+    const calendar = {
+      range: { start: '2026-11-23', currentWeek: '2026-11-30', end: '2026-12-06', today: '2026-12-02' },
+      entries: [{ id: 'a', date: '2026-11-30', title: 'A', hours: 4 },
+        { id: 'b', date: '2026-12-01', title: 'B', hours: 20 },
+        { id: 'c', date: '2026-12-02', title: 'C', hours: 10 }],
+    };
+    const ui = app(async (input, init) => {
+      if (init?.method === 'PUT') {
+        const body = JSON.parse(String(init.body)) as { hours: number };
+        calendar.entries[0]!.hours = body.hours;
+        return response(calendar.entries[0]!);
+      }
+      return response(String(input).endsWith('/api/calendar') ? calendar
+        : String(input).endsWith('/api/calendar/sync') ? { added: 0 } : dashboard);
+    });
+    await ui.openCalendar();
+    await ui.syncCalendar();
+    const text = (name: string) => find(ui.root, (element) => element.className === name)?.children[0]?.textContent;
+    namedButton(ui.root, 'Modifier').listeners.click!();
+    find(ui.root, (element) => element.attributes.id === 'calendar-hours')!.value = '7.5';
+    await find(ui.root, (element) => element.tag === 'form')!.listeners.submit!({ preventDefault: () => {} });
+    expect(text('calendar-day-total')).toBe('7,5 h / 7,5 h');
+    expect(text('calendar-week-total')).toBe('37,5 h / 37,5 h');
+    expect(text('calendar-week-state')).toBe('Objectif atteint');
+    namedButton(ui.root, 'Modifier').listeners.click!();
+    find(ui.root, (element) => element.attributes.id === 'calendar-hours')!.value = '8';
+    await find(ui.root, (element) => element.tag === 'form')!.listeners.submit!({ preventDefault: () => {} });
+    expect(text('calendar-week-state')).toBe('Objectif dépassé');
+    const bar = find(ui.root, (element) => element.attributes.role === 'progressbar')!;
+    expect(bar.attributes['aria-valuenow']).toBe('37.5');
+    expect(bar.attributes['aria-valuetext']).toContain('38 h');
   });
 
   it('génère et copie la demande de la semaine affichée, dédupliquée, avec les liens et sans heures', async () => {
@@ -2620,6 +2892,69 @@ describe('navigation du tableau de bord', () => {
     expect(find(ui.root, (element) => element.textContent === 'Nouvelle réponse')).toBeDefined();
   });
 
+  it('regroupe les heures Azure par id et les tâches manuelles par titre normalisé, puis trie et calcule les parts', () => {
+    const ui = app(vi.fn());
+    const result = ui.calendarTaskBreakdown([
+      { id: 'a', date: '2026-12-07', title: 'Tâche Azure', workItemId: 10, url: 'https://example.test/10', hours: 2 },
+      { id: 'b', date: '2026-12-08', title: 'Tâche Azure actualisée', workItemId: 10, hours: 1 },
+      { id: 'c', date: '2026-12-09', title: 'Tâche Azure', workItemId: 10 },
+      { id: 'd', date: '2026-12-08', title: '  Appel   API ', hours: 4 },
+      { id: 'e', date: '2026-12-09', title: 'appel API', hours: 0 },
+      { id: 'f', date: '2026-12-10', title: 'Tâche Azure', workItemId: 11, hours: 3 },
+    ]);
+    expect(result.totalHours).toBe(10);
+    expect(result.entriesWithoutHours).toBe(1);
+    expect(result.rows.map(({ key, hours, days, share }) => ({ key, hours, days, share }))).toEqual([
+      { key: 'manual:appel api', hours: 4, days: 2, share: 40 },
+      { key: 'azure:10', hours: 3, days: 3, share: 30 },
+      { key: 'azure:11', hours: 3, days: 1, share: 30 },
+    ]);
+    expect(result.rows.find(({ key }) => key === 'azure:10')).toMatchObject({ title: 'Tâche Azure', url: 'https://example.test/10', dailyHours: [['2026-12-07', 2], ['2026-12-08', 1]] });
+  });
+
+  it('affiche une absence d’heures sobre et actualise le graphique selon la semaine choisie', () => {
+    const ui = app(vi.fn());
+    ui.state.calendar = {
+      range: { start: '2026-11-30', currentWeek: '2026-12-07', today: '2026-12-10' },
+      entries: [
+        { id: 'old', date: '2026-11-30', title: 'Tâche précédente', hours: 3 },
+        { id: 'current', date: '2026-12-07', title: 'Tâche courante', hours: 5 },
+        { id: 'missing', date: '2026-12-08', title: 'Sans heures' },
+      ],
+    };
+    ui.renderCalendar();
+    const chart = () => find(ui.root, (element) => element.className === 'calendar-task-chart')!;
+    const chartText = () => {
+      const visit = (element: Element): string => [element.textContent, ...element.children.map(visit)].join(' ');
+      return visit(chart());
+    };
+    expect(chartText()).toContain('Tâche courante');
+    expect(chartText()).toContain('5 h');
+    expect(chartText()).toContain('1 entrée sans heures');
+    expect(chartText()).not.toContain('Tâche précédente');
+    const currentBar = find(chart(), (element) => element.className === 'calendar-task-chart-bar')!;
+    expect(currentBar.attributes['aria-label']).toContain('lun. 5 h');
+    expect(currentBar.attributes['aria-label']).toContain('100 %');
+    find(ui.root, (element) => element.tag === 'button' && element.className.includes('filter-chip') && element.attributes['aria-pressed'] === 'false')!.listeners.click!();
+    expect(ui.state.calendarWeek).toBe('previous');
+    expect(chartText()).toContain('Tâche précédente');
+    expect(chartText()).not.toContain('Tâche courante');
+    find(ui.root, (element) => element.tag === 'button' && element.className.includes('filter-chip') && element.attributes['aria-pressed'] === 'false')!.listeners.click!();
+    expect(ui.state.calendarWeek).toBe('current');
+    expect(chartText()).toContain('Tâche courante');
+
+    ui.state.calendar.entries = [{ id: 'none', date: '2026-12-07', title: 'Tâche sans saisie' }];
+    ui.renderCalendar();
+    expect(chartText()).toContain('Aucune heure renseignée cette semaine.');
+    expect(chartText()).toContain('1 entrée sans heures');
+    expect(find(chart(), (element) => element.className === 'calendar-task-chart-list')).toBeUndefined();
+
+    ui.state.calendar.entries = [];
+    ui.renderCalendar();
+    expect(chartText()).toContain('Aucune heure saisie cette semaine.');
+    expect(find(chart(), (element) => element.className === 'calendar-task-chart-list')).toBeUndefined();
+  });
+
   it('ajoute au jour courant uniquement les groupes dans ma cour', async () => {
     const workItems = [
       { id: 11, title: 'Sous-tâche', state: 'New', type: 'Task', parentId: 10, project: 'Test', url: 'https://fstq.visualstudio.com/p/_workitems/edit/11', changedDate: '2026-12-30' },
@@ -2656,15 +2991,17 @@ describe('navigation du tableau de bord', () => {
     expect(find(ui.root, (element) => element.textContent.includes('samedi'))).toBeUndefined();
     find(ui.root, (element) => element.tag === 'button'
       && element.children.some((child) => child.textContent === 'Ajouter une tâche'))!.listeners.click!();
-    const selector = find(ui.root, (element) => element.tag === 'select')!;
-    expect(selector.children.map((option) => option.attributes.value)).toEqual(['', '20', '10']);
+    const selector = find(ui.root, (element) => element.attributes.id === 'calendar-task')!;
+    selector.listeners.focus!();
+    const suggestions = find(ui.root, (element) => element.attributes.id === 'calendar-task-list')!;
+    expect(find(suggestions, (element) => element.className === 'calendar-task-option-title' && element.children.some((child) => child.textContent.includes('#10')))).toBeDefined();
+    expect(find(suggestions, (element) => element.className === 'calendar-task-option-title' && element.children.some((child) => child.textContent.includes('#20')))).toBeDefined();
     find(ui.root, (element) => element.tag === 'button'
       && element.children.some((child) => child.textContent === 'Annuler'))!.listeners.click!();
     find(ui.root, (element) => element.tag === 'button'
       && element.children.some((child) => child.textContent === 'Modifier'))!.listeners.click!();
-    const editingSelector = find(ui.root, (element) => element.tag === 'select')!;
-    expect(editingSelector.children.some((option) => option.attributes.value === '11')).toBe(true);
-    expect(editingSelector.value).toBe('11');
+    const editingSelector = find(ui.root, (element) => element.attributes.id === 'calendar-task')!;
+    expect(editingSelector.value).toBe('#11 — Sous-tâche');
   });
 
   it('affiche le démarrage une fois par instance et réutilise le cache au rafraîchissement', async () => {
@@ -3869,5 +4206,218 @@ describe('statistiques interactives', () => {
     week.listeners.keydown!({ key: 'Escape', preventDefault: () => {}, stopPropagation: () => {} });
     expect(tip.hidden).toBe(true);
     week.listeners.blur!();
+  });
+});
+
+describe('notes personnelles', () => {
+  const work = { id: 501, title: 'Tâche locale', state: 'Active', project: 'Projet', url: 'https://example.com', changedDate: '2026-12-10T12:00:00Z' };
+  const pr = { id: 42, title: 'PR locale', project: 'Projet', repository: 'Dépôt', url: 'https://example.com', commentCount: 0 };
+  const note = { id: 'n1', text: 'Première ligne\nDeuxième ligne', day: '2026-12-10', createdAt: '2026-12-10T12:00:00Z', updatedAt: '2026-12-10T12:00:00Z' };
+  it('aligne les actions en dernière colonne pour les tâches, avec ou sans sous-tâche', () => {
+    const ui = app(vi.fn());
+    ui.state.azure = { workItems: [{ ...work, type: 'User Story' }, { ...work, id: 502, type: 'Task', parentId: 501 }], pullRequests: [], errors: [] };
+    for (const focus of [undefined, 'workitems'] as const) {
+      ui.renderOverview({ focus, refresh: false });
+      const section = find(ui.root, (el) => el.className === (focus ? 'work-items-repositories' : 'work-items-overview'))!;
+      const region = find(section, (el) => el.attributes.role === 'region')!;
+      expect(region.attributes.tabindex).toBe('0');
+      const header = find(region, (el) => el.className === 'rack-head')!;
+      expect(header.children[header.children.length - 1]!.children[0]?.textContent).toBe('Actions');
+      for (const id of [501, 502]) {
+        const row = find(region, (el) => el.className === 'strip' && !!find(el, (child) => child.textContent === `#${id}`))!;
+        const cells = row.children[1]!.children;
+        expect(cells).toHaveLength(header.children.length);
+        expect(cells[cells.length - 1]!.className).toBe('c-actions');
+        expect(find(cells[1]!, (el) => el.className === 'note-button')).toBeUndefined();
+        expect(find(cells[cells.length - 1]!, (el) => el.className === 'note-button')).toBeDefined();
+      }
+    }
+  });
+  it('conserve une cellule vide couvrant toutes les colonnes du tableau conditionnel', () => {
+    const ui = app(vi.fn());
+    ui.state.azure = { workItems: [], pullRequests: [], errors: [] };
+    ui.renderOverview({ focus: 'workitems', refresh: false });
+    const section = find(ui.root, (el) => el.className === 'work-items-repositories')!;
+    const header = find(section, (el) => el.className === 'rack-head')!;
+    expect(find(section, (el) => el.className === 'empty')?.attributes['aria-colspan']).toBe(String(header.children.length));
+  });
+  it('regroupe les actions de PR, conserve le nombre de notes et ferme avec Échap ou au dehors', async () => {
+    const ui = app(vi.fn(), undefined, undefined, { notesFetch: async () => response({ counts: { 42: 2 } }) });
+    ui.state.azure = { workItems: [], pullRequests: [pr, { ...pr, id: 43, title: 'Autre PR' }], errors: [] };
+    ui.renderOverview({ refresh: false });
+    await vi.waitFor(() => expect(find(ui.root, (el) => el.attributes['aria-label'] === 'Notes pour PR locale · 2 notes')).toBeDefined());
+    const trigger = find(ui.root, (el) => el.attributes['aria-label'] === 'Actions pour la PR !42')!;
+    const badge = find(trigger, (el) => el.className === 'note-badge')!;
+    expect(badge.textContent).toBe('2');
+    expect(badge.hidden).toBe(false);
+    expect(find(ui.root, (el) => el.attributes.id === trigger.attributes['aria-describedby'])?.textContent).toBe('2 notes personnelles.');
+    trigger.getBoundingClientRect = () => ({ left: 790, top: 690, width: 10, height: 10, right: 800, bottom: 700 });
+    trigger.listeners.click!();
+    expect(trigger.attributes['aria-expanded']).toBe('true');
+    const panel = find(ui.root, (el) => el.className === 'row-actions-panel' && el.attributes.id === trigger.attributes['aria-controls'])!;
+    expect(panel.hidden).toBe(false);
+    expect(panel.attributes.role).toBe('menu');
+    expect(panel.children.filter((slot) => slot.className.startsWith('row-actions-slot'))).toHaveLength(2);
+    expect(trigger.parentElement).toBe(panel);
+    expect(find(trigger, (el) => el.className === 'row-actions-trigger-label')?.textContent).toBe('Actions');
+    const stopPropagation = vi.fn();
+    for (const listener of ui.windowListeners.get('keydown') ?? []) listener({ key: 'Escape', preventDefault() {}, stopPropagation } as never);
+    expect(stopPropagation).toHaveBeenCalledOnce();
+    expect(panel.hidden).toBe(true);
+    expect(Element.activeElement).toBe(trigger);
+
+    trigger.listeners.pointerenter!({ preventDefault() {}, pointerType: 'mouse' });
+    const other = find(ui.root, (el) => el.attributes['aria-label'] === 'Actions pour la PR !43')!;
+    other.listeners.click!();
+    expect(trigger.attributes['aria-expanded']).toBe('false');
+    expect(other.attributes['aria-expanded']).toBe('true');
+    for (const listener of ui.windowListeners.get('pointerdown') ?? []) listener({ target: ui.root } as never);
+    expect(other.attributes['aria-expanded']).toBe('false');
+  });
+  it('garde un menu pour une action et désactive explicitement le cas sans action', () => {
+    const ui = app(vi.fn());
+    ui.state.azure = { workItems: [work], pullRequests: [{ ...pr, createdByMe: false, reviewRequested: true }], errors: [] };
+    ui.renderOverview({ refresh: false });
+    for (const name of ['Actions pour #501', 'Actions pour la PR !42']) {
+      const trigger = find(ui.root, (el) => el.tag === 'button' && el.attributes['aria-label'] === name)!;
+      expect(trigger.attributes['aria-haspopup']).toBe('menu');
+      trigger.listeners.click!();
+      const panel = find(ui.root, (el) => el.attributes.id === trigger.attributes['aria-controls'])!;
+      expect(panel.hidden).toBe(false);
+      expect(panel.children.filter((slot) => slot.className.startsWith('row-actions-slot'))).toHaveLength(1);
+      expect(find(panel, (el) => el.className === 'note-button')?.attributes.role).toBe('menuitem');
+      expect(find(ui.root, (el) => el.className === 'implementation-dialog notes-dialog')).toBeUndefined();
+    }
+    const empty = ui.renderRowActions('test', []);
+    expect(empty.children[0]!.disabled).toBe(true);
+    expect(empty.children[0]!.attributes.title).toBe('Aucune action disponible');
+  });
+  it('garde la roue ouverte au clic après un survol et la ferme à la sortie', () => {
+    const timers = new Map<number, () => void>();
+    let timerId = 0;
+    const ui = app(vi.fn(), undefined, undefined, {
+      setTimeout: (callback, delay) => { const id = ++timerId; if (delay === 250) timers.set(id, callback); return id; },
+      clearTimeout: (id) => { timers.delete(id); },
+    });
+    ui.state.azure = { workItems: [], pullRequests: [pr], errors: [] };
+    ui.renderOverview({ refresh: false });
+    const trigger = find(ui.root, (el) => el.attributes['aria-label'] === 'Actions pour la PR !42')!;
+    Element.activeElement = undefined;
+    trigger.listeners.pointerenter!({ preventDefault() {}, pointerType: 'mouse' });
+    expect(trigger.attributes['aria-expanded']).toBe('true');
+    trigger.listeners.click!();
+    expect(trigger.attributes['aria-expanded']).toBe('true');
+    expect(find(trigger, (el) => el.className === 'row-actions-trigger-label')?.textContent).toBe('Actions');
+    Element.activeElement = undefined;
+    const panel = find(ui.root, (el) => el.className === 'row-actions-panel' && el.attributes.id === trigger.attributes['aria-controls'])!;
+    panel.getBoundingClientRect = () => ({ left: 200, top: 100, width: 180, height: 180, right: 380, bottom: 280 });
+    const move = (clientX: number, clientY: number) => {
+      for (const listener of ui.windowListeners.get('pointermove') ?? []) listener({ clientX, clientY, pointerType: 'mouse' } as never);
+    };
+    // Ordre réel possible lors du reparentage : enter panneau, puis leave bouton.
+    panel.listeners.pointerenter!();
+    trigger.listeners.pointerleave!({ clientX: 374, clientY: 190, pointerType: 'mouse' } as never);
+    expect(timers.size).toBe(0);
+    move(374, 190); // Secteur latéral, très loin du rectangle d'origine.
+    expect(timers.size).toBe(0);
+    move(202, 102); // Coin du carré englobant, mais hors du vrai disque.
+    expect(timers.size).toBe(1);
+    panel.listeners.pointerenter!();
+    expect(timers.size).toBe(0);
+    move(140, 116); // Le bouton de ligne fait toujours partie de l'union.
+    expect(timers.size).toBe(0);
+    panel.listeners.pointerleave!();
+    for (const callback of timers.values()) callback();
+    expect(trigger.attributes['aria-expanded']).toBe('false');
+    expect(ui.windowListeners.get('pointermove')?.size).toBe(0);
+    trigger.listeners.pointerenter!({ preventDefault() {}, pointerType: 'touch' });
+    expect(trigger.attributes['aria-expanded']).toBe('false');
+    trigger.listeners.click!();
+    expect(trigger.attributes['aria-expanded']).toBe('true');
+  });
+  it('ouvre les notes depuis la roue et rend le focus au bouton de ligne', async () => {
+    const notesFetch = vi.fn<typeof fetch>(async (input) => response(String(input).endsWith('/42') ? { notes: [] } : { counts: {} }));
+    const ui = app(vi.fn(), undefined, undefined, { notesFetch });
+    ui.state.azure = { workItems: [], pullRequests: [pr], errors: [] };
+    ui.renderOverview({ refresh: false });
+    const trigger = find(ui.root, (el) => el.attributes['aria-label'] === 'Actions pour la PR !42')!;
+    trigger.listeners.click!();
+    const action = find(ui.root, (el) => el.className === 'note-button')!;
+    action.listeners.click!();
+    expect(trigger.attributes['aria-expanded']).toBe('false');
+    const dialog = find(ui.root, (el) => el.className === 'implementation-dialog notes-dialog')!;
+    await vi.waitFor(() => expect(find(dialog, (el) => el.className === 'notes-form')?.hidden).toBe(false));
+    dialog.listeners.close!();
+    expect(Element.activeElement).toBe(trigger);
+  });
+  it('garde la création de sous-tâche et les commandes du calendrier accessibles dans leurs roues', () => {
+    const ui = app(vi.fn());
+    ui.state.azure = { workItems: [{ ...work, type: 'Task' }], pullRequests: [], errors: [] };
+    ui.renderOverview({ focus: 'workitems', refresh: false });
+    const trigger = find(ui.root, (el) => el.attributes['aria-label'] === 'Actions pour #501')!;
+    trigger.listeners.click!();
+    const creator = find(ui.root, (el) => el.attributes['aria-label'] === 'Créer une sous-tâche pour #501')!;
+    creator.listeners.click!();
+    const dialog = find(ui.root, (el) => el.className === 'implementation-dialog subtask-dialog')!;
+    expect(dialog.open).toBe(true);
+    dialog.listeners.close!();
+    expect(Element.activeElement).toBe(trigger);
+
+    ui.state.calendar = { range: { start: '2026-12-07', currentWeek: '2026-12-07', today: '2026-12-10' }, entries: [
+      { id: 'local', date: '2026-12-10', title: 'Tâche locale', hours: 2 },
+    ] };
+    ui.renderCalendar();
+    const calendarActions = find(ui.root, (el) => el.attributes['aria-label'] === 'Actions pour l’entrée Tâche locale')!;
+    const calendarRow = find(ui.root, (el) => el.className === 'calendar-entry')!;
+    expect(calendarRow.children[calendarRow.children.length - 1]!.className).toBe('calendar-entry-actions');
+    calendarActions.listeners.click!();
+    expect(find(ui.root, (el) => el.tag === 'button' && el.children[0]?.textContent === 'Modifier')).toBeDefined();
+    expect(find(ui.root, (el) => el.tag === 'button' && el.children[0]?.textContent === 'Supprimer')).toBeDefined();
+  });
+  it('charge les deux comptes une fois et affiche les badges dans les deux tableaux', async () => {
+    const notesFetch = vi.fn<typeof fetch>(async (input) => response({ counts: String(input).endsWith('workitem') ? { 501: 2 } : { 42: 1 } }));
+    const ui = app(vi.fn(), undefined, undefined, { notesFetch });
+    ui.state.azure = { workItems: [work], pullRequests: [pr], errors: [] };
+    ui.renderOverview({ refresh: false });
+    await vi.waitFor(() => expect(notesFetch).toHaveBeenCalledTimes(2));
+    await vi.waitFor(() => expect(find(ui.root, (el) => el.attributes['aria-label'] === 'Notes pour Tâche locale · 2 notes')).toBeDefined());
+    expect(find(ui.root, (el) => el.attributes['aria-label'] === 'Notes pour PR locale · 1 note')).toBeDefined();
+  });
+  it('ajoute, modifie et supprime une note avec confirmation et corps JSON', async () => {
+    const notesFetch = vi.fn<typeof fetch>(async (input, init) => {
+      if (String(input).endsWith('/workitem') || String(input).endsWith('/pullrequest')) return response({ counts: {} });
+      if (init?.method === 'POST' || init?.method === 'PUT') return response({ note });
+      if (init?.method === 'DELETE') return response({});
+      return response({ notes: [] });
+    });
+    const confirm = vi.fn(() => true);
+    const ui = app(vi.fn(), undefined, undefined, { notesFetch, confirm });
+    ui.state.azure = { workItems: [work], pullRequests: [], errors: [] };
+    ui.renderOverview({ refresh: false });
+    await vi.waitFor(() => expect(notesFetch).toHaveBeenCalledTimes(2));
+    find(ui.root, (el) => el.className === 'note-button')!.listeners.click!();
+    await vi.waitFor(() => expect(find(ui.root, (el) => el.className === 'notes-form')?.hidden).toBe(false));
+    const dialog = find(ui.root, (el) => el.className === 'implementation-dialog notes-dialog')!;
+    const form = find(dialog, (el) => el.className === 'notes-form')!;
+    find(form, (el) => el.tag === 'textarea')!.value = note.text;
+    await form.listeners.submit!({ preventDefault() {} });
+    expect(find(ui.root, (el) => el.attributes['aria-label'] === 'Notes pour Tâche locale · 1 note')).toBeDefined();
+    expect(find(dialog, (el) => el.className === 'note-text')?.children[0]?.textContent).toBe(note.text);
+    const noteActions = find(dialog, (el) => el.attributes['aria-label'] === 'Actions pour la note du 2026-12-10')!;
+    const noteRow = find(dialog, (el) => el.className === 'note-entry')!;
+    expect(noteRow.children[noteRow.children.length - 1]!.className).toBe('notes-actions');
+    noteActions.listeners.click!();
+    const notePanel = find(dialog, (el) => el.className === 'row-actions-panel' && el.attributes.id === noteActions.attributes['aria-controls'])!;
+    expect(notePanel.parentElement).toBe(dialog);
+    expect(notePanel.hidden).toBe(false);
+    find(dialog, (el) => el.tag === 'button' && el.children[0]?.textContent === 'Modifier')!.listeners.click!();
+    const editor = find(dialog, (el) => el.tag === 'form' && !!find(el, (child) => child.attributes['aria-label'] === 'Texte modifié'))!;
+    await editor.listeners.submit!({ preventDefault() {} });
+    await find(dialog, (el) => el.tag === 'button' && el.children[0]?.textContent === 'Supprimer')!.listeners.click!();
+    expect(confirm).toHaveBeenCalledTimes(2);
+    const deletion = notesFetch.mock.calls.find(([, init]) => init?.method === 'DELETE')!;
+    expect(deletion[1]?.body).toBe('{}');
+    expect(deletion[1]?.headers).toEqual({ 'Content-Type': 'application/json' });
+    expect(find(ui.root, (el) => el.attributes['aria-label'] === 'Notes pour Tâche locale · 0 notes')).toBeDefined();
   });
 });

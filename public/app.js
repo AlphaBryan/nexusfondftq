@@ -65,6 +65,10 @@ let notifications = null;
 let notificationAccount = null;
 let notificationBadges = {};
 let notificationIndicators = [];
+let noteIndicators = [];
+const noteCountsVersions = new Map();
+let closeOpenActions = null;
+let actionsSequence = 0;
 let calendarSync = null;
 let calendarTimer = null;
 let calendarLastSyncAt = 0;
@@ -106,6 +110,9 @@ const ICONS = {
     '<rect x="2.5" y="2.5" width="6.5" height="6.5" rx="1.2"/><rect x="11" y="2.5" width="6.5" height="6.5" rx="1.2"/><rect x="2.5" y="11" width="6.5" height="6.5" rx="1.2"/><rect x="11" y="11" width="6.5" height="6.5" rx="1.2"/>',
   ticket:
     '<rect x="3.5" y="2.5" width="13" height="15" rx="1.8"/><line x1="7" y1="7" x2="13" y2="7"/><line x1="7" y1="10.5" x2="13" y2="10.5"/><line x1="7" y1="14" x2="11" y2="14"/>',
+  subtaskAdd:
+    '<rect x="2" y="2.5" width="6" height="6" rx="1"/><path d="M5 8.5v5h2"/><rect x="7" y="10.5" width="5" height="6" rx="1"/><path d="M16 13v4M14 15h4"/>',
+  copy: '<rect x="7" y="7" width="10" height="10" rx="1.5"/><path d="M13 7V4.5A1.5 1.5 0 0 0 11.5 3h-7A1.5 1.5 0 0 0 3 4.5v7A1.5 1.5 0 0 0 4.5 13H7"/>',
   pull:
     '<circle cx="6" cy="5" r="2"/><circle cx="6" cy="15" r="2"/><circle cx="15" cy="10" r="2"/><path d="M6 7v6M6 10.5c0-3 2.4-5.5 5.4-5.5H13"/>',
   bug: '<circle cx="10" cy="11.5" r="4.6"/><path d="M7 5.2 8.6 7.6M13 5.2 11.4 7.6M3 9.4l2.6.6M17 9.4l-2.6.6M3 14l2.6-.6M17 14l-2.6-.6M10 7v9"/>',
@@ -340,6 +347,7 @@ function dismissSetupNotice() {
 }
 
 function renderScreen(screenEl) {
+  closeOpenActions?.();
   dismissStatisticsTooltip?.();
   disposeCopilotView?.();
   disposeCopilotView = null;
@@ -998,11 +1006,12 @@ const HELP_TOPICS = [
     'Overview résume les tâches dans ta cour, les éléments testables et les PR actives. Dans Éléments de travail, filtre aussi par état ou affiche tous les groupes.',
     'Déplie Sous-tâches pour voir celles qui te sont assignées. Le lien du numéro ouvre Azure DevOps ; le titre d’une tâche principale ouvre son analyse dans Dragon Board.',
     'Les points et compteurs signalent les nouveautés non lues. Ouvrir la tâche, son analyse ou la PR concernée marque les versions consultées comme lues.',
+    'Sur les lignes qui regroupent plusieurs commandes, survole Actions ou active le bouton pour les afficher ; Échap ferme les actions. Le nombre indique les notes personnelles.',
     'Pull requests réunit celles que tu as créées et celles qui te sont assignées pour revue. Les statuts CI, les politiques de fusion et ton vote sont affichés lorsqu’Azure les fournit ; une indisponibilité reste signalée.',
     'Copier la demande de revue prépare un message à coller dans Teams ; complète la mention toi-même. Dragon Board n’envoie pas le message.',
   ]],
   ['Créer une sous-tâche et suivre les heures', [
-    'Sur une tâche principale, choisis Ajouter une sous-tâche, saisis son titre et décide si tu veux te l’assigner. Le secteur et l’itération du parent sont repris.',
+    'Sur une tâche principale, ouvre Actions puis choisis Ajouter une sous-tâche, saisis son titre et décide si tu veux te l’assigner. Le secteur et l’itération du parent sont repris.',
     'L’estimation initiale est facultative. Si tu la renseignes, le restant est initialisé à la même valeur et le temps complété à zéro. Vérifie le parent dans Azure avant de réessayer si la réponse de création est perdue.',
     'Déplie une sous-tâche assignée et utilise Modifier les heures Azure pour ajuster estimation, restant et complété. Les totaux ne couvrent que les sous-tâches affichées ; les alertes indiquent les heures manquantes ou à actualiser.',
   ], { id: 'subtasks-hours', featured: true, newVersion: '2026-12-09' }],
@@ -2761,6 +2770,46 @@ function calendarLabel(value, options) {
   return new Intl.DateTimeFormat('fr-CA', options).format(new Date(year, month - 1, day));
 }
 
+function calendarHours(entries) {
+  return Number(entries.reduce((total, entry) => total + (entry.hours ?? 0), 0).toPrecision(14));
+}
+
+function calendarHoursLabel(hours) {
+  return `${hours.toLocaleString('fr-CA', { maximumFractionDigits: 12 })} h`;
+}
+
+function calendarTaskBreakdown(entries) {
+  const tasks = new Map();
+  let entriesWithoutHours = 0;
+  for (const entry of entries) {
+    const title = String(entry.title ?? '').trim().replace(/\s+/g, ' ') || 'Sans titre';
+    const hasWorkItemId = entry.workItemId !== undefined && entry.workItemId !== null;
+    const key = hasWorkItemId ? `azure:${entry.workItemId}` : `manual:${title.toLocaleLowerCase('fr-CA')}`;
+    let task = tasks.get(key);
+    if (!task) {
+      task = { key, title, workItemId: hasWorkItemId ? entry.workItemId : null, url: entry.url || '', hours: 0, days: new Set(), dailyHours: new Map() };
+      tasks.set(key, task);
+    }
+    task.days.add(entry.date);
+    if (entry.url && !task.url) task.url = entry.url;
+    if (typeof entry.hours !== 'number' || !Number.isFinite(entry.hours)) {
+      entriesWithoutHours++;
+      continue;
+    }
+    task.hours += entry.hours;
+    task.dailyHours.set(entry.date, (task.dailyHours.get(entry.date) ?? 0) + entry.hours);
+  }
+  const rows = [...tasks.values()].map((task) => ({
+    ...task,
+    hours: Number(task.hours.toPrecision(14)),
+    days: task.days.size,
+    dailyHours: [...task.dailyHours.entries()].sort(([a], [b]) => a.localeCompare(b)),
+  })).sort((a, b) => b.hours - a.hours || a.title.localeCompare(b.title, 'fr-CA'));
+  const totalHours = Number(rows.reduce((total, task) => total + task.hours, 0).toPrecision(14));
+  for (const task of rows) task.share = totalHours > 0 ? task.hours / totalHours * 100 : 0;
+  return { rows, totalHours, entriesWithoutHours };
+}
+
 async function openCalendar() {
   renderShell('calendar', h('div', {}, [
     h('div', { class: 'page-header' }, h('h1', {}, 'Calendrier')),
@@ -2904,10 +2953,135 @@ function renderTimeRequest(start) {
   ]);
 }
 
-function renderCalendar() {
+// Recherche locale; les indices normalisés servent aussi au surlignage.
+function calendarNormalize(value) {
+  return value.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLocaleLowerCase('fr-CA');
+}
+
+function calendarHighlight(text, words) {
+  let normalized = '';
+  const positions = [];
+  for (let i = 0; i < text.length; i++) {
+    const part = calendarNormalize(text[i]);
+    normalized += part;
+    for (let j = 0; j < part.length; j++) positions.push(i);
+  }
+  const marked = new Set();
+  for (const word of words) {
+    let at = 0;
+    while (word && (at = normalized.indexOf(word, at)) !== -1) {
+      for (let i = at; i < at + word.length; i++) marked.add(positions[i]);
+      at += word.length;
+    }
+  }
+  const result = [];
+  let start = 0;
+  while (start < text.length) {
+    const highlight = marked.has(start);
+    let end = start + 1;
+    while (end < text.length && marked.has(end) === highlight) end++;
+    result.push(highlight ? h('mark', {}, text.slice(start, end)) : text.slice(start, end));
+    start = end;
+  }
+  return result;
+}
+
+function calendarTaskPicker(tasks, entries, start, editing) {
+  const previous = calendarDate(start, -7);
+  const end = calendarDate(start, 6);
+  const ranked = tasks.map((item) => {
+    const uses = entries.filter((entry) => entry.workItemId === item.id && entry.date >= previous && entry.date <= end);
+    const changed = item.changedDate ? new Date(item.changedDate) : null;
+    const changedDay = changed && !Number.isNaN(changed.getTime())
+      ? `${changed.getFullYear()}-${String(changed.getMonth() + 1).padStart(2, '0')}-${String(changed.getDate()).padStart(2, '0')}` : '';
+    const inCourt = item.state ? isInMyCourt(item) : false;
+    const modified = changedDay >= start && changedDay <= end;
+    const reasons = [uses.length ? 'Déjà au calendrier' : '', inCourt ? 'Dans ta cour' : '', modified ? 'Modifiée cette semaine' : ''].filter(Boolean);
+    return { item, reasons, score: Number(uses.length > 0) + Number(inCourt) + Number(modified),
+      last: [changedDay, ...uses.map((entry) => entry.date)].sort().pop() ?? '' };
+  }).sort((a, b) => b.score - a.score || b.last.localeCompare(a.last) || a.item.title.localeCompare(b.item.title, 'fr'));
+  let selected = editing?.workItemId ? tasks.find((item) => item.id === editing.workItemId) : null;
+  let active = -1;
+  let options = [];
+  const input = h('input', { id: 'calendar-task', type: 'text', maxlength: '500', required: 'true',
+    role: 'combobox', 'aria-autocomplete': 'list', 'aria-expanded': 'false', 'aria-controls': 'calendar-task-list',
+    placeholder: 'Rechercher par numéro ou titre, ou saisir une tâche' });
+  input.value = selected ? `#${selected.id} — ${selected.title}` : (editing?.title ?? '');
+  const list = h('div', { id: 'calendar-task-list', class: 'calendar-task-list', role: 'listbox', 'aria-label': 'Suggestions de tâches' });
+  list.hidden = true;
+  function close() {
+    list.hidden = true;
+    input.setAttribute('aria-expanded', 'false');
+    input.removeAttribute('aria-activedescendant');
+    active = -1;
+  }
+  function choose(option) {
+    selected = option.item ?? null;
+    input.value = selected ? `#${selected.id} — ${selected.title}` : input.value.trim();
+    close();
+    input.focus();
+  }
+  function renderList() {
+    const words = calendarNormalize(selected ? '' : input.value).trim().split(/\s+/).filter(Boolean).map((word) => word.replace(/^#(?=\d)/, ''));
+    const matches = ranked.filter(({ item }) => words.every((word) => calendarNormalize(`${item.id} ${item.title}`).includes(word)));
+    options = [];
+    active = -1;
+    list.innerHTML = '';
+    input.removeAttribute('aria-activedescendant');
+    for (const [label, group] of [['Probablement touchées cette semaine', matches.filter((entry) => entry.score)], ['Autres tâches', matches.filter((entry) => !entry.score)]]) {
+      if (!group.length) continue;
+      const headingId = `calendar-task-group-${options.length}`;
+      const container = h('div', { role: 'group', 'aria-labelledby': headingId }, h('div', { id: headingId, class: 'calendar-task-group' }, label));
+      for (const entry of group) {
+        const option = { item: entry.item, element: null };
+        option.element = h('div', { role: 'option', id: `calendar-task-option-${options.length}`, 'aria-selected': 'false', class: 'calendar-task-option',
+          onmousedown: (event) => event.preventDefault(), onclick: () => choose(option) }, [
+          h('span', { class: 'calendar-task-option-title' }, calendarHighlight(`#${entry.item.id} — ${entry.item.title}`, words)),
+          ...(entry.reasons.length ? [h('span', { class: 'calendar-task-reason' }, entry.reasons.join(' · '))] : []),
+        ]);
+        options.push(option);
+        container.appendChild(option.element);
+      }
+      list.appendChild(container);
+    }
+    if (!selected && input.value.trim()) {
+      const option = { item: null, element: null };
+      option.element = h('div', { role: 'option', id: `calendar-task-option-${options.length}`, 'aria-selected': 'false', class: 'calendar-task-option calendar-task-manual',
+        onmousedown: (event) => event.preventDefault(), onclick: () => choose(option) }, `Utiliser « ${input.value.trim()} » comme saisie manuelle`);
+      options.push(option);
+      list.appendChild(option.element);
+    }
+    list.hidden = false;
+    input.setAttribute('aria-expanded', 'true');
+  }
+  input.addEventListener('focus', renderList);
+  input.addEventListener('click', () => { if (list.hidden) renderList(); });
+  input.addEventListener('input', () => { selected = null; renderList(); });
+  input.addEventListener('blur', close);
+  input.addEventListener('keydown', (event) => {
+    if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+      event.preventDefault();
+      if (list.hidden) renderList();
+      if (!options.length) return;
+      if (active >= 0) options[active].element.setAttribute('aria-selected', 'false');
+      active = active < 0 ? (event.key === 'ArrowDown' ? 0 : options.length - 1)
+        : (active + (event.key === 'ArrowDown' ? 1 : -1) + options.length) % options.length;
+      options[active].element.setAttribute('aria-selected', 'true');
+      input.setAttribute('aria-activedescendant', options[active].element.getAttribute('id'));
+      options[active].element.scrollIntoView?.({ block: 'nearest' });
+    } else if (event.key === 'Enter' && !list.hidden && active >= 0) {
+      event.preventDefault();
+      choose(options[active]);
+    }
+  });
+  return { element: h('div', { class: 'calendar-field calendar-task-field' }, [
+    h('label', { for: 'calendar-task' }, 'Tâche Azure DevOps ou saisie manuelle'),
+    h('div', { class: 'calendar-task-picker' }, [input, list]),
+  ]), input, selected: () => selected };
+}
+function openCalendarForm(opener) {
   const { entries, range } = state.calendar;
   const start = state.calendarWeek === 'current' ? range.currentWeek : range.start;
-  const end = calendarDate(start, 4);
   const editing = state.calendarEditing;
   const selectedDate = editing?.date ?? state.calendarDate;
   const date = selectedDate && selectedDate >= range.start && selectedDate <= range.today
@@ -2918,22 +3092,7 @@ function renderCalendar() {
   if (editing?.workItemId && !uniqueTasks.some((item) => item.id === editing.workItemId)) {
     uniqueTasks.push({ id: editing.workItemId, title: editing.title, url: editing.url });
   }
-  uniqueTasks.sort((a, b) => a.title.localeCompare(b.title, 'fr'));
-
-  const selector = h('select', { id: 'calendar-task' }, [
-    h('option', { value: '' }, 'Saisie manuelle'),
-    ...uniqueTasks.map((item) => h('option', { value: String(item.id) }, `#${item.id} — ${item.title}`)),
-  ]);
-  selector.value = editing?.workItemId ? String(editing.workItemId) : '';
-  const title = h('input', { id: 'calendar-title', type: 'text', maxlength: '500', placeholder: 'Ex. Réunion d’équipe' });
-  title.value = editing?.workItemId ? '' : (editing?.title ?? '');
-  const titleField = h('label', { class: 'calendar-field' }, [h('span', {}, 'Nom de la tâche'), title]);
-  titleField.hidden = Boolean(selector.value);
-  title.required = !selector.value;
-  selector.addEventListener('change', () => {
-    titleField.hidden = Boolean(selector.value);
-    title.required = !selector.value;
-  });
+  const picker = calendarTaskPicker(uniqueTasks, entries, start, editing);
   const dateInput = h('input', { id: 'calendar-date', type: 'date', min: range.start, max: range.today, required: 'true' });
   dateInput.value = date;
   const hours = h('input', { id: 'calendar-hours', type: 'number', min: '0', max: '24', step: 'any', placeholder: 'Facultatif' });
@@ -2941,41 +3100,84 @@ function renderCalendar() {
   const feedback = h('p', { class: 'error calendar-feedback', role: 'alert' }, '');
   const submit = h('button', { type: 'submit', class: 'primary' }, editing ? 'Enregistrer les modifications' : 'Ajouter');
   const form = h('form', { class: 'calendar-form' }, [
-    h('h2', {}, editing ? 'Modifier l’entrée' : 'Ajouter une tâche'),
+    h('h2', { id: 'calendar-dialog-heading' }, editing ? 'Modifier l’entrée' : 'Ajouter une tâche'),
     h('div', { class: 'calendar-fields' }, [
       h('label', { class: 'calendar-field' }, [h('span', {}, 'Jour'), dateInput]),
-      h('label', { class: 'calendar-field calendar-task-field' }, [h('span', {}, 'Tâche Azure DevOps ou saisie manuelle'), selector]),
-      titleField,
+      picker.element,
       h('label', { class: 'calendar-field calendar-hours-field' }, [h('span', {}, 'Heures (facultatif)'), hours]),
     ]),
     !state.azure ? h('p', { class: 'muted' }, 'Les tâches Azure ne sont pas chargées. La saisie manuelle reste disponible.') : h('span'),
     feedback,
     h('div', { class: 'calendar-actions' }, [
       submit,
-      h('button', { type: 'button', onclick: () => { state.calendarEditing = null; state.calendarFormOpen = false; renderCalendar(); } }, 'Annuler'),
+      h('button', { type: 'button', onclick: () => { if (!submit.disabled) closeForm(); } }, 'Annuler'),
     ]),
   ]);
   form.addEventListener('submit', async (event) => {
     event.preventDefault();
-    const item = uniqueTasks.find((task) => String(task.id) === selector.value);
-    const body = { date: dateInput.value, title: item ? item.title : title.value };
+    const item = picker.selected();
+    const body = { date: dateInput.value, title: item ? item.title : picker.input.value };
     if (item) { body.workItemId = item.id; body.url = item.url; }
     if (hours.value !== '') body.hours = Number(hours.value);
     submit.disabled = true;
     feedback.textContent = '';
     try {
       await api(editing ? `/api/calendar/${editing.id}` : '/api/calendar', { method: editing ? 'PUT' : 'POST', body });
-      state.calendarEditing = null;
-      state.calendarFormOpen = false;
+      closeForm();
       state.calendarDate = dateInput.value;
       state.calendarWeek = dateInput.value < range.currentWeek ? 'previous' : 'current';
-      if (state.activeNav === 'calendar') await openCalendar();
+      if (state.activeNav === 'calendar') {
+        await openCalendar();
+        document.getElementById(opener.id)?.focus();
+      }
     } catch (error) {
       feedback.textContent = error.message;
       submit.disabled = false;
     }
   });
 
+  const dialog = h('dialog', { class: 'calendar-dialog', 'aria-labelledby': 'calendar-dialog-heading' }, form);
+  const initial = { task: picker.input.value, item: picker.selected(), date: dateInput.value, hours: hours.value };
+  function closeForm() {
+    state.calendarEditing = null;
+    state.calendarFormOpen = false;
+    if (dialog.open) dialog.close();
+    dialog.remove();
+    opener.focus();
+  }
+  dialog.addEventListener('keydown', (event) => {
+    if (event.key !== 'Tab') return;
+    const controls = [...dialog.querySelectorAll('input:not([disabled]), button:not([disabled])')];
+    const first = controls[0];
+    const last = controls[controls.length - 1];
+    if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last?.focus(); }
+    else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first?.focus(); }
+  });
+  dialog.addEventListener('cancel', (event) => { event.preventDefault(); if (!submit.disabled) closeForm(); });
+  dialog.addEventListener('click', (event) => {
+    if (event.target !== dialog || submit.disabled) return;
+    const rect = dialog.getBoundingClientRect();
+    const outside = event.clientX < rect.left || event.clientX > rect.right || event.clientY < rect.top || event.clientY > rect.bottom;
+    const dirty = picker.input.value !== initial.task || picker.selected() !== initial.item
+      || dateInput.value !== initial.date || hours.value !== initial.hours;
+    if (outside && !dirty) closeForm();
+    else if (outside) picker.input.focus();
+  });
+  state.calendarFormOpen = true;
+  appEl.appendChild(dialog);
+  dialog.showModal();
+  picker.input.focus();
+}
+
+function renderCalendar() {
+  const { entries, range } = state.calendar;
+  const start = state.calendarWeek === 'current' ? range.currentWeek : range.start;
+  const end = calendarDate(start, 4);
+  const weekEntries = entries.filter((entry) => entry.date >= start && entry.date <= calendarDate(start, 6));
+  const weekHours = calendarHours(weekEntries);
+  const goal = 37.5;
+  const remaining = Number(Math.max(0, goal - weekHours).toPrecision(14));
+  const weekState = weekHours > goal ? 'Objectif dépassé' : weekHours === goal ? 'Objectif atteint' : `${calendarHoursLabel(remaining)} restantes`;
   const weekButtons = h('div', { class: 'filter-row calendar-week-controls', 'aria-label': 'Semaine affichée' }, [
     ...[['previous', 'Semaine précédente'], ['current', 'Semaine courante']].map(([value, label]) =>
       h('button', {
@@ -3016,25 +3218,71 @@ function renderCalendar() {
       } }, 'Supprimer');
       return h('li', { class: 'calendar-entry' }, [
         h('div', { class: 'calendar-entry-name' }, name),
-        h('span', { class: 'calendar-entry-hours' }, entry.hours === undefined ? '—' : `${entry.hours} h`),
-        h('div', { class: 'calendar-entry-actions' }, [
-          h('button', { type: 'button', onclick: () => { state.calendarEditing = entry; state.calendarFormOpen = true; renderCalendar(); document.getElementById('calendar-task').focus(); } }, 'Modifier'),
+        h('span', { class: 'calendar-entry-hours' }, entry.hours === undefined ? '—' : calendarHoursLabel(entry.hours)),
+        h('div', { class: 'calendar-entry-actions' }, renderRowActions(`l’entrée ${entry.title}`, [
+          h('button', { type: 'button', onclick: (event) => { state.calendarEditing = entry; openCalendarForm(event.currentTarget.actionTrigger || event.currentTarget); } }, 'Modifier'),
           deleteButton,
-        ]),
+        ], { id: `calendar-edit-${entry.id}` })),
       ]);
     });
     days.appendChild(h('section', { class: `calendar-day${future ? ' is-future' : ''}` }, [
       h('div', { class: 'calendar-day-heading' }, [
         h('h3', {}, calendarLabel(day, { weekday: 'long', day: 'numeric', month: 'short' })),
         h('span', { class: 'muted' }, day === range.today ? 'Aujourd’hui' : future ? 'À venir' : ''),
+        h('span', { class: 'calendar-day-total' }, offset < 5
+          ? `${calendarHoursLabel(calendarHours(dayEntries))} / 7,5 h` : calendarHoursLabel(calendarHours(dayEntries))),
       ]),
       rows.length ? h('ul', { class: 'calendar-entries' }, rows) : h('p', { class: 'calendar-empty' }, future ? 'Jour à venir' : 'Aucune tâche inscrite'),
-      ...(!future ? [h('button', { type: 'button', class: 'calendar-add-day', onclick: () => {
-        state.calendarEditing = null; state.calendarDate = day; state.calendarFormOpen = true; renderCalendar();
-        document.getElementById('calendar-task').focus();
+      ...(!future ? [h('button', { type: 'button', class: 'calendar-add-day', id: `calendar-add-${day}`, onclick: (event) => {
+        state.calendarEditing = null; state.calendarDate = day; openCalendarForm(event.currentTarget);
       } }, 'Ajouter une tâche')] : []),
     ]));
   }
+  const breakdown = calendarTaskBreakdown(weekEntries);
+  const taskChart = (() => {
+    const missingHoursNote = breakdown.entriesWithoutHours
+      ? h('p', { class: 'calendar-task-chart-note' }, `${breakdown.entriesWithoutHours} entrée${breakdown.entriesWithoutHours === 1 ? '' : 's'} sans heures`)
+      : null;
+    const hasRecordedHours = weekEntries.some((entry) => typeof entry.hours === 'number' && Number.isFinite(entry.hours));
+    const rows = hasRecordedHours ? breakdown.rows.map((task, index) => {
+      const share = task.share;
+      const shareLabel = `${share.toLocaleString('fr-CA', { maximumFractionDigits: 1 })} %`;
+      const dayDetails = task.dailyHours.map(([date, hours]) =>
+        `${calendarLabel(date, { weekday: 'short' })} ${calendarHoursLabel(hours)}`);
+      const daysWithoutHours = task.days - task.dailyHours.length;
+      const tooltip = [
+        dayDetails.length ? dayDetails.join(' · ') : 'Aucune heure renseignée pour cette tâche',
+        ...(daysWithoutHours ? [`${daysWithoutHours} jour${daysWithoutHours === 1 ? '' : 's'} sans heures`] : []),
+      ].join(' · ');
+      const fullTitle = task.workItemId ? `#${task.workItemId} — ${task.title}` : task.title;
+      const name = task.url
+        ? h('a', { class: 'calendar-task-chart-name', href: task.url, target: '_blank', rel: 'noopener noreferrer', title: fullTitle }, fullTitle)
+        : h('span', { class: 'calendar-task-chart-name', title: fullTitle }, fullTitle);
+      const bar = h('span', {
+        class: 'calendar-task-chart-bar', role: 'img', tabindex: '0',
+        'aria-label': `${fullTitle} : ${calendarHoursLabel(task.hours)}, ${shareLabel} du total de la semaine, saisie ${task.days} jour${task.days === 1 ? '' : 's'}. ${tooltip}`,
+        title: tooltip, 'data-tooltip': tooltip,
+      }, h('span', { class: `task-color-${index % CALENDAR_TASK_COLORS}`, style: `width:${Math.max(0, Math.min(share, 100))}%` }));
+      return h('li', { class: 'calendar-task-chart-row' }, [
+        h('div', { class: 'calendar-task-chart-label' }, name),
+        h('div', { class: 'calendar-task-chart-track' }, bar),
+        h('div', { class: 'calendar-task-chart-metric' }, [h('span', { class: 'calendar-task-chart-metric-label' }, 'Total'), h('span', {}, calendarHoursLabel(task.hours))]),
+        h('div', { class: 'calendar-task-chart-metric' }, [h('span', { class: 'calendar-task-chart-metric-label' }, 'Part'), h('span', {}, shareLabel)]),
+        h('div', { class: 'calendar-task-chart-metric' }, [h('span', { class: 'calendar-task-chart-metric-label' }, 'Jours'), h('span', {}, String(task.days))]),
+      ]);
+    }) : [];
+    const content = hasRecordedHours
+      ? h('ul', { class: 'calendar-task-chart-list', 'aria-label': 'Heures, part et jours saisis par tâche' }, rows)
+      : h('p', { class: 'calendar-task-chart-empty' }, weekEntries.length ? 'Aucune heure renseignée cette semaine.' : 'Aucune heure saisie cette semaine.');
+    return h('section', { class: 'calendar-task-chart', 'aria-labelledby': 'calendar-task-chart-heading' }, [
+      h('div', { class: 'calendar-task-chart-heading' }, [
+        h('h2', { id: 'calendar-task-chart-heading' }, 'Heures par tâche'),
+        ...(hasRecordedHours ? [h('span', { class: 'muted' }, `${calendarHoursLabel(breakdown.totalHours)} au total`)] : []),
+      ]),
+      content,
+      missingHoursNote,
+    ]);
+  })();
   const requestButton = h('button', { type: 'button', onclick: () => {
     if (!state.calendarRequests.has(start)) state.calendarRequests.set(start, prepareTimeRequest(start));
     state.calendarRequestOpen = true;
@@ -3048,20 +3296,34 @@ function renderCalendar() {
       h('div', {}, [h('h1', {}, 'Calendrier'), h('div', { class: 'sub' }, 'Tes tâches de la semaine, conservées sur ce poste pendant deux semaines.')]),
       h('div', { class: 'calendar-header-actions' }, [
         requestButton,
-        h('button', { type: 'button', class: 'primary', onclick: () => {
+        h('button', { type: 'button', class: 'primary', id: 'calendar-add-header', onclick: (event) => {
           state.calendarEditing = null; state.calendarDate = state.calendarWeek === 'current' ? range.today : start;
-          state.calendarFormOpen = true; renderCalendar(); document.getElementById('calendar-task').focus();
+          openCalendarForm(event.currentTarget);
         } }, 'Ajouter une tâche'),
       ]),
     ]),
     h('div', { class: 'calendar-toolbar' }, [
-      h('p', { class: 'calendar-period' }, `${calendarLabel(start, { day: 'numeric', month: 'long' })} au ${calendarLabel(end, { day: 'numeric', month: 'long', year: 'numeric' })}`),
+      h('div', { class: 'calendar-period-group' }, [
+        h('p', { class: 'calendar-period' }, `${calendarLabel(start, { day: 'numeric', month: 'long' })} au ${calendarLabel(end, { day: 'numeric', month: 'long', year: 'numeric' })}`),
+        h('div', { class: `calendar-week-progress${weekHours >= goal ? ' is-complete' : ''}` }, [
+          h('div', { class: 'calendar-week-progress-labels' }, [
+            h('span', { class: 'calendar-week-total' }, `${calendarHoursLabel(weekHours)} / 37,5 h`),
+            h('span', { class: 'calendar-week-state' }, weekState),
+          ]),
+          h('div', { class: 'calendar-progress-track', role: 'progressbar', 'aria-label': 'Heures inscrites cette semaine',
+            'aria-valuemin': '0', 'aria-valuemax': String(goal), 'aria-valuenow': String(Math.min(weekHours, goal)),
+            'aria-valuetext': `${calendarHoursLabel(weekHours)} sur 37,5 h · ${weekState}` },
+          h('span', { style: `width: ${Math.min(weekHours / goal * 100, 100)}%` })),
+          ...(weekEntries.some((entry) => entry.hours === undefined)
+            ? [h('p', { class: 'calendar-hours-note' }, 'Certaines tâches n’ont pas d’heures renseignées.')] : []),
+        ]),
+      ]),
       weekButtons,
     ]),
     h('p', { class: 'calendar-status muted', id: 'calendar-status', role: 'status' }, state.calendarStatus || 'Les tâches dans ta cour sont ajoutées automatiquement pour aujourd’hui, à l’ouverture du calendrier.'),
     ...(state.calendarRequestOpen && state.calendarRequests.has(start) ? [renderTimeRequest(start)] : []),
-    ...(state.calendarFormOpen ? [form] : []),
     days,
+    taskChart,
   ]));
 }
 
@@ -3205,10 +3467,284 @@ function renderPullRequestReviewCopy(pr) {
       } finally {
         copy.disabled = false;
         copy.setAttribute('aria-busy', 'false');
+        const glyph = icon('copy', { size: 18 });
+        glyph.setAttribute('aria-hidden', 'true');
+        copy.appendChild(glyph);
       }
     },
   }, '⧉');
-  return h('div', { class: 'pr-review-copy' }, copy);
+  copy.setAttribute('data-action-label', label);
+  return copy;
+}
+
+// Le panneau est temporairement porté par #app : les conteneurs défilants ne le coupent pas.
+function renderRowActions(subject, buttons, options = {}) {
+  const id = `row-actions-${++actionsSequence}`;
+  const badge = h('span', { class: 'note-badge' });
+  badge.setAttribute('aria-hidden', 'true');
+  badge.hidden = true;
+  const description = h('span', { class: 'row-actions-description', id: `${id}-notes` });
+  const triggerLabel = h('span', { class: 'row-actions-trigger-label' }, 'Actions');
+  const trigger = h('button', {
+    type: 'button', class: 'row-actions-trigger', 'aria-label': `Actions pour ${subject}`,
+    'aria-expanded': 'false', 'aria-haspopup': 'menu', 'aria-controls': id, ...(options.id ? { id: options.id } : {}),
+  }, [triggerLabel, badge]);
+  if (!buttons.length) {
+    trigger.disabled = true;
+    trigger.setAttribute('title', 'Aucune action disponible');
+  }
+  const panel = h('div', { class: 'row-actions-panel', id, role: 'menu', 'aria-label': `Actions pour ${subject}` });
+  panel.hidden = true;
+  const owner = h('span', { class: 'row-actions' }, [trigger, description, panel]);
+  let timer = null;
+  let openedByHover = false;
+  let opening = false;
+  let suppressHover = false;
+  let hoveredButton = null;
+  let focusedButton = null;
+  let pointerWithin = false;
+  const actionLabels = new Map();
+  const updateLabel = () => {
+    const active = hoveredButton || focusedButton;
+    triggerLabel.textContent = actionLabels.get(active) || 'Actions';
+    buttons.forEach((button) => button.setAttribute('data-active', String(button === active)));
+  };
+  const resetSelection = () => { hoveredButton = null; focusedButton = null; updateLabel(); };
+  const cancelClose = () => { if (timer !== null) window.clearTimeout(timer); timer = null; };
+  const close = (restore = false) => {
+    cancelClose();
+    if (closeOpenActions !== close) return;
+    closeOpenActions = null;
+    openedByHover = false;
+    hoveredButton = null;
+    focusedButton = null;
+    updateLabel();
+    panel.hidden = true;
+    owner.appendChild(trigger);
+    owner.appendChild(panel);
+    owner.style.width = '';
+    owner.style.height = '';
+    trigger.style.left = '';
+    trigger.style.top = '';
+    trigger.style.width = '';
+    trigger.className = 'row-actions-trigger';
+    trigger.setAttribute('aria-expanded', 'false');
+    window.removeEventListener('pointerdown', outside, true);
+    window.removeEventListener('keydown', keyboard, true);
+    window.removeEventListener('scroll', scrolled, true);
+    window.removeEventListener('resize', scrolled);
+    window.removeEventListener('pointermove', trackPointer, true);
+    pointerWithin = false;
+    if (restore) {
+      suppressHover = true;
+      window.setTimeout(() => { suppressHover = false; }, 300);
+      trigger.focus();
+    }
+    resetSelection();
+  };
+  const outside = (event) => { if (!panel.contains(event.target) && !trigger.contains(event.target)) close(); };
+  const keyboard = (event) => {
+    if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); close(true); }
+    if (['ArrowDown', 'ArrowRight', 'ArrowUp', 'ArrowLeft', 'Home', 'End'].includes(event.key)) {
+      const available = buttons.filter((button) => !button.disabled);
+      if (!available.length) return;
+      const index = available.indexOf(document.activeElement);
+      const forward = event.key === 'ArrowDown' || event.key === 'ArrowRight';
+      const next = event.key === 'Home' ? 0 : event.key === 'End' ? available.length - 1
+        : index < 0 ? (forward ? 0 : available.length - 1)
+          : (index + (forward ? 1 : -1) + available.length) % available.length;
+      event.preventDefault();
+      event.stopPropagation();
+      openedByHover = false;
+      available[next].focus();
+      hoveredButton = null;
+      focusedButton = available[next];
+      updateLabel();
+    }
+  };
+  const scrolled = (event) => {
+    if (opening || panel.contains(event.target)) return;
+    close(panel.contains(document.activeElement));
+  };
+  const scheduleClose = () => {
+    if (timer !== null) return;
+    timer = window.setTimeout(() => {
+      timer = null;
+      if (!pointerWithin && (openedByHover || (!panel.contains(document.activeElement) && document.activeElement !== trigger))) close();
+    }, 250);
+  };
+  // Le déclencheur change de parent ET de position à l'ouverture. Les événements
+  // enter/leave seuls peuvent donc arriver dans l'ordre inverse du transfert.
+  // Garder l'union du bouton de ligne et du vrai disque, pas son ancien wrapper.
+  const trackPointer = (event) => {
+    if (event.pointerType === 'touch' || closeOpenActions !== close) return;
+    const source = owner.getBoundingClientRect();
+    const wheel = panel.getBoundingClientRect();
+    const x = event.clientX, y = event.clientY;
+    const inSource = x >= source.left && x <= source.right && y >= source.top && y <= source.bottom;
+    const inWheel = panel.className.includes('is-compact')
+      ? x >= wheel.left && x <= wheel.right && y >= wheel.top && y <= wheel.bottom
+      : Math.hypot(x - wheel.left - wheel.width / 2, y - wheel.top - wheel.height / 2) <= wheel.width / 2;
+    pointerWithin = inSource || inWheel;
+    if (pointerWithin) cancelClose();
+    else scheduleClose();
+  };
+  const leave = (event) => {
+    if (event && Number.isFinite(event.clientX)) trackPointer(event);
+    else { pointerWithin = false; scheduleClose(); }
+  };
+  const open = (focus = false) => {
+    if (!buttons.length) return;
+    if (closeOpenActions && closeOpenActions !== close) closeOpenActions();
+    if (closeOpenActions !== close) {
+      closeOpenActions = close;
+      resetSelection();
+      opening = true;
+      window.setTimeout(() => { opening = false; }, 150);
+      // Une boîte de dialogue modale forme sa propre couche interactive.
+      (trigger.closest('dialog[open]') || appEl).appendChild(panel);
+      panel.className = 'row-actions-panel';
+      panel.style.left = '';
+      panel.style.top = '';
+      panel.style.width = '';
+      panel.style.height = '';
+      panel.hidden = false;
+      const rect = trigger.getBoundingClientRect();
+      const restoreTriggerFocus = document.activeElement === trigger;
+      const width = 156;
+      const height = width;
+      const clamp = (value, min, max) => Math.max(min, Math.min(value, max));
+      const compact = () => {
+        const above = rect.top - 14, below = window.innerHeight - rect.bottom - 14;
+        const useBelow = below >= above;
+        panel.className = 'row-actions-panel is-compact';
+        panel.style.left = '8px';
+        panel.style.top = `${useBelow ? rect.bottom + 6 : 8}px`;
+        panel.style.width = `${Math.max(0, window.innerWidth - 16)}px`;
+        panel.style.height = `${Math.max(0, useBelow ? below : above)}px`;
+      };
+      if (width > window.innerWidth - 16 || height > window.innerHeight - 16 || buttons.length > 8) {
+        compact();
+      } else {
+        const left = clamp(rect.left + rect.width / 2 - width / 2, 8, window.innerWidth - width - 8);
+        const top = clamp(rect.top + rect.height / 2 - height / 2, 8, window.innerHeight - height - 8);
+        panel.style.left = `${left}px`;
+        panel.style.top = `${top}px`;
+        panel.style.width = `${width}px`;
+        panel.style.height = `${height}px`;
+        // Déplacer le vrai déclencheur dans la couche du menu sans déplacer sa ligne.
+        owner.style.width = `${rect.width}px`;
+        owner.style.height = `${rect.height}px`;
+        trigger.className = 'row-actions-trigger is-centered';
+        trigger.style.width = '72px';
+        trigger.style.left = '50%';
+        trigger.style.top = '50%';
+        panel.appendChild(trigger);
+        // Mesurer tous les vrais libellés avant interaction : aucun changement
+        // de diamètre ni texte coupé pendant le passage d'un secteur à l'autre.
+        const labelFits = [...actionLabels.values()].every((label) => {
+          triggerLabel.textContent = label;
+          return !(triggerLabel.scrollHeight > trigger.clientHeight - 12 || triggerLabel.scrollWidth > trigger.clientWidth - 12);
+        });
+        updateLabel();
+        if (!labelFits) {
+          owner.appendChild(trigger);
+          trigger.className = 'row-actions-trigger';
+          trigger.style.width = '';
+          trigger.style.left = '';
+          trigger.style.top = '';
+          compact();
+        }
+        if (restoreTriggerFocus) trigger.focus({ preventScroll: true });
+      }
+      trigger.setAttribute('aria-expanded', 'true');
+      window.addEventListener('pointerdown', outside, true);
+      window.addEventListener('keydown', keyboard, true);
+      window.addEventListener('scroll', scrolled, true);
+      window.addEventListener('resize', scrolled);
+      window.addEventListener('pointermove', trackPointer, true);
+    }
+    cancelClose();
+    if (focus || panel.className.includes('is-compact')) buttons.find((button) => !button.disabled)?.focus();
+  };
+  buttons.forEach((button, index) => {
+    button.actionTrigger = trigger;
+    button.setAttribute('role', 'menuitem');
+    button.setAttribute('tabindex', '-1');
+    const label = button.getAttribute('data-action-label') || button.textContent.trim() || button.getAttribute('title') || button.getAttribute('aria-label') || 'Action';
+    actionLabels.set(button, label);
+    if (!button.getAttribute('aria-label')) button.setAttribute('aria-label', label);
+    if (!button.querySelector('svg')) {
+      const glyph = icon(button.getAttribute('data-action-icon') || (label.toLowerCase().includes('copier') ? 'copy' : label.toLowerCase().includes('supprim') ? 'cross' : label.toLowerCase().includes('modifi') ? 'wrench' : 'ticket'), { size: 18 });
+      glyph.setAttribute('aria-hidden', 'true');
+      button.appendChild(glyph);
+    }
+    if (button.className === 'note-button') {
+      trigger.setAttribute('aria-describedby', `${id}-notes`);
+      button.updateActionCount = (count, summary) => {
+        badge.hidden = !count;
+        badge.textContent = count ? String(count) : '';
+        description.textContent = summary;
+      };
+      button.updateActionCount(0, button.noteSummary);
+    }
+    const control = button.className === 'pr-copy-button' ? h('div', { class: 'pr-review-copy' }, button) : button;
+    const slot = h('div', { class: `row-actions-slot row-actions-slot-${index}`, role: 'none' }, control);
+    // Le même contour découpe le rendu ET le hit target natif du bouton.
+    // Deux arcs opposés excluent réellement le moyeu (pas de rectangle superposé).
+    const sweep = 360 / buttons.length;
+    const start = -90 - sweep / 2 + index * sweep;
+    slot.style.setProperty('--separator-angle', `${start}deg`);
+    slot.style.setProperty('--separator-display', buttons.length > 1 ? 'block' : 'none');
+    const points = [];
+    const polar = (radius, angle) => {
+      const radians = angle * Math.PI / 180;
+      return `${50 + radius * Math.cos(radians)}% ${50 + radius * Math.sin(radians)}%`;
+    };
+    const steps = Math.ceil(sweep / 2);
+    const gap = buttons.length > 1 ? 0.35 : 0;
+    for (let step = 0; step <= steps; step++) points.push(polar(50, start + gap + (sweep - gap * 2) * step / steps));
+    for (let step = steps; step >= 0; step--) points.push(polar(23.6, start + gap + (sweep - gap * 2) * step / steps));
+    slot.style.setProperty('--sector-clip', `polygon(${points.join(',')})`);
+    const middle = (start + sweep / 2) * Math.PI / 180;
+    slot.style.setProperty('--icon-x', `${50 + 38 * Math.cos(middle)}%`);
+    slot.style.setProperty('--icon-y', `${50 + 38 * Math.sin(middle)}%`);
+    button.addEventListener('pointerenter', (event) => {
+      if (closeOpenActions === close && event.pointerType !== 'touch' && !button.disabled) { focusedButton = null; hoveredButton = button; updateLabel(); }
+    });
+    button.addEventListener('focus', () => {
+      if (closeOpenActions === close) { hoveredButton = null; focusedButton = button; updateLabel(); }
+    });
+    button.addEventListener('pointerleave', () => { if (hoveredButton === button) hoveredButton = null; updateLabel(); });
+    button.addEventListener('blur', () => { if (focusedButton === button) focusedButton = null; updateLabel(); });
+    button.addEventListener('click', (event) => { event.stopPropagation(); close(panel.contains(document.activeElement)); });
+    panel.appendChild(slot);
+  });
+  trigger.addEventListener('pointerenter', (event) => {
+    cancelClose();
+    pointerWithin = true;
+    resetSelection();
+    if (trigger.className.includes('is-centered') && buttons.includes(document.activeElement)) trigger.focus({ preventScroll: true });
+    if (!suppressHover && event.pointerType !== 'touch' && closeOpenActions !== close) { openedByHover = true; open(); }
+  });
+  trigger.addEventListener('focus', resetSelection);
+  trigger.addEventListener('pointerleave', leave);
+  trigger.addEventListener('focusout', () => window.setTimeout(() => {
+    if (!pointerWithin && !panel.contains(document.activeElement) && document.activeElement !== trigger) close();
+  }, 0));
+  trigger.addEventListener('click', (event) => {
+    event.stopPropagation();
+    if (closeOpenActions === close && !openedByHover) close(true);
+    else { openedByHover = false; open(event.detail === 0); }
+  });
+  panel.addEventListener('pointerenter', () => { pointerWithin = true; cancelClose(); });
+  panel.addEventListener('pointerleave', leave);
+  panel.addEventListener('pointermove', trackPointer);
+  panel.addEventListener('click', (event) => event.stopPropagation());
+  panel.addEventListener('focusout', () => window.setTimeout(() => {
+    if (!pointerWithin && !panel.contains(document.activeElement) && document.activeElement !== trigger) close();
+  }, 0));
+  return owner;
 }
 
 function renderRackRow(item, contextOnly = false, toggle = null, group = { item, children: [] }, showRepositories = false, isSubtask = false) {
@@ -3250,8 +3786,9 @@ function renderRackRow(item, contextOnly = false, toggle = null, group = { item,
     effortIndicator.className = alerts.some((alert) => alert.reason !== 'unknown') ? 'effort-alert' : 'effort-alert unknown';
   });
   const workload = showRepositories && !isSubtask ? detectWorkload(item.title) : null;
-  const titleContent = [titleLink, ...(toggle ? [toggle] : []), ...(showRepositories && !isSubtask && item.type ? [renderSubtaskCreator(item)] : []),
-    effortIndicator];
+  const note = renderNoteButton('workitem', item);
+  const creator = showRepositories && !isSubtask && item.type ? renderSubtaskCreator(item) : null;
+  const titleContent = [titleLink, ...(toggle ? [toggle] : []), effortIndicator];
   const row = strip({
     clipFlag: flag === 'quiet' ? null : flag,
     href: null,
@@ -3266,14 +3803,13 @@ function renderRackRow(item, contextOnly = false, toggle = null, group = { item,
       ...(showRepositories ? [h('span', { class: 'c-investigation' }, isInvestigableType(item.type) ? renderInvestigationControl(item) : '')] : []),
       ...(showRepositories ? renderTimeCells(group, isSubtask) : []),
       h('span', { class: 'c-when' }, relativeTime(item.changedDate)),
+      h('span', { class: 'c-actions' }, [renderRowActions(`#${item.id}`, creator ? [creator.button, note] : [note]), ...(creator ? [creator.dialog] : [])]),
     ],
   });
-  if (showRepositories) {
-    row.setAttribute('role', 'row');
-    row.children[0].setAttribute('aria-hidden', 'true');
-    row.children[1].setAttribute('role', 'presentation');
-    for (const cell of row.children[1].children) cell.setAttribute('role', 'cell');
-  }
+  row.setAttribute('role', 'row');
+  row.children[0].setAttribute('aria-hidden', 'true');
+  row.children[1].setAttribute('role', 'presentation');
+  for (const cell of row.children[1].children) cell.setAttribute('role', 'cell');
   return row;
 }
 
@@ -3354,10 +3890,11 @@ function renderSubtaskCreator(item) {
       if (!created) for (const input of [title, estimate, assigned]) input.disabled = false;
     }
   });
-  const open = h('button', { type: 'button', class: 'work-item-toggle', 'aria-label': `Créer une sous-tâche pour #${item.id}`,
+  const open = h('button', { type: 'button', class: 'work-item-toggle', 'data-action-icon': 'subtaskAdd', 'aria-label': `Créer une sous-tâche pour #${item.id}`,
     onclick: () => { dialog.showModal(); title.focus(); },
   }, 'Ajouter une sous-tâche');
-  return h('span', { class: 'subtask-creator' }, [open, dialog]);
+  dialog.addEventListener('close', () => open.actionTrigger?.focus());
+  return { button: open, dialog };
 }
 
 function parseHours(input) {
@@ -3954,6 +4491,7 @@ function refreshManually(focus) {
 }
 
 function renderOverview({ focus, refresh = true } = {}) {
+  noteIndicators = [];
   notificationIndicators = [];
   repositoryIndicators = [];
   effortIndicators = [];
@@ -4019,6 +4557,8 @@ function renderOverview({ focus, refresh = true } = {}) {
     content.appendChild(h('p', { class: 'error' }, `${err.project} — ${err.section} : ${err.message}`));
   }
 
+  const noteStatus = h('p', { class: 'error', role: 'status' });
+  content.appendChild(noteStatus);
   const groups = groupWorkItems(d.workItems, d.contextParents ?? []);
   const myCourt = groups.filter((group) => isInMyCourt(group.item));
   const testable = groups.filter((group) => isTestableByAnalyst(group.item)).length;
@@ -4200,8 +4740,7 @@ function renderOverview({ focus, refresh = true } = {}) {
             reviewCell(commentsStatus, commentsStatus.text),
           ]),
           reviewCell(combinedStatus, combinedText),
-          // Piste future : remplacer cette cellule par un menu « outils » circulaire quand d’autres actions PR s’ajouteront.
-          ...(review ? [] : [h('div', { class: 'c-actions' }, renderPullRequestReviewCopy(pr))]),
+          h('div', { class: 'c-actions' }, renderRowActions(`la PR !${pr.id}`, review ? [renderNoteButton('pullrequest', pr)] : [renderPullRequestReviewCopy(pr), renderNoteButton('pullrequest', pr)])),
         ],
       });
       row.className = 'strip pr-review-row';
@@ -4216,7 +4755,7 @@ function renderOverview({ focus, refresh = true } = {}) {
     const assignedToMe = d.pullRequests.filter((pr) => pr.reviewRequested && pr.createdByMe === false);
     if (assignedToMe.length) {
       const reviewRows = assignedToMe.map((pr) => renderPrRow(pr, { review: true }));
-      const reviews = wrapRack('À réviser par moi', reviewRows, ['Mon vote', 'Mes commentaires', 'Fusion']);
+      const reviews = wrapRack('À réviser par moi', reviewRows, ['Mon vote', 'Mes commentaires', 'Fusion', 'Actions']);
       reviews.className = 'pr-active pr-review-requests';
       prColumn.appendChild(reviews);
     }
@@ -4239,7 +4778,9 @@ function renderOverview({ focus, refresh = true } = {}) {
     const formatDate = (date) => new Date(date).toLocaleDateString('fr-CA', { day: 'numeric', month: 'short', year: 'numeric' });
     section.appendChild(h('p', { class: 'muted' }, `PR terminées créées du ${formatDate(startDate)} au ${formatDate(endDate)}. Aujourd’hui est inclus s’il est ouvrable ; les fins de semaine ne comptent pas dans les 10 jours.`));
     for (const error of errors) section.appendChild(h('p', { class: 'error' }, `${error.project} — ${error.section} : ${error.message}`));
+    section.appendChild(h('p', { class: 'pr-scroll-hint muted' }, 'Défile horizontalement pour voir les autres colonnes.'));
     section.appendChild(buildRackBody(pullRequests.filter((pr) => pr.status === 'completed').map((pr) => {
+      const [deployment, actions] = renderDeploymentControl('pullrequests', pr, true);
       const row = strip({
         href: null,
         cells: [
@@ -4249,11 +4790,12 @@ function renderOverview({ focus, refresh = true } = {}) {
           ]),
           h('span', { class: 'c-project', title: pr.repository }, pr.repository),
           h('time', { class: 'c-when', datetime: pr.creationDate, title: new Date(pr.creationDate).toLocaleString('fr-CA') }, new Date(pr.creationDate).toLocaleDateString('fr-CA', { day: 'numeric', month: 'short' })),
-          h('span', { class: 'c-deployment' }, renderDeploymentControl('pullrequests', pr)),
+          h('span', { class: 'c-deployment' }, deployment),
+          h('span', { class: 'c-actions' }, actions),
         ],
       });
       return row;
-    }), { dateLabel: 'Créée le', projectLabel: 'Dépôt', showDeployment: true, showState: false }));
+    }), { dateLabel: 'Créée le', projectLabel: 'Dépôt', showDeployment: true, showState: false, showActions: true }));
     return section;
   }
 
@@ -4355,11 +4897,12 @@ function renderOverview({ focus, refresh = true } = {}) {
   }
   for (const update of effortIndicators) update();
   renderShell(focus ?? 'overview', content, true);
+  void loadNoteCounts(noteIndicators, noteStatus);
   void refreshDeploymentIndicators();
   void refreshInvestigationIndicators();
 }
 
-function renderDeploymentControl(subject, item) {
+function renderDeploymentControl(subject, item, groupActions = false) {
   const isPr = subject === 'pullrequests';
   const status = h('span', { class: 'deployment-status', role: 'status' }, 'Chargement…');
   const button = h('button', {
@@ -4369,6 +4912,10 @@ function renderDeploymentControl(subject, item) {
     onclick: () => openDeployment(subject, item),
   }, isPr ? [icon('search', { size: 18 }), h('span', { class: 'deployment-icon-label' }, 'Déploiement')] : 'Déploiement');
   deploymentIndicators.push({ subject, id: item.id, status, button });
+  if (groupActions) return [
+    h('span', { class: 'deployment-control' }, status),
+    renderRowActions(`la PR !${item.id}`, [button, renderNoteButton('pullrequest', item)]),
+  ];
   return h('span', { class: 'deployment-control' }, [button, status]);
 }
 
@@ -4476,8 +5023,10 @@ async function refreshInvestigationIndicators() {
   if (current() && pending) investigationTimer = window.setTimeout(() => { investigationTimer = null; void refreshInvestigationIndicators(); }, 10000);
 }
 
-function buildRackBody(rows, { dateLabel = '', projectLabel = 'Projet', showTimes = false, showDeployment = false, showState = true, showPrDetails = false, prColumns = ['Commentaires', 'Fusion'] } = {}) {
-  const rack = h('div', showPrDetails || showTimes ? { class: 'rack', role: 'region', 'aria-label': showTimes ? 'Tableau des éléments de travail, défilement horizontal' : 'Tableau des pull requests', tabindex: '0' } : { class: 'rack' });
+function buildRackBody(rows, { dateLabel = '', projectLabel = 'Projet', showTimes = false, showDeployment = false, showState = true, showPrDetails = false, showActions = false, prColumns = ['Commentaires', 'Fusion'] } = {}) {
+  const table = showPrDetails || showTimes || showActions;
+  const workTable = showTimes || (showActions && !showDeployment);
+  const rack = h('div', table ? { class: 'rack', role: 'region', 'aria-label': workTable ? 'Tableau des éléments de travail, défilement horizontal' : 'Tableau des pull requests, défilement horizontal', tabindex: '0' } : { class: 'rack' });
   const header = h('div', { class: 'rack-head' }, [
       h('span', { class: 'c-id' }, 'ID'),
       h('span', { class: 'c-title' }, 'Titre'),
@@ -4489,20 +5038,23 @@ function buildRackBody(rows, { dateLabel = '', projectLabel = 'Projet', showTime
       ...(showTimes ? [h('span', { class: 'c-time-estimate' }, 'Estimation'), h('span', { class: 'c-subtask-estimate', title: 'Valeurs disponibles, Azure sauf indication contraire' }, 'Estimé sous-tâches'), h('span', { class: 'c-remaining' }, 'Restant (Azure)'), h('span', { class: 'c-spent' }, 'Complété (Azure)')] : []),
       ...(showPrDetails ? prColumns.map((label) => h('span', {}, label)) : [h('span', { class: 'c-when' }, dateLabel)]),
       ...(showDeployment ? [h('span', { class: 'c-deployment' }, 'Déploiement')] : []),
+      ...(showActions ? [h('span', { class: 'c-actions' }, 'Actions')] : []),
   ]);
   let body = rack;
-  if (showPrDetails || showTimes) {
+  if (table) {
     header.setAttribute('role', 'row');
     for (const cell of header.children) cell.setAttribute('role', 'columnheader');
-    body = h('div', { role: 'table', 'aria-label': showTimes ? 'Éléments de travail' : 'Pull requests' });
+    body = h('div', { role: 'table', 'aria-label': workTable ? 'Éléments de travail' : 'Pull requests' });
     body.appendChild(header);
     rack.appendChild(body);
   } else rack.appendChild(header);
   if (rows.length === 0) {
-    body.appendChild(h('div', { class: 'empty' }, 'Rien ici pour le moment.'));
+    body.appendChild(table
+      ? h('div', { role: 'row' }, h('div', { class: 'empty', role: 'cell', 'aria-colspan': String(header.children.length) }, 'Rien ici pour le moment.'))
+      : h('div', { class: 'empty' }, 'Rien ici pour le moment.'));
   } else {
     rows.forEach((row) => {
-      if (showPrDetails) {
+      if (showPrDetails || showDeployment) {
         row.setAttribute('role', 'row');
         row.children[0].setAttribute('aria-hidden', 'true');
         row.children[1].setAttribute('role', 'presentation');
@@ -4597,12 +5149,107 @@ function renderWorkItemsSection(groups, focus) {
   const predicate = state[filterKey] === MY_COURT_FILTER ? isInMyCourt
     : state[filterKey] === ANALYST_FILTER ? isTestableByAnalyst
     : state[filterKey] === 'all' ? () => true : (i) => i.state === state[filterKey];
-  if (showRepositories) wrap.appendChild(h('p', { class: 'pr-scroll-hint muted' }, 'Défile horizontalement pour voir les autres colonnes.'));
-  wrap.appendChild(buildRackBody(grouped(predicate).map((group) => renderWorkItemGroup(group, showRepositories)), { projectLabel: showRepositories ? 'Dépôts concernés' : null, showTimes: showRepositories }));
+  wrap.appendChild(h('p', { class: 'pr-scroll-hint muted' }, 'Défile horizontalement pour voir les autres colonnes.'));
+  wrap.appendChild(buildRackBody(grouped(predicate).map((group) => renderWorkItemGroup(group, showRepositories)), { projectLabel: showRepositories ? 'Dépôts concernés' : null, dateLabel: 'Modifié', showTimes: showRepositories, showActions: true }));
   if (showRepositories) for (const update of timeIndicators) update();
   return wrap;
 }
 
+// ---------- notes personnelles locales ----------
+function renderNoteButton(subject, item) {
+  const glyph = icon('ticket', { size: 15 });
+  glyph.setAttribute('aria-hidden', 'true');
+  const badge = h('span', { class: 'note-badge' });
+  const button = h('button', { type: 'button', class: 'note-button', onclick: () => openNotes(subject, item, button.actionTrigger || button) }, [glyph, 'Note', badge]);
+  const update = (count, error = '') => {
+    badge.hidden = !count;
+    badge.textContent = count ? String(count) : '';
+    button.noteSummary = error ? 'Nombre de notes indisponible ou en chargement.' : `${count} note${count === 1 ? '' : 's'} personnelle${count === 1 ? '' : 's'}.`;
+    button.updateActionCount?.(count, button.noteSummary);
+    button.setAttribute('aria-label', `Notes pour ${item.title} · ${error ? 'nombre indisponible' : `${count} note${count === 1 ? '' : 's'}`}`);
+    button.setAttribute('title', error || 'Notes personnelles');
+  };
+  noteIndicators.push({ subject, id: item.id, update });
+  update(0, 'Chargement du nombre de notes…');
+  button.setAttribute('aria-label', `Notes pour ${item.title} · nombre en chargement`);
+  return button;
+}
+
+async function loadNoteCounts(indicators, status) {
+  const versions = new Map(noteCountsVersions);
+  await Promise.all(['workitem', 'pullrequest'].map(async (subject) => {
+    try {
+      const result = await api(`/api/notes/${subject}`);
+      if (!result.counts || typeof result.counts !== 'object') throw new Error('Réponse invalide');
+      if (indicators !== noteIndicators) return;
+      indicators.filter((entry) => entry.subject === subject && versions.get(entry.subject + ':' + entry.id) === noteCountsVersions.get(entry.subject + ':' + entry.id)).forEach((entry) => entry.update(result.counts[entry.id] || 0));
+    } catch (error) {
+      if (indicators !== noteIndicators) return;
+      indicators.filter((entry) => entry.subject === subject && versions.get(entry.subject + ':' + entry.id) === noteCountsVersions.get(entry.subject + ':' + entry.id)).forEach((entry) => entry.update(0, error.message));
+      status.textContent = 'Nombre de notes indisponible. Ouvre les notes ou actualise la page pour réessayer.';
+    }
+  }));
+}
+
+function openNotes(subject, item, opener) {
+  const base = `/api/notes/${subject}/${item.id}`;
+  const dialog = h('dialog', { class: 'implementation-dialog notes-dialog', 'aria-labelledby': 'notes-heading' });
+  const list = h('div', { class: 'notes-list', 'aria-live': 'polite' }, 'Chargement des notes…');
+  const error = h('p', { class: 'error', role: 'alert' });
+  const text = h('textarea', { rows: '4', maxlength: '10000', required: '', 'aria-label': 'Texte de la note' });
+  const day = h('input', { type: 'date', required: '', 'aria-label': 'Jour de la note' });
+  const now = new Date();
+  day.value = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+  const submit = h('button', { type: 'submit', class: 'primary' }, 'Ajouter la note');
+  const form = h('form', { class: 'notes-form' }, [h('h3', {}, 'Ajouter une note'), h('label', { class: 'calendar-field' }, [h('span', {}, 'Note'), text]), h('label', { class: 'calendar-field' }, [h('span', {}, 'Jour'), day]), submit]);
+  form.hidden = true;
+  let notes = [], busy = false;
+  const updateBadge = () => { const key = `${subject}:${item.id}`; noteCountsVersions.set(key, (noteCountsVersions.get(key) || 0) + 1); noteIndicators.filter((entry) => entry.subject === subject && entry.id === item.id).forEach((entry) => entry.update(notes.length)); };
+  const fail = (problem) => { error.textContent = problem.message; showToast(`Notes : ${problem.message}`, 'error'); };
+  const draw = () => {
+    list.innerHTML = '';
+    if (!notes.length) list.appendChild(h('p', { class: 'muted' }, 'Aucune note pour le moment.'));
+    for (const note of [...notes].sort((a, b) => b.day.localeCompare(a.day) || b.createdAt.localeCompare(a.createdAt))) {
+      const edit = h('button', { type: 'button' }, 'Modifier');
+      const remove = h('button', { type: 'button' }, 'Supprimer');
+      const entry = h('article', { class: 'note-entry' }, [h('time', { datetime: note.day }, note.day), h('p', { class: 'note-text' }, note.text), h('div', { class: 'notes-actions' }, renderRowActions(`la note du ${note.day}`, [edit, remove]))]);
+      edit.addEventListener('click', () => {
+        const editedText = h('textarea', { rows: '4', maxlength: '10000', required: '', 'aria-label': 'Texte modifié' }); editedText.value = note.text;
+        const editedDay = h('input', { type: 'date', required: '', 'aria-label': 'Jour modifié' }); editedDay.value = note.day;
+        const save = h('button', { type: 'submit', class: 'primary' }, 'Enregistrer');
+        const editor = h('form', { class: 'notes-form' }, [h('label', { class: 'calendar-field' }, [h('span', {}, 'Note'), editedText]), h('label', { class: 'calendar-field' }, [h('span', {}, 'Jour'), editedDay]), h('div', { class: 'notes-actions' }, [save, h('button', { type: 'button', onclick: draw }, 'Annuler')])]);
+        editor.addEventListener('submit', async (event) => {
+          event.preventDefault();
+          if (busy || !window.confirm('Enregistrer les modifications de cette note ?')) return;
+          busy = true; save.disabled = true; error.textContent = '';
+          try { const result = await api(`${base}/${encodeURIComponent(note.id)}`, { method: 'PUT', body: { text: editedText.value, day: editedDay.value } }); notes = notes.map((n) => n.id === note.id ? result.note : n); draw(); showToast('Note modifiée.'); }
+          catch (problem) { fail(problem); } finally { busy = false; save.disabled = false; }
+        });
+        entry.innerHTML = ''; entry.appendChild(editor); editedText.focus();
+      });
+      remove.addEventListener('click', async () => {
+        if (busy || !window.confirm('Supprimer cette note ?')) return;
+        busy = true; remove.disabled = true; error.textContent = '';
+        try { await api(`${base}/${encodeURIComponent(note.id)}`, { method: 'DELETE', body: {} }); notes = notes.filter((n) => n.id !== note.id); updateBadge(); draw(); showToast('Note supprimée.'); }
+        catch (problem) { fail(problem); } finally { busy = false; remove.disabled = false; }
+      });
+      list.appendChild(entry);
+    }
+  };
+  form.addEventListener('submit', async (event) => {
+    event.preventDefault(); if (busy) return;
+    busy = true; submit.disabled = true; error.textContent = '';
+    try { const result = await api(base, { method: 'POST', body: { text: text.value, day: day.value } }); notes.push(result.note); text.value = ''; updateBadge(); draw(); showToast('Note ajoutée.'); }
+    catch (problem) { fail(problem); } finally { busy = false; submit.disabled = false; }
+  });
+  dialog.appendChild(h('h2', { id: 'notes-heading' }, `Notes · ${item.title}`));
+  dialog.appendChild(h('p', { class: 'muted' }, 'Ces notes restent uniquement sur ce poste ; elles ne sont pas envoyées à Azure ni à Copilot.'));
+  dialog.appendChild(error); dialog.appendChild(list); dialog.appendChild(form);
+  dialog.appendChild(h('button', { type: 'button', onclick: () => dialog.close() }, 'Fermer'));
+  dialog.addEventListener('close', () => { closeOpenActions?.(); dialog.remove(); opener.focus(); });
+  appEl.appendChild(dialog); dialog.showModal();
+  api(base).then((result) => { notes = result.notes; updateBadge(); draw(); form.hidden = false; if (dialog.open) text.focus(); }).catch((problem) => { list.textContent = 'Impossible de charger les notes. Ferme et rouvre le panneau pour réessayer.'; fail(problem); });
+}
 // ---------- associations des dépôts ----------
 
 function clearRepositoryTracking() {

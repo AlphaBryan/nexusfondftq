@@ -21,6 +21,7 @@ import { isLocalJsonRequest } from './local-origin.js';
 import { getSetupStatus } from '../setup.js';
 import { StatisticsService } from '../statistics.js';
 import { FEATURES, FeatureFlags, type FeatureValues } from '../feature-flags.js';
+import { MAX_NOTE_LENGTH, NOTE_SUBJECTS, NoteNotFoundError, NotesStore, type NoteSubject } from '../notes.js';
 import type { ActionsFile, FormValues, ResolvedAction } from '../actions/types.js';
 import type { RepoContext } from '../context/types.js';
 import type { PtySessionManager } from './pty-session-manager.js';
@@ -46,6 +47,7 @@ export interface RouteDeps {
   getSetupStatus?: typeof getSetupStatus;
   statistics?: Pick<StatisticsService, 'get' | 'start' | 'clear'>;
   features?: Pick<FeatureFlags, 'get' | 'enabled' | 'set'>;
+  notes?: Pick<NotesStore, 'list' | 'counts' | 'add' | 'edit' | 'remove'>;
   autoInvestigationPollMs?: number;
 }
 
@@ -94,6 +96,7 @@ export function createApiRouter(deps: RouteDeps): Router {
   const localClones = deps.localClones ?? new LocalClones();
   const statistics = deps.statistics ?? new StatisticsService();
   const features = deps.features ?? new FeatureFlags();
+  const notes = deps.notes ?? new NotesStore();
   const AUTO_INVESTIGATION_POLL_MS = deps.autoInvestigationPollMs ?? 15_000;
   const knownRepository = (repositoryId: string): Repository | undefined => {
     for (const association of Object.values(repositories.get().items)) {
@@ -439,6 +442,54 @@ export function createApiRouter(deps: RouteDeps): Router {
     } catch (error) {
       res.status(error instanceof CalendarError ? error.status : 500).json({ error: `Impossible de supprimer : ${toMessage(error)}` });
     }
+  });
+
+  const noteSubject = z.enum(NOTE_SUBJECTS);
+  const noteDay = z.string().regex(/^\d{4}-\d{2}-\d{2}$/);
+  const noteText = z.string().trim().min(1, 'La note est vide.').max(MAX_NOTE_LENGTH, `La note dépasse ${MAX_NOTE_LENGTH} caractères.`);
+  router.use('/notes', (req, res, next) => {
+    res.set('Cache-Control', 'no-store');
+    if (req.method !== 'GET' && !isLocalJsonRequest(req)) { res.status(403).json({ error: 'Requête locale invalide.' }); return; }
+    next();
+  });
+
+  router.get('/notes/:subject', async (req, res) => {
+    const subject = noteSubject.safeParse(req.params.subject);
+    if (!subject.success) { res.status(400).json({ error: 'Type de note invalide.' }); return; }
+    try { res.json({ counts: await notes.counts(subject.data) }); }
+    catch (error) { res.status(500).json({ error: `Impossible de lire les notes : ${toMessage(error)}` }); }
+  });
+
+  router.use('/notes/:subject/:id', (req, res, next) => {
+    if (!noteSubject.safeParse(req.params.subject).success || !/^[1-9]\d*$/.test(req.params.id) || !Number.isSafeInteger(Number(req.params.id))) {
+      res.status(400).json({ error: 'Élément de note invalide.' }); return;
+    }
+    next();
+  });
+  const noteTarget = (params: { subject: string; id: string }) => [params.subject as NoteSubject, Number(params.id)] as const;
+
+  router.get<{ subject: string; id: string }>('/notes/:subject/:id', async (req, res) => {
+    try { res.json({ notes: await notes.list(...noteTarget(req.params)) }); }
+    catch (error) { res.status(500).json({ error: `Impossible de lire les notes : ${toMessage(error)}` }); }
+  });
+
+  router.post<{ subject: string; id: string }>('/notes/:subject/:id', async (req, res) => {
+    const body = z.object({ text: noteText, day: noteDay }).strict().safeParse(req.body as unknown);
+    if (!body.success) { res.status(400).json({ error: body.error.issues[0]?.message ?? 'Note invalide.' }); return; }
+    try { res.status(201).json({ note: await notes.add(...noteTarget(req.params), body.data.text, body.data.day) }); }
+    catch (error) { res.status(409).json({ error: toMessage(error) }); }
+  });
+
+  router.put<{ subject: string; id: string; noteId: string }>('/notes/:subject/:id/:noteId', async (req, res) => {
+    const body = z.object({ text: noteText.optional(), day: noteDay.optional() }).strict().safeParse(req.body as unknown);
+    if (!body.success) { res.status(400).json({ error: body.error.issues[0]?.message ?? 'Note invalide.' }); return; }
+    try { res.json({ note: await notes.edit(...noteTarget(req.params), req.params.noteId, body.data) }); }
+    catch (error) { res.status(error instanceof NoteNotFoundError ? 404 : 500).json({ error: toMessage(error) }); }
+  });
+
+  router.delete<{ subject: string; id: string; noteId: string }>('/notes/:subject/:id/:noteId', async (req, res) => {
+    try { await notes.remove(...noteTarget(req.params), req.params.noteId); res.json({ ok: true }); }
+    catch (error) { res.status(error instanceof NoteNotFoundError ? 404 : 500).json({ error: toMessage(error) }); }
   });
 
   router.get('/connections/azure-devops', async (_req, res) => {

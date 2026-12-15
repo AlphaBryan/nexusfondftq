@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">
+  <title>Dragon Board — épée</title>
+  <rect width="32" height="32" rx="7" fill="#0e1a2a" />
+  <path d="M16 3 20 8 18 20H14L12 8Z" fill="#f0f5fc" />
+  <path d="M9 19H23V23H18V27H19V30H13V27H14V23H9Z" fill="#ff714b" />
+</svg>

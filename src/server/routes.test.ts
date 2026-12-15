@@ -1,6 +1,9 @@
 import express from 'express';
-import { rm } from 'node:fs/promises';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import type { Server } from 'node:http';
+import { NotesStore } from '../notes.js';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import type { ActionsFile } from '../actions/types.js';
 import type { RepoContext } from '../context/types.js';
@@ -12,6 +15,7 @@ import type { updateAzureEffort } from '../azure-effort.js';
 import type { createAzureSubtask } from '../azure-subtask.js';
 import { PtySessionManager } from './pty-session-manager.js';
 import { createApiRouter } from './routes.js';
+import { PUBLIC_DIR } from '../paths.js';
 
 const actionsFile: ActionsFile = {
   stacks: {},
@@ -170,6 +174,7 @@ beforeAll(async () => {
   app.use('/api', createApiRouter({ actionsFile, getRepoContext: () => repoContext, sessions, azureAnalysis: analysis, azureConnection: connection, getPullRequestHistory, copilot, azurePortal: portal, repositoryAssociations: baseRepositories,
     getDashboard: async () => ({ accountKey: 'synthetic', workItems: [], contextParents: [], pullRequests: [], errors: [] }),
     getSetupStatus: async () => setupStatus, statistics, features: memoryFeatures() }));
+  app.use(express.static(PUBLIC_DIR));
 
   server = app.listen(0, '127.0.0.1');
   await new Promise<void>((resolve) => server.once('listening', resolve));
@@ -180,6 +185,27 @@ beforeAll(async () => {
 
 afterAll(() => {
   server.close();
+});
+
+describe('Favicon', () => {
+  it('déclare une icône SVG locale et la sert avec le bon type MIME', async () => {
+    const page = await fetch(`${baseUrl}/`);
+    expect(page.status).toBe(200);
+    const html = await page.text();
+    const declarations = html.match(/<link\b[^>]*\brel="icon"[^>]*>/g);
+    expect(declarations).toHaveLength(1);
+    expect(declarations![0]).toContain('type="image/svg+xml"');
+    expect(declarations![0]).toContain('sizes="any"');
+    const href = declarations![0].match(/\bhref="([^"]+)"/)?.[1];
+    expect(href).toBe('/assets/favicon.svg');
+    const icon = await fetch(new URL(href!, baseUrl));
+    expect(icon.status).toBe(200);
+    expect(icon.headers.get('content-type')).toContain('image/svg+xml');
+    const svg = await icon.text();
+    expect(svg).toContain('xmlns="http://www.w3.org/2000/svg"');
+    expect(svg).toContain('viewBox="0 0 32 32"');
+    expect(svg).toContain('<title>Dragon Board — épée</title>');
+  });
 });
 
 describe('GET /api/state', () => {
@@ -344,6 +370,37 @@ describe('GET /api/state', () => {
         expect(loadBugReport).toHaveBeenCalledWith(5, expect.objectContaining({ includeImages: true, evidenceDirectory: setup.evidenceDirectory }));
       } finally { await rm(setup.evidenceDirectory, { recursive: true, force: true }); }
     } finally { local.close(); }
+  });
+
+  it('gère les notes personnelles d’un élément de travail ou d’une PR depuis l’origine locale uniquement', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'notes-route-'));
+    const app = express();
+    app.use(express.json());
+    app.use('/api', createApiRouter({ actionsFile, getRepoContext: () => repoContext, sessions, copilot, azureConnection: connection,
+      statistics, features: memoryFeatures(), notes: new NotesStore(join(directory, 'notes.json')) }));
+    const local = app.listen(0, '127.0.0.1');
+    await new Promise<void>((resolve) => local.once('listening', resolve));
+    const address = local.address();
+    const url = `http://127.0.0.1:${typeof address === 'object' && address ? address.port : 0}`;
+    const send = (method: string, path: string, body?: object, origin = url) => fetch(`${url}/api/notes/${path}`, {
+      method, headers: { Origin: origin, 'Content-Type': 'application/json' }, ...(body ? { body: JSON.stringify(body) } : {}),
+    });
+    try {
+      expect((await send('POST', 'workitem/7', { text: 'Note', day: '2026-12-11' }, 'https://example.invalid')).status).toBe(403);
+      expect((await send('POST', 'workitem/7', { text: '   ', day: '2026-12-11' })).status).toBe(400);
+      expect((await send('POST', 'sprint/7', { text: 'Note', day: '2026-12-11' })).status).toBe(400);
+      const created = await send('POST', 'workitem/7', { text: '  Vérifier le paramètre TI.  ', day: '2026-12-11' });
+      expect(created.status).toBe(201);
+      const { note } = await created.json() as { note: { id: string; text: string } };
+      expect(note.text).toBe('Vérifier le paramètre TI.');
+      await send('POST', 'pullrequest/7', { text: 'Commentaire à revoir.', day: '2026-12-10' });
+      expect(await (await fetch(`${url}/api/notes/workitem`)).json()).toEqual({ counts: { 7: 1 } });
+      expect((await send('PUT', `workitem/7/${note.id}`, { text: 'Paramètre vérifié.' })).status).toBe(200);
+      expect(await (await fetch(`${url}/api/notes/workitem/7`)).json()).toMatchObject({ notes: [{ text: 'Paramètre vérifié.', day: '2026-12-11' }] });
+      expect((await send('DELETE', `workitem/7/${note.id}`, {})).status).toBe(200);
+      expect((await send('DELETE', `workitem/7/${note.id}`, {})).status).toBe(404);
+      expect(await (await fetch(`${url}/api/notes/pullrequest/7`)).json()).toMatchObject({ notes: [{ text: 'Commentaire à revoir.' }] });
+    } finally { local.close(); await rm(directory, { recursive: true, force: true }); }
   });
 
   it('investigue automatiquement les bugs prêts quand la fonctionnalité est activée, et signale les bloqués', async () => {
