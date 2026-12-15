@@ -8,19 +8,20 @@ let directory: string | undefined;
 afterEach(async () => { if (directory) await rm(directory, { recursive: true, force: true }); directory = undefined; });
 
 describe('FeatureFlags', () => {
-  it('désactive par défaut, persiste le choix et ignore les fonctionnalités inconnues', async () => {
+  it('active la détection sans activer les investigations, persiste les choix et ignore les fonctionnalités inconnues', async () => {
     directory = await mkdtemp(join(tmpdir(), 'features-'));
     const file = join(directory, 'nested', 'features.json');
-    expect(await new FeatureFlags(file).get()).toEqual({ autoInvestigation: false });
-    await new FeatureFlags(file).set({ autoInvestigation: true, inconnue: true } as never);
+    expect(await new FeatureFlags(file).get()).toEqual({ autoInvestigation: false, autoRepositoryDetection: true });
+    await new FeatureFlags(file).set({ autoInvestigation: true, autoRepositoryDetection: false, inconnue: true } as never);
     expect(await new FeatureFlags(file).enabled('autoInvestigation')).toBe(true);
-    expect(JSON.parse(await readFile(file, 'utf8'))).toEqual({ version: 1, features: { autoInvestigation: true } });
+    expect(await new FeatureFlags(file).enabled('autoRepositoryDetection')).toBe(false);
+    expect(JSON.parse(await readFile(file, 'utf8'))).toEqual({ version: 1, features: { autoInvestigation: true, autoRepositoryDetection: false } });
   });
 
   it('revient aux valeurs par défaut si le fichier est corrompu', async () => {
     directory = await mkdtemp(join(tmpdir(), 'features-'));
     const file = join(directory, 'features.json');
     await writeFile(file, '{oops');
-    expect(await new FeatureFlags(file).get()).toEqual({ autoInvestigation: false });
+    expect(await new FeatureFlags(file).get()).toEqual({ autoInvestigation: false, autoRepositoryDetection: true });
   });
 });

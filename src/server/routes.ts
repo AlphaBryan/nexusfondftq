@@ -216,12 +216,25 @@ export function createApiRouter(deps: RouteDeps): Router {
     } catch (error) { res.status(500).json({ error: toMessage(error) }); }
   });
 
-  router.get('/azure-devops/repositories', (_req, res) => {
+  async function retainedRepositoriesFor(id: number) {
+    const association = repositories.repositoriesFor(id);
+    if (!association) return null;
+    return {
+      ...association,
+      accepted: association.confirmed || (association.accepted === true && await features.enabled('autoRepositoryDetection')),
+    };
+  }
+
+  router.get('/azure-devops/repositories', async (_req, res) => {
     res.set('Cache-Control', 'no-store');
-    res.json({ ...repositories.get(), azureConnectionRevision });
+    try {
+      const autoRepositoryDetection = await features.enabled('autoRepositoryDetection');
+      res.json({ ...repositories.get(), autoRepositoryDetection, azureConnectionRevision });
+      pumpAutoInvestigations();
+    } catch (error) { res.status(500).json({ error: `Impossible de lire les dépôts : ${toMessage(error)}` }); }
   });
 
-  router.post('/azure-devops/repositories', (req, res) => {
+  router.post('/azure-devops/repositories', async (req, res) => {
     res.set('Cache-Control', 'no-store');
     if (!isLocalJsonRequest(req)) {
       res.status(403).json({ error: 'Requête locale invalide.' });
@@ -238,9 +251,10 @@ export function createApiRouter(deps: RouteDeps): Router {
       return;
     }
     try {
+      const autoRepositoryDetection = await features.enabled('autoRepositoryDetection');
       res.status(202).json({
-        ...repositories.start(latestDashboard, () => loadHistory(), 'retry' in body && body.retry === true),
-        azureConnectionRevision,
+        ...repositories.start(latestDashboard, () => loadHistory(), 'retry' in body && body.retry === true, autoRepositoryDetection),
+        autoRepositoryDetection, azureConnectionRevision,
       });
     } catch (error) {
       res.status(409).json({ error: toMessage(error) });
@@ -670,17 +684,17 @@ export function createApiRouter(deps: RouteDeps): Router {
       res.status(409).json({ error: 'La connexion Azure DevOps a changé. Actualise les tâches.' }); return;
     }
     const id = Number(req.params.id);
-    const association = repositories.repositoriesFor(id);
-    if (!association?.confirmed || association.repositories.length !== 1) {
-      res.status(409).json({ error: 'Confirme exactement un dépôt pour cette implémentation.' }); return;
+    const association = await retainedRepositoriesFor(id);
+    if (!association?.accepted || association.repositories.length !== 1) {
+      res.status(409).json({ error: 'Choisis exactement un dépôt retenu pour cette implémentation.' }); return;
     }
     try {
       const context = (await loadAnalysis(id)).context;
       if (changingConnection || body.data.azureConnectionRevision !== azureConnectionRevision) {
         throw new Error('La connexion Azure DevOps a changé. Actualise les tâches.');
       }
-      const current = repositories.repositoriesFor(id);
-      if (!current?.confirmed || current.repositories.length !== 1 || current.repositories[0]!.id !== association.repositories[0]!.id) {
+      const current = await retainedRepositoriesFor(id);
+      if (!current?.accepted || current.repositories.length !== 1 || current.repositories[0]!.id !== association.repositories[0]!.id) {
         throw new Error('La validation du dépôt a changé. Vérifie-la avant de continuer.');
       }
       const preparation = (['validation', 'verification', 'estimation'] as const)
@@ -705,9 +719,9 @@ export function createApiRouter(deps: RouteDeps): Router {
         await implementation.close(id);
         job = null;
       } else if (req.params.action === 'approve') {
-        const association = repositories.repositoriesFor(id);
+        const association = await retainedRepositoriesFor(id);
         const existing = implementation.get(id);
-        if (!association?.confirmed || association.repositories.length !== 1 || association.repositories[0]!.id !== existing?.repository.id) {
+        if (!association?.accepted || association.repositories.length !== 1 || association.repositories[0]!.id !== existing?.repository.id) {
           throw new Error('Le dépôt confirmé a changé. Ferme le parcours et recommence.');
         }
         job = implementation.approve(id);
@@ -750,8 +764,8 @@ export function createApiRouter(deps: RouteDeps): Router {
     if (!item || !isInvestigableType(item.type)) {
       throw new InvestigationRefused('Seuls les bugs et issues chargés dans le tableau de bord peuvent être investigués.', 403);
     }
-    const association = repositories.repositoriesFor(id);
-    const repository = association?.confirmed ? association.repositories.find((entry) => entry.id === repositoryId) : undefined;
+    const association = await retainedRepositoriesFor(id);
+    const repository = association?.accepted ? association.repositories.find((entry) => entry.id === repositoryId) : undefined;
     if (!association || !repository) throw new InvestigationRefused('Confirme le dépôt associé à ce bug avant de l’investiguer.', 409, 'repository-required');
     const resolution = await localClones.resolve(repository);
     if (resolution.status !== 'found') throw new InvestigationRefused(resolution.reason, 409, 'clone-required');
@@ -836,9 +850,9 @@ export function createApiRouter(deps: RouteDeps): Router {
     let copilotReady: boolean | null = null;
     for (const item of pending) {
       if (revision !== azureConnectionRevision || changingConnection) return;
-      const association = repositories.repositoriesFor(item.id);
-      if (!association?.confirmed || association.repositories.length !== 1) {
-        autoStates.set(item.id, autoState('blocked', association?.confirmed
+      const association = await retainedRepositoriesFor(item.id);
+      if (!association?.accepted || association.repositories.length !== 1) {
+        autoStates.set(item.id, autoState('blocked', association?.accepted
           ? 'Plusieurs dépôts sont confirmés : lance l’investigation manuellement en choisissant le dépôt.'
           : 'Confirme le dépôt associé à ce bug pour qu’il soit investigué automatiquement.', 'repository-required'));
         continue;
@@ -874,6 +888,9 @@ export function createApiRouter(deps: RouteDeps): Router {
     if (!body.success) { res.status(400).json({ error: 'Fonctionnalités invalides.' }); return; }
     try {
       const values = await features.set(body.data as Partial<FeatureValues>);
+      if (body.data.autoRepositoryDetection !== undefined && latestDashboard) {
+        repositories.start(latestDashboard, () => loadHistory(), false, values.autoRepositoryDetection);
+      }
       pumpAutoInvestigations();
       res.json({ features: FEATURES.map((feature) => ({ id: feature.id, name: feature.name, description: feature.description, enabled: values[feature.id] })) });
     } catch (error) { res.status(500).json({ error: `Impossible d’enregistrer les fonctionnalités : ${toMessage(error)}` }); }
@@ -913,8 +930,8 @@ export function createApiRouter(deps: RouteDeps): Router {
     const job = copilot.get(id, 'investigation');
     const investigation = job?.status === 'completed' ? job.investigation : undefined;
     if (!investigation?.report?.proposedFix) throw new Error('Aucune investigation terminée avec un correctif proposé : relance l’investigation.');
-    const association = repositories.repositoriesFor(id);
-    const repository = association?.confirmed ? association.repositories.find((entry) =>
+    const association = await retainedRepositoriesFor(id);
+    const repository = association?.accepted ? association.repositories.find((entry) =>
       entry.name === investigation.repository.name && entry.project === investigation.repository.project) : undefined;
     if (!repository) throw new Error('Le dépôt investigué n’est plus confirmé pour ce bug.');
     const resolution = await localClones.resolve(repository);
@@ -979,7 +996,7 @@ export function createApiRouter(deps: RouteDeps): Router {
       const id = Number(req.params.id);
       try {
         const loadContext = async () => (await loadAnalysis(id)).context;
-        const job = copilot.start(id, loadContext, kind, async () => ({ repositories: repositories.repositoriesFor(id), azure: await portal.cliAccess() }));
+        const job = copilot.start(id, loadContext, kind, async () => ({ repositories: await retainedRepositoriesFor(id), azure: await portal.cliAccess() }));
         res.status(202).json({ job });
       } catch (error) {
         res.status(409).json({ error: toMessage(error) });
@@ -1042,7 +1059,7 @@ export function createApiRouter(deps: RouteDeps): Router {
           ? { workItemId: id, sources: [{ id, title: pr.title, url: pr.url, via: null, sections: [] }], wikis: [], warnings: [] }
           : (await loadAnalysis(id)).context;
         const job = copilot.start(id, loadContext, kind,
-          async () => ({ repositories: subject === 'workitems' ? repositories.repositoriesFor(id) : null, azure: await portal.cliAccess() }),
+          async () => ({ repositories: subject === 'workitems' ? await retainedRepositoriesFor(id) : null, azure: await portal.cliAccess() }),
           { environment: body.data.environment, subject: pr ? 'pullrequest' : 'workitem', accountKey,
             ...(pr ? { project: pr.project, repository: pr.repository, url: pr.url, ...('status' in pr ? { status: pr.status } : {}) } : {}) });
         res.status(202).json({ job });

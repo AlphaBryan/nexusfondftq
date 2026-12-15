@@ -33,6 +33,7 @@ const associationSchema = z.object({
   // (vide = aucun des dépôts suggérés) et `suggestions` garde la proposition
   // automatique pour pouvoir annuler.
   confirmed: z.boolean().optional(),
+  accepted: z.boolean().optional(),
   suggestions: z.array(matchSchema).optional(),
 });
 type Association = z.infer<typeof associationSchema>;
@@ -251,6 +252,7 @@ export class RepositoryAssociations {
   private account: string | undefined;
   private loadedAt = 0;
   private stopped = false;
+  private detectionEnabled = true;
 
   constructor(
     private readonly suggest: (prompt: string, signal: AbortSignal) => Promise<string>,
@@ -261,13 +263,23 @@ export class RepositoryAssociations {
     } = {},
   ) {}
 
-  get(): RepositoryAssociationState { return structuredClone(this.state); }
+  get(): RepositoryAssociationState {
+    const state = structuredClone(this.state);
+    for (const association of Object.values(state.items)) {
+      association.accepted = association.confirmed === true || (this.detectionEnabled && association.matches.length > 0);
+    }
+    return state;
+  }
 
   /** Dépôts retenus pour une tâche (validés par l'utilisateur ou suggérés), ou null si inconnue. */
-  repositoriesFor(workItemId: number): { repositories: Repository[]; confirmed: boolean } | null {
+  repositoriesFor(workItemId: number): { repositories: Repository[]; confirmed: boolean; accepted?: boolean } | null {
     const association = this.state.items[workItemId];
     if (!association) return null;
-    return { repositories: association.matches.map((match) => structuredClone(match.repository)), confirmed: association.confirmed === true };
+    return {
+      repositories: association.matches.map((match) => structuredClone(match.repository)),
+      confirmed: association.confirmed === true,
+      accepted: association.confirmed === true || (this.detectionEnabled && association.matches.length > 0),
+    };
   }
 
   /**
@@ -325,10 +337,11 @@ export class RepositoryAssociations {
     };
   }
 
-  start(dashboard: AzureDashboard, history: () => Promise<History>, retry = false): RepositoryAssociationState {
+  start(dashboard: AzureDashboard, history: () => Promise<History>, retry = false, detectionEnabled = true): RepositoryAssociationState {
     if (this.stopped) throw new Error('Le service d’association est arrêté.');
+    this.detectionEnabled = detectionEnabled;
     const items = repositoryScope(dashboard);
-    const key = digest({ account: dashboard.accountKey, items, prs: dashboard.pullRequests.map((pr) => pr.id) });
+    const key = digest({ account: dashboard.accountKey, items, prs: dashboard.pullRequests.map((pr) => pr.id), detectionEnabled });
     const now = this.options.now?.() ?? Date.now();
     if (key === this.key && (this.state.status === 'running' || (!retry && now - this.loadedAt < REFRESH_INTERVAL))) return this.get();
     const previous = this.done;
@@ -344,7 +357,7 @@ export class RepositoryAssociations {
     this.account = dashboard.accountKey;
     this.loadedAt = now;
     this.state = state;
-    this.done = previous.then(() => this.run(dashboard.accountKey, items, history, state, controller.signal));
+    this.done = previous.then(() => this.run(dashboard.accountKey, items, history, state, controller.signal, detectionEnabled));
     return this.get();
   }
 
@@ -404,7 +417,7 @@ export class RepositoryAssociations {
     } finally { await rm(temporary, { force: true }); }
   }
 
-  private async run(account: string | undefined, items: ScopedItem[], history: () => Promise<History>, state: RepositoryAssociationState, signal: AbortSignal): Promise<void> {
+  private async run(account: string | undefined, items: ScopedItem[], history: () => Promise<History>, state: RepositoryAssociationState, signal: AbortSignal, detectionEnabled: boolean): Promise<void> {
     try {
       signal.throwIfAborted();
       if (!items.length) { state.status = 'completed'; return; }
@@ -413,13 +426,21 @@ export class RepositoryAssociations {
       const known = await this.readKnown(directory);
       for (const scoped of items) {
         const previous = known[scoped.id];
-        if (!state.items[scoped.id] && previous) {
+        if (previous || state.items[scoped.id] || !detectionEnabled) {
           // La validation peut avoir changé depuis l'écriture : on repart de la proposition automatique.
-          const base = previous.confirmed ? { matches: previous.suggestions ?? [], reason: previous.reason } : previous;
+          const current = state.items[scoped.id] ?? previous;
+          const base = current?.confirmed
+            ? { matches: current.suggestions ?? [], reason: current.reason }
+            : current ?? { matches: [], reason: 'Détection automatique désactivée.' };
           state.items[scoped.id] = await this.withConfirmation(directory, scoped.id, base);
         }
       }
       signal.throwIfAborted();
+      if (!detectionEnabled) {
+        state.processed = items.length;
+        state.status = 'completed';
+        return;
+      }
       const context = await (this.options.loadContext ?? loadRepositoryContext)(items, await history(), signal);
       signal.throwIfAborted();
       state.warnings = context.warnings;
@@ -471,7 +492,7 @@ export class RepositoryAssociations {
             : prefix === 'fa' ? top?.repo.name.toLowerCase().startsWith('az-af-') : false);
           if (!candidates.length || (top && top.terms.size >= 2 && compatible && top.score >= 1 && top.score - (ranked[1]?.score ?? 0) >= 0.3)) {
             const association: Association = top && candidates.length ? {
-              matches: [{ repository: top.repo, source: 'title', reason: 'Correspondance nette entre le domaine du titre et le nom du dépôt ; à valider.' }], reason: '',
+              matches: [{ repository: top.repo, source: 'title', reason: 'Correspondance nette entre le domaine du titre et le nom du dépôt.' }], reason: '',
             } : { matches: [], reason: 'Aucun dépôt candidat suffisamment identifiable dans ce projet.' };
             await this.saveCache(directory, item.id, fingerprint, association);
             state.items[item.id] = await this.withConfirmation(directory, item.id, association);

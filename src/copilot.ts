@@ -34,7 +34,7 @@ const VERIFICATION_TOOLS = [VERIFICATION_SHELL_TOOL, 'view', 'grep', 'glob'] as 
 
 /** Ce que le hub sait déjà et transmet à la vérification active (dépôts associés, session Azure). */
 export interface VerificationSetup {
-  repositories: { repositories: Repository[]; confirmed: boolean } | null;
+  repositories: { repositories: Repository[]; confirmed: boolean; accepted?: boolean } | null;
   azure: AzurePortalCliAccess;
 }
 
@@ -383,7 +383,7 @@ export function verificationBrief(
       needs, highlights,
     },
     repositories: {
-      status: !setup.repositories ? 'unknown' : setup.repositories.confirmed ? 'confirmed-by-user' : 'suggested',
+      status: !setup.repositories ? 'unknown' : setup.repositories.confirmed ? 'confirmed-by-user' : setup.repositories.accepted ? 'detected-automatically' : 'suggested',
       items: repositories,
       ...(pullRequestRepository ? { pullRequestRepository } : {}),
     },
@@ -809,7 +809,7 @@ export class CopilotService {
           ? `Azure CLI : session transmise (${setup.azure.account}, abonnement ${setup.azure.subscriptionName}).`
           : `Azure CLI : ${setup.azure.reason}`);
       job.log.push(setup.repositories?.repositories.length
-          ? `Dépôts ${setup.repositories.confirmed ? 'validés' : 'suggérés (non validés)'} : ${setup.repositories.repositories.map((repository) => repository.name).join(', ')}.`
+          ? `Dépôts ${setup.repositories.confirmed ? 'validés par toi' : setup.repositories.accepted ? 'détectés automatiquement' : 'suggérés (non validés)'} : ${setup.repositories.repositories.map((repository) => repository.name).join(', ')}.`
           : 'Aucun dépôt associé connu : Copilot devra lister le dossier des dépôts.');
       client = setup.azure.connected ? this.makeClient({ ...process.env, ...setup.azure.env }) : this.makeClient();
       await client.start();

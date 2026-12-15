@@ -9,8 +9,14 @@ export const FEATURES = [
   {
     id: 'autoInvestigation',
     name: 'Investigation automatique des bugs',
-    description: 'Lance l’investigation en lecture seule de chaque bug ou issue Logic App qui t’est assigné, un à la fois, dès que son dépôt est confirmé, son clone local vérifié et Copilot connecté (Azure CLI conseillé pour lire les exécutions). Les captures du ticket ne sont pas transmises en mode automatique (relance manuelle pour les inclure). Rien n’est modifié dans la Logic App, Azure ou le code.',
+    description: 'Lance l’investigation en lecture seule de chaque bug ou issue Logic App qui t’est assigné, un à la fois, dès que son dépôt est retenu (détecté automatiquement ou validé par toi), son clone local vérifié et Copilot connecté (Azure CLI conseillé pour lire les exécutions). Les captures du ticket ne sont pas transmises en mode automatique (relance manuelle pour les inclure). Rien n’est modifié dans la Logic App, Azure ou le code.',
     default: false,
+  },
+  {
+    id: 'autoRepositoryDetection',
+    name: 'Détection automatique des dépôts',
+    description: 'Recherche les dépôts concernés et retient les résultats sans confirmation systématique. Invalide un résultat depuis Actions. Les validations manuelles restent prioritaires. Désactiver cette option arrête les recherches, sans effacer tes choix.',
+    default: true,
   },
 ] as const;
 

@@ -22,7 +22,28 @@ describe.skipIf(!browserPath)('actions de PR dans un navigateur local', () => {
       .replace(/^import \{ FitAddon \}.*\r?\n/m, 'const FitAddon = class {};\n')
       .replace(/\r?\ninit\(\);\s*$/, '\nwindow.fixture = { state, renderOverview, renderRowActions, renderNoteButton, renderSubtaskCreator, get noteIndicators() { return noteIndicators; } };');
     const html = `<!doctype html><html lang="fr"><head><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="stylesheet" href="/style.css"></head><body><div id="app"></div><div id="toast-region"></div><script>
-      window.fetch = async (url) => new Response(JSON.stringify(String(url).includes('calendar') ? {range:{currentWeek:'2026-12-07',today:'2026-12-10'},entries:[]} : {counts:{42:2,43:1},notes:[]}), {status:200,headers:{'Content-Type':'application/json'}});
+      window.repoFixture = {
+        repository: {id:'alpha',name:'depot-fictif',project:'Projet local',url:'https://fstq.visualstudio.com/Code/_git/alpha'},
+        calls: [], fail: false,
+        association(confirmed = false, ids = ['alpha']) {
+          const match = {repository:this.repository,source:confirmed?'user':'copilot',reason:'Correspondance locale.'};
+          return {reason:'Correspondance locale.',accepted:!confirmed,confirmed,matches:ids.length?[match]:[],suggestions:[match]};
+        },
+        data(item) { return {status:'completed',total:1,processed:1,copilotCalls:1,cacheHits:0,warnings:[],azureConnectionRevision:null,autoRepositoryDetection:true,items:{501:item}}; },
+      };
+      window.fetch = async (url, options = {}) => {
+        let data;
+        if (String(url).endsWith('/confirmation')) {
+          const ids = JSON.parse(options.body).repositoryIds;
+          repoFixture.calls.push(ids);
+          if (repoFixture.hold) await new Promise(resolve => { repoFixture.release = resolve; });
+          if (repoFixture.fail) { repoFixture.fail = false; return new Response(JSON.stringify({error:'Enregistrement indisponible'}),{status:409,headers:{'Content-Type':'application/json'}}); }
+          data = repoFixture.data(repoFixture.association(ids !== null, ids || ['alpha']));
+        } else if (String(url).includes('/repositories')) data = repoFixture.data(repoFixture.association());
+        else if (String(url).includes('/copilot/estimates')) data = {azureConnectionRevision:null,estimates:{}};
+        else data = String(url).includes('calendar') ? {range:{currentWeek:'2026-12-07',today:'2026-12-10'},entries:[]} : {counts:{42:2,43:1},notes:[]};
+        return new Response(JSON.stringify(data), {status:200,headers:{'Content-Type':'application/json'}});
+      };
       </script><script type="module" src="/app.js"></script></body></html>`;
     const files: Record<string, [string | Buffer, string]> = {
       '/': [html, 'text/html'],
@@ -525,6 +546,121 @@ describe.skipIf(!browserPath)('actions de PR dans un navigateur local', () => {
           await send('Input.dispatchKeyEvent', {type:'keyDown',key:'Escape',code:'Escape',windowsVirtualKeyCode:27});
           await evaluate("document.getElementById('long-fixture').remove()");
         }
+
+      // Parcours réel de la liste des tâches, avec uniquement des réponses locales.
+      const key = async (name: string, code: number) => {
+        const keyCode = name === ' ' ? 'Space' : name;
+        await send('Input.dispatchKeyEvent', { type:'keyDown', key:name, code:keyCode, windowsVirtualKeyCode:code,
+          ...(name === 'Enter' ? {text:'\r'} : name === ' ' ? {text:' '} : {}) });
+        await send('Input.dispatchKeyEvent', { type:'keyUp', key:name, code:keyCode, windowsVirtualKeyCode:code });
+      };
+      const shot = async (name: string) => {
+        if (!process.env.DRAGON_ACTIONS_SHOTS) return;
+        const image = await send('Page.captureScreenshot', { format:'png' }) as {data:string};
+        writeFileSync(join(process.env.DRAGON_ACTIONS_SHOTS, name), Buffer.from(image.data, 'base64'));
+      };
+      for (const width of [1325, 390]) {
+        await send('Emulation.setDeviceMetricsOverride', { width, height:800, deviceScaleFactor:1, mobile:false });
+        for (const theme of ['dark', 'light']) {
+          await point(1, 1);
+          await evaluate(`(() => {
+            document.getElementById('app').dataset.theme = ${JSON.stringify(theme)};
+            fixture.state.azureLoadedAt = (fixture.state.azureLoadedAt || Date.now()) + 1;
+            fixture.state.azure = {accountKey:'fixture-locale',contextParents:[],pullRequests:[],errors:[],
+              workItems:[{id:501,title:'Tâche locale avec dépôt',type:'Task',state:'Active',project:'Projet local',
+                url:'https://fstq.visualstudio.com/Code/_workitems/edit/501',changedDate:'2026-12-10T00:00:00Z'}]};
+            repoFixture.calls = [];
+            fixture.renderOverview({focus:'workitems',refresh:false});
+          })()`);
+          await viWait(() => evaluate('document.querySelector(".repository-links")?.textContent.includes("Détecté automatiquement · Copilot")'));
+          expect(await evaluate(`(() => {
+            const cell=document.querySelector('.repository-links'), a=cell.querySelector('a');
+            return {status:cell.textContent.includes('Détecté automatiquement · Copilot'),href:a?.getAttribute('href'),
+              buttons:cell.querySelectorAll('button').length};
+          })()`)).toEqual({status:true,href:'https://fstq.visualstudio.com/Code/_git/alpha',buttons:0});
+          const taskTrigger = 'button[aria-label="Actions pour #501"]';
+          await evaluate(`document.querySelector('.repository-links').scrollIntoView({block:'center',inline:'center',behavior:'instant'})`);
+          await shot(`repository-${width}-${theme}-row.png`);
+          await click(taskTrigger);
+          expect(await evaluate(`(() => {
+            const p=document.querySelector('.row-actions-panel:not([hidden])');
+            return [...p.querySelectorAll('[role=menuitem]')].map(b=>({label:b.getAttribute('data-action-label')||b.getAttribute('aria-label'),disabled:b.disabled}));
+          })()`)).toEqual([
+            {label:'Créer une sous-tâche pour #501',disabled:false},
+            {label:'Notes pour Tâche locale avec dépôt · 0 notes',disabled:false},
+            {label:'Configurer le dépôt',disabled:false},
+            {label:'Annuler la validation',disabled:true},
+          ]);
+          expect(await evaluate(`(() => {
+            const p=document.querySelector('.row-actions-panel:not([hidden])'),r=p.getBoundingClientRect();
+            return {wheel:r.width,hub:p.querySelector('.row-actions-trigger').getBoundingClientRect().width,
+              icons:[...p.querySelectorAll('.row-actions-slot svg')].map(s=>s.getBoundingClientRect().width)};
+          })()`)).toEqual({wheel:156,hub:72,icons:[24,24,24,24]});
+          const wheel = await evaluate<{x:number;y:number}>(`(() => {const r=document.querySelector('.row-actions-panel:not([hidden])').getBoundingClientRect();return {x:r.left+r.width/2,y:r.top+r.height/2}})()`);
+          const configPoint = await sectorPoint(2);
+          for (let step=1;step<=12;step++) await point(wheel.x+(configPoint.x-wheel.x)*step/12,wheel.y+(configPoint.y-wheel.y)*step/12);
+          await new Promise((resolve) => setTimeout(resolve,350));
+          expect(await evaluate('document.querySelector(".row-actions-trigger.is-centered .row-actions-trigger-label").textContent')).toBe('Configurer le dépôt');
+          await point(wheel.x,wheel.y);
+          expect(await evaluate('document.querySelector(".row-actions-trigger.is-centered .row-actions-trigger-label").textContent')).toBe('Actions');
+          await shot(`repository-${width}-${theme}-menu.png`);
+          await point(1,1);
+          await evaluate(`document.querySelector(${JSON.stringify(taskTrigger)}).focus()`);
+          await key('End',35);
+          expect(await evaluate('document.activeElement.getAttribute("aria-label")')).toBe('Configurer le dépôt');
+          await key('ArrowRight',39);
+          expect(await evaluate('document.activeElement.getAttribute("aria-label")')).toBe('Créer une sous-tâche pour #501');
+          await key('End',35);
+          await key('Enter',13);
+          await viWait(() => evaluate('!!document.querySelector("dialog[open][aria-labelledby^=repository-settings]")'));
+          expect(await evaluate('document.activeElement.matches("dialog[open] input[type=checkbox]")')).toBe(true);
+          expect(await evaluate('document.querySelector("dialog[open] input[type=checkbox]").checked')).toBe(true);
+          expect(await evaluate(`(() => {
+            const d=document.querySelector('dialog[open]'), r=d.getBoundingClientRect();
+            return r.left>=0 && r.right<=innerWidth && d.scrollWidth<=d.clientWidth &&
+              [...d.querySelectorAll('.row button')].every(b=>b.scrollWidth<=b.clientWidth && b.scrollHeight<=b.clientHeight);
+          })()`)).toBe(true);
+          await key('Tab',9);
+          expect(await evaluate('document.activeElement.textContent')).toBe('Enregistrer la sélection');
+          await shot(`repository-${width}-${theme}-dialog.png`);
+          await evaluate('repoFixture.fail = true; repoFixture.hold = true');
+          await click('dialog[open] .primary');
+          await viWait(() => evaluate('typeof repoFixture.release === "function"'));
+          expect(await evaluate('[...document.querySelectorAll("dialog[open] input, dialog[open] button")].every(e=>e.disabled)')).toBe(true);
+          expect(await evaluate('document.querySelector("dialog[open]").contains(document.activeElement)')).toBe(true);
+          await evaluate('repoFixture.hold = false; repoFixture.release(); delete repoFixture.release');
+          await viWait(() => evaluate('document.querySelector("dialog[open] [role=alert]").textContent.includes("Enregistrement indisponible")'));
+          expect(await evaluate('document.querySelector("dialog[open] input[type=checkbox]").checked')).toBe(true);
+          expect(await evaluate('document.activeElement.closest("dialog[open]") !== null')).toBe(true);
+          await shot(`repository-${width}-${theme}-error.png`);
+          await evaluate(`Array.from(document.querySelectorAll('dialog[open] button')).find(b=>b.textContent==='Aucun de ces dépôts').focus()`);
+          await key('Enter',13);
+          await viWait(() => evaluate('!document.querySelector("dialog[open][aria-labelledby^=repository-settings]")'));
+          expect(await evaluate('repoFixture.calls')).toEqual([['alpha'],[]]);
+          await viWait(() => evaluate(`document.activeElement === document.querySelector(${JSON.stringify(taskTrigger)})`));
+          expect(await evaluate('document.querySelector(".repository-links").textContent')).toContain('Aucun dépôt (validé par toi)');
+          await click(taskTrigger);
+          await key('End',35);
+          expect(await evaluate('document.activeElement.getAttribute("aria-label")')).toBe('Annuler la validation');
+          await key('ArrowLeft',37);
+          expect(await evaluate('document.activeElement.getAttribute("aria-label")')).toBe('Configurer le dépôt');
+          await key('Enter',13);
+          await viWait(() => evaluate('!!document.querySelector("dialog[open][aria-labelledby^=repository-settings]")'));
+          expect(await evaluate('document.activeElement.checked')).toBe(false);
+          await key(' ',32);
+          await click('dialog[open] .primary');
+          await viWait(() => evaluate('!document.querySelector("dialog[open][aria-labelledby^=repository-settings]")'));
+          await viWait(() => evaluate(`document.activeElement === document.querySelector(${JSON.stringify(taskTrigger)})`));
+          expect(await evaluate('repoFixture.calls')).toEqual([['alpha'],[],['alpha']]);
+          expect(await evaluate('document.querySelector(".repository-links").textContent')).toContain('Validé par toi');
+          await click(taskTrigger);
+          await key('End',35);
+          expect(await evaluate('document.activeElement.getAttribute("aria-label")')).toBe('Annuler la validation');
+          await key('Enter',13);
+          await viWait(() => evaluate('document.querySelector(".repository-links").textContent.includes("Détecté automatiquement · Copilot")'));
+          expect(await evaluate('repoFixture.calls')).toEqual([['alpha'],[],['alpha'],null]);
+        }
+      }
     } finally {
       socket?.close();
       browser.kill();

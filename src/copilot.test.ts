@@ -711,7 +711,7 @@ describe('Copilot', () => {
     expect(service.get(42)).toBeNull();
   });
 
-  it('lance la vérification active avec les outils SDK et la session Azure', async () => {
+  it.each([true, false])('lance la vérification active en distinguant dépôt validé ou détecté (validation humaine=%s)', async (confirmed) => {
     sdk.session.sendAndWait.mockResolvedValueOnce({ data: { content: JSON.stringify({
       summary: 'Un secret est introuvable.', confirmed: [], denied: ['Secret absent du coffre.'], untestable: [], limitations: 'az non testé ici.',
     }) } });
@@ -719,7 +719,7 @@ describe('Copilot', () => {
       if (type === 'tool.execution_start') handler({ data: { deltaContent: '', toolName: 'view' } });
     });
     service.start(42, async () => context, 'verification', async () => ({
-      repositories: { repositories: [{ id: 'r1', name: 'az-la-demo', project: 'Projet', url: 'https://fstq.visualstudio.com/Projet/_git/r1' }], confirmed: true },
+      repositories: { repositories: [{ id: 'r1', name: 'az-la-demo', project: 'Projet', url: 'https://fstq.visualstudio.com/Projet/_git/r1' }], confirmed, accepted: true },
       azure: { connected: true, env: { AZURE_CONFIG_DIR: 'C:\\demo\\cli' }, account: 'demo@fondsdev.com', subscriptionId: 'sub-id', subscriptionName: 'DEV' },
     }));
     await vi.waitFor(() => expect(service.get(42, 'verification')?.finishedAt).toBeDefined());
@@ -731,7 +731,7 @@ describe('Copilot', () => {
       .toEqual(['*']);
     expect(sdk.clientOptions.mock.calls[0]![0].runtime).toMatchObject({ env: expect.objectContaining({ AZURE_CONFIG_DIR: 'C:\\demo\\cli' }) });
     const prompt = sdk.session.sendAndWait.mock.calls[0]![0].prompt;
-    expect(prompt).toContain('"status":"confirmed-by-user"');
+    expect(prompt).toContain(`"status":"${confirmed ? 'confirmed-by-user' : 'detected-automatically'}"`);
     expect(prompt).toContain('"name":"az-la-demo"');
     expect(prompt).toContain('"subscriptionId":"sub-id"');
     expect(prompt).toContain('"text":"filtre optionnel"');

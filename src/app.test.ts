@@ -1574,34 +1574,54 @@ describe('navigation du tableau de bord', () => {
     expect(find(ui.root, (element) => element.textContent === 'Recherche…')).toBeUndefined();
   });
 
-  it('valide un dépôt suggéré d’un clic, l’enregistre côté serveur et permet d’annuler', async () => {
+  it('retient le dépôt automatiquement et configure ou invalide depuis Actions, sans boutons dans la cellule', async () => {
     const repository = { id: 'alpha', name: 'depot-fictif', url: 'https://fstq.visualstudio.com/Code/_git/alpha' };
-    const suggested = { reason: 'Titre proche.', matches: [{ repository, source: 'copilot', reason: 'Titre proche.' }] };
+    const suggested = { reason: 'Titre proche.', accepted: true, matches: [{ repository, source: 'copilot', reason: 'Titre proche.' }] };
     const confirmed = { reason: 'Titre proche.', confirmed: true, matches: [{ repository, source: 'user', reason: 'Dépôt validé manuellement.' }] };
     const state = (item: object) => ({
       status: 'completed', total: 1, processed: 1, copilotCalls: 1, cacheHits: 0, warnings: [], azureConnectionRevision: null, items: { 1: item },
     });
+    let rejectFailure = true;
     const fetchMock = vi.fn<typeof fetch>(async (input, options) => {
       if (String(input).endsWith('/confirmation')) {
-        return response(state(JSON.parse(String(options?.body)).repositoryIds === null ? suggested : confirmed));
+        const ids = JSON.parse(String(options?.body)).repositoryIds;
+        if (ids?.length === 0 && rejectFailure) {
+          rejectFailure = false;
+          return response({ error: 'Enregistrement indisponible' }, 409);
+        }
+        return response(state(ids === null ? suggested : ids.length ? confirmed : { ...confirmed, matches: [], suggestions: suggested.matches }));
       }
       return response(state(suggested));
     });
     const ui = app(fetchMock);
     ui.state.azure = { ...dashboard, accountKey: 'synthetic', contextParents: [] };
     ui.renderOverview({ focus: 'workitems', refresh: false });
-    await vi.waitFor(() => expect(namedButton(ui.root, '✓ C’est le bon')).toBeDefined());
-    expect(namedButton(ui.root, 'Aucun de ceux-ci')).toBeDefined();
-    await namedButton(ui.root, '✓ C’est le bon').listeners.click!();
+    await vi.waitFor(() => expect(find(ui.root, (element) => element.textContent === 'Détecté automatiquement · Copilot')).toBeDefined());
+    expect(namedButton(ui.root, '✓ C’est le bon')).toBeUndefined();
+    const cell = find(ui.root, (element) => element.className === 'c-project repository-links')!;
+    expect(find(cell, (element) => element.tag === 'button')).toBeUndefined();
+    await namedButton(ui.root, 'Configurer le dépôt').listeners.click!();
+    let dialog = find(ui.root, (element) => element.tag === 'dialog' && element.open)!;
+    await namedButton(dialog, 'Enregistrer la sélection').listeners.click!();
     const call = fetchMock.mock.calls.find(([input]) => String(input) === '/api/azure-devops/repositories/1/confirmation')!;
     expect(call[1]?.method).toBe('POST');
     expect(JSON.parse(String(call[1]?.body))).toEqual({ repositoryIds: ['alpha'] });
     await vi.waitFor(() => expect(find(ui.root, (element) => element.textContent === 'Validé par toi')).toBeDefined());
     expect(find(ui.root, (element) => element.tag === 'a' && element.attributes.href === repository.url)).toBeDefined();
     expect(namedButton(ui.root, '✓ C’est le bon')).toBeUndefined();
+    await namedButton(ui.root, 'Configurer le dépôt').listeners.click!();
+    dialog = find(ui.root, (element) => element.tag === 'dialog' && element.open)!;
+    await namedButton(dialog, 'Aucun de ces dépôts').listeners.click!();
+    expect(dialog.open).toBe(true);
+    expect(find(dialog, (element) => element.textContent === 'Enregistrement indisponible')).toBeDefined();
+    expect(namedButton(dialog, 'Aucun de ces dépôts').disabled).toBe(false);
+    await namedButton(dialog, 'Aucun de ces dépôts').listeners.click!();
+    expect(JSON.parse(String(fetchMock.mock.calls.at(-1)![1]?.body))).toEqual({ repositoryIds: [] });
+    expect(find(ui.root, (element) => element.textContent === 'Aucun dépôt (validé par toi)')).toBeDefined();
     await namedButton(ui.root, 'Annuler la validation').listeners.click!();
-    expect(JSON.parse(String(fetchMock.mock.calls.at(-1)![1]?.body))).toEqual({ repositoryIds: null });
-    await vi.waitFor(() => expect(namedButton(ui.root, '✓ C’est le bon')).toBeDefined());
+    const calls = fetchMock.mock.calls.filter(([input]) => String(input).endsWith('/confirmation'));
+    expect(JSON.parse(String(calls.at(-1)![1]?.body))).toEqual({ repositoryIds: null });
+    await vi.waitFor(() => expect(find(ui.root, (element) => element.textContent === 'Détecté automatiquement · Copilot')).toBeDefined());
   });
 
   it('permet de confirmer plusieurs dépôts depuis l’analyse et de modifier cette validation', async () => {
@@ -1647,17 +1667,17 @@ describe('navigation du tableau de bord', () => {
     const confirmation = fetchMock.mock.calls.find(([input]) => String(input).endsWith('/confirmation'))!;
     expect(JSON.parse(String(confirmation[1]?.body))).toEqual({ repositoryIds: ['alpha', 'beta'] });
     expect(find(panel, (element) => element.textContent === 'Dépôts validés par toi.')).toBeDefined();
-    await namedButton(panel, 'Modifier la validation').listeners.click!();
+    await namedButton(panel, 'Annuler la validation').listeners.click!();
     expect(JSON.parse(String(fetchMock.mock.calls.at(-1)![1]?.body))).toEqual({ repositoryIds: null });
     expect(namedButton(panel, 'Confirmer la sélection')).toBeDefined();
   });
 
-  it('demande le dépôt et une validation explicite avant l’implémentation', async () => {
+  it.each([false, true])('prépare l’implémentation sans confondre détection et validation humaine (automatique=%s)', async (automatic) => {
     const repository = { id: 'alpha', name: 'depot-alpha', project: 'Code', url: 'https://fstq.visualstudio.com/Code/_git/alpha' };
     const match = { repository, source: 'copilot', reason: 'Suggestion.' };
     const association = (confirmed: boolean) => ({
       status: 'completed', total: 1, processed: 1, copilotCalls: 1, cacheHits: 0, warnings: [], azureConnectionRevision: null,
-      items: { 1: { reason: '', confirmed, matches: [match] } },
+      items: { 1: { reason: '', confirmed, accepted: automatic || confirmed, matches: [match] } },
     });
     const plan = {
       workItemId: 1, mode: 'plan', phase: 'approval', repository, progress: 'Plan à valider.', workload: 'logic-app',
@@ -1676,7 +1696,7 @@ describe('navigation du tableau de bord', () => {
     const ui = app(fetchMock);
     ui.state.azure = { ...dashboard, accountKey: 'synthetic', contextParents: [] };
     ui.renderOverview({ focus: 'workitems', refresh: false });
-    await vi.waitFor(() => expect(namedButton(ui.root, '✓ C’est le bon')).toBeDefined());
+    await vi.waitFor(() => expect(find(ui.root, (element) => element.attributes.href === repository.url)).toBeDefined());
     await ui.openAnalysis(1);
     await namedButton(ui.root, 'Implémenter avec Copilot').listeners.click!();
     namedButton(ui.root, 'Commencer').listeners.click!();
@@ -1687,6 +1707,7 @@ describe('navigation du tableau de bord', () => {
     choice.listeners.change!();
     await namedButton(dialog, 'Analyser le code').listeners.click!();
     expect(dialog.open).toBe(false);
+    expect(fetchMock.mock.calls.some(([input]) => String(input).endsWith('/confirmation'))).toBe(!automatic);
     expect(fetchMock.mock.calls.some(([input]) => String(input).endsWith('/implementation/approve'))).toBe(false);
     expect(find(ui.root, (element) => element.textContent === 'Plan fictif.')).toBeDefined();
     expect(find(ui.root, (element) => element.tag === 'h4' && element.children[0]?.textContent === 'Résultat')).toBeDefined();
@@ -3753,6 +3774,36 @@ describe('navigation du tableau de bord', () => {
 });
 
 describe('fonctionnalités et investigations automatiques', () => {
+  it('recharge la politique des dépôts après désactivation sans réutiliser le suivi de recherche précédent', async () => {
+    let enabled = true;
+    const repository = { id: 'alpha', name: 'depot-fictif', url: 'https://fstq.visualstudio.com/Code/_git/alpha' };
+    const fetchMock = vi.fn<typeof fetch>(async (input, options) => {
+      if (String(input) === '/api/features') {
+        if (options?.method === 'PUT') enabled = JSON.parse(String(options.body)).autoRepositoryDetection;
+        return response({ features: [{ id: 'autoRepositoryDetection', name: 'Détection automatique des dépôts', description: 'Recherche des dépôts', enabled }] });
+      }
+      if (String(input) === '/api/azure-devops/repositories') return response({
+        status: 'completed', total: 1, processed: 1, copilotCalls: 0, cacheHits: 0, warnings: [],
+        azureConnectionRevision: null, autoRepositoryDetection: enabled,
+        items: { 1: { accepted: enabled, reason: '', matches: [{ repository, source: 'copilot', reason: 'Suggestion.' }] } },
+      });
+      return response({});
+    });
+    const ui = app(fetchMock);
+    ui.state.azure = { ...dashboard, accountKey: 'synthetic', contextParents: [] };
+    ui.renderOverview({ focus: 'workitems', refresh: false });
+    await vi.waitFor(() => expect(find(ui.root, (element) => element.textContent === 'Détecté automatiquement · Copilot')).toBeDefined());
+    void ui.renderConnections();
+    await vi.waitFor(() => expect(find(ui.root, (element) => element.attributes.role === 'switch')).toBeDefined());
+    const control = find(ui.root, (element) => element.attributes.role === 'switch')!;
+    control.checked = false;
+    await control.listeners.change!();
+    ui.renderOverview({ focus: 'workitems', refresh: false });
+    await vi.waitFor(() => expect(find(ui.root, (element) => element.textContent.includes('Détection automatique désactivée. Tes validations'))).toBeDefined());
+    expect(fetchMock.mock.calls.filter(([input]) => String(input) === '/api/azure-devops/repositories')).toHaveLength(2);
+    expect(find(ui.root, (element) => element.textContent === 'Détecté automatiquement · Copilot')).toBeUndefined();
+  });
+
   it('liste les fonctionnalités et enregistre le changement par PUT', async () => {
     const feature = { id: 'autoInvestigation', name: 'Investigation automatique', description: 'Analyse des bugs', enabled: false };
     const fetchMock = vi.fn<typeof fetch>(async (input, options) => {

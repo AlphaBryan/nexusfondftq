@@ -1557,7 +1557,7 @@ function renderImplementation(id, options = {}) {
       showError(new Error('Aucun dépôt proposé. Actualise la recherche depuis les éléments de travail.'));
       return;
     }
-    let selected = association.confirmed && association.matches.length === 1 ? association.matches[0].repository.id : '';
+    let selected = repositoryRetained(association) && association.matches.length === 1 ? association.matches[0].repository.id : '';
     let mode = 'plan';
     const baseBranch = h('input', { type: 'text', value: 'HEAD', autocomplete: 'off' });
     const notice = h('p', { class: 'error', role: 'alert' });
@@ -1600,7 +1600,7 @@ function renderImplementation(id, options = {}) {
       confirm.disabled = true;
       notice.hidden = true;
       try {
-        if (!association.confirmed || association.matches.length !== 1 || association.matches[0].repository.id !== selected) {
+        if (!repositoryRetained(association) || association.matches.length !== 1 || association.matches[0].repository.id !== selected) {
           await confirmRepositoryAssociation({ id }, [selected]);
           const confirmed = tracking.data?.items[id];
           if (tracking !== repositoryTracking || tracking.confirmError?.id === id || !confirmed?.confirmed
@@ -2682,12 +2682,12 @@ function openInvestigation(item) {
       selectRepository('');
       return;
     }
-    if (association.confirmed) {
+    if (repositoryRetained(association)) {
       if (!association.matches.length) {
         repositoryContent.appendChild(h('p', { class: 'muted' }, 'Tu as indiqué qu’aucun dépôt ne correspond à ce bug.'));
         selectRepository('');
       } else if (association.matches.length === 1) {
-        repositoryContent.appendChild(h('p', {}, ['Dépôt validé : ', h('a', { href: association.matches[0].repository.url, target: '_blank', rel: 'noopener noreferrer' }, association.matches[0].repository.name)]));
+        repositoryContent.appendChild(h('p', {}, [association.confirmed ? 'Dépôt validé : ' : 'Dépôt détecté automatiquement : ', h('a', { href: association.matches[0].repository.url, target: '_blank', rel: 'noopener noreferrer' }, association.matches[0].repository.name)]));
         selectRepository(association.matches[0].repository.id);
       } else {
         repositoryContent.appendChild(h('p', { class: 'muted' }, 'Plusieurs dépôts validés : choisis celui de la Logic App.'));
@@ -2700,9 +2700,8 @@ function openInvestigation(item) {
         if (!association.matches.some((match) => match.repository.id === repositoryId)) selectRepository('');
       }
       repositoryContent.appendChild(h('button', {
-        type: 'button', ...(tracking.confirming?.has(id) ? { disabled: 'true' } : {}),
-        onclick: () => confirmRepositoryAssociation({ id }, null),
-      }, 'Modifier la validation'));
+        type: 'button', onclick: (event) => openRepositorySettings({ id }, event.currentTarget),
+      }, 'Configurer le dépôt'));
     } else if (association.matches.length) {
       selectRepository('');
       repositoryContent.appendChild(h('p', { class: 'muted' }, 'Dépôts suggérés, non validés. Confirme celui à investiguer.'));
@@ -3803,7 +3802,10 @@ function renderRackRow(item, contextOnly = false, toggle = null, group = { item,
       ...(showRepositories ? [h('span', { class: 'c-investigation' }, isInvestigableType(item.type) ? renderInvestigationControl(item) : '')] : []),
       ...(showRepositories ? renderTimeCells(group, isSubtask) : []),
       h('span', { class: 'c-when' }, relativeTime(item.changedDate)),
-      h('span', { class: 'c-actions' }, [renderRowActions(`#${item.id}`, creator ? [creator.button, note] : [note]), ...(creator ? [creator.dialog] : [])]),
+      h('span', { class: 'c-actions' }, [renderRowActions(`#${item.id}`, [
+        ...(creator ? [creator.button] : []), note,
+        ...(showRepositories && !isSubtask ? renderRepositoryActions(item) : []),
+      ]), ...(creator ? [creator.dialog] : [])]),
     ],
   });
   row.setAttribute('role', 'row');
@@ -5261,6 +5263,103 @@ function updateRepositoryIndicators() {
   for (const update of repositoryIndicators) update();
 }
 
+function repositoryRetained(association) {
+  return association?.confirmed || (association?.accepted === true && repositoryTracking?.data?.autoRepositoryDetection !== false);
+}
+
+function renderRepositoryActions(item) {
+  const configure = h('button', {
+    type: 'button', 'data-action-label': 'Configurer le dépôt', 'data-action-icon': 'wrench',
+    onclick: () => openRepositorySettings(item, configure),
+  }, 'Configurer le dépôt');
+  const undo = h('button', {
+    type: 'button', 'data-action-label': 'Annuler la validation', 'data-action-icon': 'refresh',
+    onclick: async () => {
+      if (await confirmRepositoryAssociation(item, null)) showToast('Détection automatique rétablie.');
+    },
+  }, 'Annuler la validation');
+  const update = () => {
+    const tracking = repositoryTracking;
+    const association = tracking?.data?.items[item.id];
+    const busy = tracking?.confirming?.has(item.id);
+    configure.disabled = !association || !!busy;
+    undo.disabled = !association?.confirmed || !!busy;
+  };
+  repositoryIndicators.push(update);
+  update();
+  return [configure, undo];
+}
+
+function openRepositorySettings(item, opener) {
+  const tracking = repositoryTracking;
+  const association = tracking?.data?.items[item.id];
+  if (!association) {
+    showToast('Les dépôts ne sont pas encore disponibles. Actualise la recherche.', 'error');
+    return;
+  }
+  const candidates = association.suggestions ?? association.matches;
+  const selected = new Set(association.matches.map((match) => match.repository.id));
+  const dialog = h('dialog', { class: 'implementation-dialog repository-settings-dialog', 'aria-labelledby': `repository-settings-${item.id}` });
+  const notice = h('p', { class: 'error', role: 'alert' });
+  const save = h('button', { type: 'button', class: 'primary' }, 'Enregistrer la sélection');
+  const reject = h('button', { type: 'button' }, 'Aucun de ces dépôts');
+  const cancel = h('button', { type: 'button', onclick: () => dialog.close() }, 'Annuler');
+  let busy = false;
+  const choices = h('fieldset', {}, h('legend', {}, 'Dépôts concernés'));
+  const controls = [];
+  for (const match of candidates) {
+    const input = h('input', { type: 'checkbox' });
+    input.checked = selected.has(match.repository.id);
+    input.addEventListener('change', () => {
+      if (input.checked) selected.add(match.repository.id);
+      else selected.delete(match.repository.id);
+    });
+    controls.push(input);
+    choices.appendChild(h('label', { class: 'implementation-choice' }, [
+      input, h('span', {}, [match.repository.name, h('span', { class: 'repository-source' }, match.repository.project ? ` · ${match.repository.project}` : '')]),
+    ]));
+  }
+  const submit = async (ids) => {
+    if (busy) return;
+    if (tracking !== repositoryTracking || tracking.revision !== state.azureConnectionRevision) {
+      notice.textContent = 'La connexion Azure DevOps a changé. Ferme ce panneau et actualise les tâches.';
+      return;
+    }
+    const focused = document.activeElement;
+    busy = true;
+    for (const control of [save, reject, cancel, ...controls]) control.disabled = true;
+    dialog.focus();
+    notice.textContent = '';
+    try {
+      if (await confirmRepositoryAssociation(item, ids)) {
+        dialog.close();
+        showToast(ids.length ? 'Dépôts validés par toi.' : 'Dépôts invalidés. Ce choix est conservé après actualisation.');
+      } else {
+        notice.textContent = tracking.confirmError?.message || 'Le contexte a changé. Ferme ce panneau et réessaie.';
+      }
+    } finally {
+      busy = false;
+      for (const control of [save, reject, cancel, ...controls]) control.disabled = false;
+      save.disabled = !candidates.length;
+      if (dialog.open && [save, reject, cancel, ...controls].includes(focused) && !focused.disabled) focused.focus();
+    }
+  };
+  save.disabled = !candidates.length;
+  save.addEventListener('click', () => submit([...selected]));
+  reject.addEventListener('click', () => submit([]));
+  dialog.addEventListener('cancel', (event) => { if (busy) event.preventDefault(); });
+  dialog.addEventListener('close', () => { dialog.remove(); (opener?.actionTrigger || opener)?.focus(); });
+  dialog.appendChild(h('h2', { id: `repository-settings-${item.id}` }, `Dépôt concerné · #${item.id}`));
+  dialog.appendChild(h('p', { class: 'muted' }, 'La détection est retenue par défaut. Ton choix manuel est prioritaire et reste enregistré. Si aucun dépôt ne convient, ajoute le bon lien dans Azure DevOps avant de relancer la détection.'));
+  if (candidates.length) dialog.appendChild(choices);
+  else dialog.appendChild(h('p', { class: 'muted' }, 'Aucun dépôt proposé pour cet élément.'));
+  dialog.appendChild(notice);
+  dialog.appendChild(h('div', { class: 'row' }, [save, reject, cancel]));
+  appEl.appendChild(dialog);
+  dialog.showModal();
+  (controls[0] ?? reject).focus();
+}
+
 function repositoriesVisible() {
   return (state.dashboardVisible && state.activeNav === 'workitems')
     || /^(?:analysis|investigation):\d+$/.test(state.activeNav);
@@ -5291,16 +5390,14 @@ function renderAnalysisRepositories(id) {
         : 'Aucun dépôt disponible ici. Actualise la recherche depuis la liste des tâches.'));
       return;
     }
-    if (association.confirmed) {
+    if (repositoryRetained(association)) {
       contents.appendChild(h('p', { class: 'muted' }, association.matches.length
-        ? 'Dépôts validés par toi.' : 'Aucun dépôt correspondant validé par toi.'));
+        ? association.confirmed ? 'Dépôts validés par toi.' : 'Dépôts détectés automatiquement.'
+        : 'Aucun dépôt correspondant validé par toi.'));
       for (const match of association.matches) {
         contents.appendChild(h('p', {}, h('a', { href: match.repository.url, target: '_blank', rel: 'noopener noreferrer' }, match.repository.name)));
       }
-      contents.appendChild(h('button', {
-        type: 'button', ...(tracking.confirming?.has(id) ? { disabled: 'true' } : {}),
-        onclick: () => confirmRepositoryAssociation({ id }, null),
-      }, 'Modifier la validation'));
+      contents.appendChild(renderRowActions(`#${id}`, renderRepositoryActions({ id })));
     } else if (association.matches.length) {
       const save = h('button', {
         type: 'button', ...(tracking.confirming?.has(id) ? { disabled: 'true' } : {}),
@@ -5387,10 +5484,12 @@ function requestRepositoryAssociations(tracking, options = {}) {
       throw new Error('La connexion Azure DevOps a changé. Actualise les tâches.');
     }
     if (!['idle', 'running', 'completed', 'failed'].includes(data.status)
+      || (data.autoRepositoryDetection !== undefined && typeof data.autoRepositoryDetection !== 'boolean')
       || !['total', 'processed', 'copilotCalls', 'cacheHits'].every((key) => Number.isSafeInteger(data[key]) && data[key] >= 0)
       || !data.items || typeof data.items !== 'object' || Array.isArray(data.items)
       || !Array.isArray(data.warnings) || !data.warnings.every((warning) => typeof warning === 'string')
       || !Object.values(data.items).every((item) => Array.isArray(item.matches) && typeof item.reason === 'string'
+        && (item.accepted === undefined || typeof item.accepted === 'boolean')
         && item.matches.every((match) => ['pr', 'description', 'title', 'copilot', 'user'].includes(match.source)
           && typeof match.reason === 'string' && typeof match.repository?.name === 'string'
           && /^https:\/\/fstq\.visualstudio\.com\/[^?#]+\/_git\/[^/?#]+$/.test(match.repository.url)))) {
@@ -5427,8 +5526,10 @@ function renderRepositoryProgress() {
     const error = tracking?.error || data?.error || (data?.status === 'failed' ? 'L’association des dépôts a échoué.' : '');
     const loading = !!tracking && (!!tracking.request || !data || data.status === 'running' || data.status === 'idle');
     progress.className = error ? 'error' : 'muted';
-    progress.textContent = error || (data ? `Recherche des dépôts · ${data.processed}/${data.total}` : 'Recherche des dépôts…');
-    progress.hidden = !error && !loading;
+    progress.textContent = error || (data?.autoRepositoryDetection === false
+      ? 'Détection automatique désactivée. Tes validations manuelles sont conservées. Active-la dans Connexions et outils → Fonctionnalités.'
+      : data ? `Recherche des dépôts · ${data.processed}/${data.total}` : 'Recherche des dépôts…');
+    progress.hidden = !error && !loading && data?.autoRepositoryDetection !== false;
     retry.hidden = !error;
     retry.disabled = !!tracking?.request;
     retry.setAttribute('aria-busy', String(!!tracking?.request));
@@ -5448,17 +5549,20 @@ function renderRepositoryProgress() {
 
 async function confirmRepositoryAssociation(item, repositoryIds) {
   const tracking = repositoryTracking;
-  if (!tracking || tracking.confirming?.has(item.id)) return;
+  if (!tracking || tracking.confirming?.has(item.id)) return false;
   tracking.confirming ??= new Set();
   tracking.confirming.add(item.id);
   tracking.confirmError = null;
   updateRepositoryIndicators();
   try {
     const data = await api(`/api/azure-devops/repositories/${item.id}/confirmation`, { method: 'POST', body: { repositoryIds } });
-    if (tracking !== repositoryTracking || data.azureConnectionRevision !== tracking.revision) return;
+    if (tracking !== repositoryTracking || data.azureConnectionRevision !== tracking.revision) return false;
     if (tracking.data && data.items?.[item.id]) tracking.data.items[item.id] = data.items[item.id];
+    else throw new Error('Réponse de validation invalide. Actualise les dépôts puis réessaie.');
+    return true;
   } catch (error) {
     if (tracking === repositoryTracking) tracking.confirmError = { id: item.id, message: error.message };
+    return false;
   } finally {
     tracking.confirming.delete(item.id);
     updateRepositoryIndicators();
@@ -5472,35 +5576,26 @@ function renderRepositoryCell(item) {
     cell.innerHTML = '';
     const tracking = repositoryTracking;
     const association = tracking?.data?.items[item.id];
-    const busy = !!tracking?.confirming?.has(item.id);
-    const action = (label, title, repositoryIds) => h('button', {
-      type: 'button', class: 'work-item-toggle repository-action', title, 'aria-label': title,
-      ...(busy ? { disabled: 'true' } : {}),
-      onclick: () => confirmRepositoryAssociation(item, repositoryIds),
-    }, label);
     if (association?.matches.length) {
-      const suggested = !association.confirmed && association.matches.some((match) => ['title', 'copilot'].includes(match.source));
       for (const match of association.matches) {
         cell.appendChild(h('span', { class: 'repository-match', title: match.reason }, [
           h('a', {
             href: match.repository.url, target: '_blank', rel: 'noopener noreferrer',
             'aria-label': `Ouvrir le dépôt ${match.repository.name} dans Azure DevOps (nouvel onglet)`,
           }, match.repository.name),
-          h('span', { class: 'repository-source' }, labels[match.source]),
-          ...(suggested && ['title', 'copilot'].includes(match.source)
-            ? [action('✓ C’est le bon', `Valider ${match.repository.name} comme dépôt de #${item.id}`, [match.repository.id])]
-            : []),
+          h('span', { class: 'repository-source' }, !association.confirmed && repositoryRetained(association)
+            ? `Détecté automatiquement · ${match.source === 'copilot' ? 'Copilot' : match.source === 'title' ? 'titre' : match.source === 'pr' ? 'PR liée' : 'description'}`
+            : labels[match.source]),
         ]));
       }
-      if (suggested) cell.appendChild(action('Aucun de ceux-ci', `Aucun dépôt suggéré ne correspond à #${item.id}`, []));
     } else {
       const error = tracking?.error || tracking?.data?.status === 'failed';
       cell.appendChild(h('span', { class: 'repository-source', title: association?.reason || '' },
         association?.confirmed ? 'Aucun dépôt (validé par toi)'
+          : tracking?.data?.autoRepositoryDetection === false ? 'Détection désactivée'
           : association ? 'À déterminer' : !tracking?.scope.has(item.id) ? 'Hors périmètre'
           : error ? 'Non analysé' : 'Recherche…'));
     }
-    if (association?.confirmed) cell.appendChild(action('Annuler la validation', `Revenir à la suggestion automatique pour #${item.id}`, null));
     if (tracking?.confirmError?.id === item.id) cell.appendChild(h('span', { class: 'repository-source error', role: 'alert' }, tracking.confirmError.message));
   };
   repositoryIndicators.push(update);
@@ -5527,7 +5622,12 @@ function renderFeaturesCard() {
         const controlIndex = controls.indexOf(input);
         busy = true; controls.forEach((c) => { c.disabled = true; });
         status.className = 'muted'; status.textContent = 'Enregistrement…'; retry.hidden = true;
-        try { const result = await api('/api/features', { method: 'PUT', body: { [feature.id]: input.checked } }); render(result); status.textContent = 'Enregistré.'; }
+        try {
+          const result = await api('/api/features', { method: 'PUT', body: { [feature.id]: input.checked } });
+          render(result);
+          if (feature.id === 'autoRepositoryDetection') clearRepositoryTracking();
+          status.textContent = 'Enregistré.';
+        }
         catch (error) { input.checked = feature.enabled; status.className = 'error'; status.textContent = 'Enregistrement impossible : ' + error.message + '. Réessaie.'; }
         finally { busy = false; controls.forEach((c) => { c.disabled = false; }); if (restoreFocus) controls[controlIndex]?.focus(); }
       });

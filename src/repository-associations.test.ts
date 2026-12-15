@@ -56,6 +56,30 @@ async function finished(associations: RepositoryAssociations) {
 }
 
 describe('association des dépôts', () => {
+  it('retient la détection sans validation humaine, et arrête toute recherche lorsque désactivée', async () => {
+    const board = dashboard();
+    const test = service(board);
+    test.associations.start(board, loadHistory);
+    await finished(test.associations);
+    expect(test.associations.repositoriesFor(1)).toMatchObject({ confirmed: false, accepted: true });
+    const calls = test.inference.mock.calls.length;
+    const loads = test.loadContext.mock.calls.length;
+    const history = vi.fn(loadHistory);
+    test.associations.start(board, history, true, false);
+    await finished(test.associations);
+    expect(test.associations.repositoriesFor(1)).toMatchObject({ confirmed: false, accepted: false });
+    expect(history).not.toHaveBeenCalled();
+    expect(test.inference).toHaveBeenCalledTimes(calls);
+    expect(test.loadContext).toHaveBeenCalledTimes(loads);
+    await test.associations.confirm(1, ['alpha']);
+    const restarted = service(board);
+    restarted.associations.start(board, history, false, false);
+    await finished(restarted.associations);
+    expect(restarted.associations.repositoriesFor(1)).toMatchObject({ confirmed: true, accepted: true, repositories: [repositories[0]] });
+    expect(restarted.loadContext).not.toHaveBeenCalled();
+    expect(restarted.inference).not.toHaveBeenCalled();
+  });
+
   it('utilise les mêmes groupes que le dashboard, exclut QA TA et les tâches fermées, et priorise Dans ma cour', () => {
     const board = dashboard([item(2, 'QA TI'), item(3, 'Closed'), item(4, 'QA TA'), { ...item(5), type: 'Task', parentId: 90 }]);
     board.contextParents = [item(90)];
@@ -187,16 +211,16 @@ describe('association des dépôts', () => {
     await expect(test.associations.confirm(1, ['inconnu'])).rejects.toThrow('Seuls les dépôts proposés');
     const confirmed = await test.associations.confirm(1, ['alpha']);
     expect(confirmed.items['1']).toMatchObject({ confirmed: true, matches: [{ repository: { id: 'alpha' }, source: 'user' }] });
-    expect(test.associations.repositoriesFor(1)).toEqual({ repositories: [repositories[0]], confirmed: true });
+    expect(test.associations.repositoriesFor(1)).toEqual({ repositories: [repositories[0]], confirmed: true, accepted: true });
 
     const restarted = service(board);
     restarted.associations.start(board, loadHistory);
     expect((await finished(restarted.associations)).items['1']).toMatchObject({ confirmed: true, matches: [{ source: 'user' }] });
 
     const undone = await restarted.associations.confirm(1, null);
-    expect(undone.items['1']).toEqual({ matches: suggested.matches, reason: suggested.reason });
+    expect(undone.items['1']).toEqual({ matches: suggested.matches, reason: suggested.reason, accepted: true });
     expect((await restarted.associations.confirm(1, [])).items['1']).toMatchObject({ confirmed: true, matches: [] });
-    expect(restarted.associations.repositoriesFor(1)).toEqual({ repositories: [], confirmed: true });
+    expect(restarted.associations.repositoriesFor(1)).toEqual({ repositories: [], confirmed: true, accepted: true });
   });
 
   it('ne transforme pas une confiance faible en dépôt confirmé et met aussi cette incertitude en cache', async () => {
@@ -205,10 +229,30 @@ describe('association des dépôts', () => {
       items: [{ workItemId: 1, repositoryIds: ['alpha'], confidence: 'low', reason: 'Description insuffisante.' }],
     })));
     test.associations.start(board, loadHistory);
-    expect((await finished(test.associations)).items['1']).toEqual({ matches: [], reason: 'Description insuffisante.' });
+    expect((await finished(test.associations)).items['1']).toEqual({ matches: [], reason: 'Description insuffisante.', accepted: false });
     test.associations.start(board, loadHistory, true);
     expect((await finished(test.associations)).cacheHits).toBe(1);
     expect(test.inference).toHaveBeenCalledOnce();
+  });
+
+  it('conserve le refus explicite des suggestions après redémarrage et nouvelle inférence', async () => {
+    const board = dashboard();
+    const first = service(board);
+    first.associations.start(board, loadHistory);
+    expect((await finished(first.associations)).items['1']!.matches).toHaveLength(1);
+    expect(first.associations.repositoriesFor(1)).toMatchObject({ confirmed: false });
+    await first.associations.confirm(1, []);
+    await first.associations.stop();
+
+    const restarted = service(board);
+    restarted.data.items[0]!.text = 'Contexte modifié après le refus.';
+    restarted.associations.start(board, loadHistory);
+    const state = await finished(restarted.associations);
+    expect(restarted.inference).toHaveBeenCalledOnce();
+    expect(state.items['1']).toMatchObject({
+      confirmed: true, matches: [], suggestions: [{ repository: { id: 'alpha' }, source: 'copilot' }],
+    });
+    expect(restarted.associations.repositoriesFor(1)).toEqual({ repositories: [], confirmed: true, accepted: true });
   });
 
   it('reprend seulement le lot manquant après une réponse mal formée sans repayer les résultats valides', async () => {

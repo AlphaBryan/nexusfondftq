@@ -125,7 +125,7 @@ const copilot = {
   clear: vi.fn(async () => {}),
   associateRepositories: vi.fn(async (_prompt: string, _signal: AbortSignal) => '{"items":[]}'),
 };
-const verificationRepositories = { repositories: [{ id: 'r1', name: 'az-la-demo', project: 'Projet', url: 'https://fstq.visualstudio.com/Projet/_git/r1' }], confirmed: true };
+const verificationRepositories = { repositories: [{ id: 'r1', name: 'az-la-demo', project: 'Projet', url: 'https://fstq.visualstudio.com/Projet/_git/r1' }], confirmed: true, accepted: true };
 const portalAccess = { connected: true as const, env: { AZURE_CONFIG_DIR: 'demo' }, account: 'demo@fondsdev.com', subscriptionId: 'sub', subscriptionName: 'DEV' };
 const portal = {
   status: vi.fn(async () => ({ connected: true, subscriptionId: null, subscriptions: [] })),
@@ -142,10 +142,10 @@ const statistics = {
   clear: vi.fn(async () => {}),
 };
 function memoryFeatures(initial = false) {
-  let values = { autoInvestigation: initial };
+  let values = { autoInvestigation: initial, autoRepositoryDetection: true };
   return {
     get: vi.fn(async () => ({ ...values })),
-    enabled: vi.fn(async (_id: 'autoInvestigation') => values.autoInvestigation),
+    enabled: vi.fn(async (id: keyof typeof values) => values[id]),
     set: vi.fn(async (changes: Partial<typeof values>) => { values = { ...values, ...changes }; return { ...values }; }),
   };
 }
@@ -259,8 +259,10 @@ describe('GET /api/state', () => {
 
   it('protège le parcours d’implémentation et vérifie le dépôt confirmé avant l’approbation', async () => {
     let confirmed = false;
+    let accepted = false;
     let selected = verificationRepositories.repositories[0]!;
-    const repositories = { ...baseRepositories, repositoriesFor: vi.fn(() => ({ repositories: [selected], confirmed })) };
+    const repositories = { ...baseRepositories, repositoriesFor: vi.fn(() => ({ repositories: [selected], confirmed, accepted })) };
+    const features = memoryFeatures();
     const job: ImplementationJob = {
       workItemId: 1, mode: 'plan', phase: 'approval', repository: selected,
       progress: 'Plan', messages: [], tests: [], inspectedFiles: ['demo.txt'], toolFailures: [],
@@ -278,7 +280,7 @@ describe('GET /api/state', () => {
     const app = express();
     app.use(express.json());
     app.use('/api', createApiRouter({ actionsFile, getRepoContext: () => repoContext, sessions, azureAnalysis: analysis,
-      azureConnection: connection, copilot, repositoryAssociations: repositories, implementation }));
+      azureConnection: connection, copilot, repositoryAssociations: repositories, implementation, features }));
     const local = app.listen(0, '127.0.0.1');
     await new Promise<void>((resolve) => local.once('listening', resolve));
     const address = local.address();
@@ -291,10 +293,16 @@ describe('GET /api/state', () => {
       const start = { azureConnectionRevision: state.azureConnectionRevision, mode: 'plan', image: '', baseBranch: 'origin/projet/tr-manage' };
       expect((await post('/api/copilot/workitems/1/implementation', start, 'https://example.invalid')).status).toBe(403);
       expect((await post('/api/copilot/workitems/1/implementation', start)).status).toBe(409);
+      accepted = true;
+      expect((await post('/api/copilot/workitems/1/implementation', start)).status).toBe(202);
+      expect(confirmed).toBe(false);
+      await features.set({ autoRepositoryDetection: false });
+      expect((await post('/api/copilot/workitems/1/implementation', start)).status).toBe(409);
+      expect((await post('/api/copilot/workitems/1/implementation/approve', { azureConnectionRevision: state.azureConnectionRevision })).status).toBe(409);
       confirmed = true;
       expect((await post('/api/copilot/workitems/1/implementation', { ...start, azureConnectionRevision: 'ancien' })).status).toBe(409);
       expect((await post('/api/copilot/workitems/1/implementation', start)).status).toBe(202);
-      expect(implementation.start).toHaveBeenCalledOnce();
+      expect(implementation.start).toHaveBeenCalledTimes(2);
       expect(implementation.start.mock.calls[0]![6]).toBe('origin/projet/tr-manage');
       selected = { ...selected, id: 'autre' };
       expect((await post('/api/copilot/workitems/1/implementation/approve', { azureConnectionRevision: state.azureConnectionRevision })).status).toBe(409);
@@ -441,7 +449,7 @@ describe('GET /api/state', () => {
 
       expect((await fetch(`${url}/api/features`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: '{"autoInvestigation":true}' })).status).toBe(403);
       const put = await fetch(`${url}/api/features`, { method: 'PUT', headers: { Origin: url, 'Content-Type': 'application/json' }, body: '{"autoInvestigation":true}' });
-      expect(await put.json()).toMatchObject({ features: [{ id: 'autoInvestigation', enabled: true }] });
+      expect(await put.json()).toMatchObject({ features: [{ id: 'autoInvestigation', enabled: true }, { id: 'autoRepositoryDetection', enabled: true }] });
       await vi.waitFor(() => expect(start).toHaveBeenCalledOnce());
       expect(start.mock.calls[0]![0]).toBe(5);
       await vi.waitFor(async () => expect((await statuses()).investigations[7]?.auto).toMatchObject({ state: 'queued' }));
@@ -584,7 +592,7 @@ describe('GET /api/state', () => {
     app.use('/api', createApiRouter({
       actionsFile, getRepoContext: () => repoContext, sessions, copilot,
       azureConnection: connection, repositoryAssociations: repositories, getDashboard: async () => dashboard,
-      getPullRequestHistory: async () => history, statistics,
+      getPullRequestHistory: async () => history, statistics, features: memoryFeatures(),
     }));
     const local = app.listen(0, '127.0.0.1');
     await new Promise<void>((resolve) => local.once('listening', resolve));
@@ -605,7 +613,15 @@ describe('GET /api/state', () => {
       const started = await post({ retry: true });
       expect(started.status).toBe(202);
       expect(await started.json()).toMatchObject({ ...state, azureConnectionRevision: expect.any(String) });
-      expect(repositories.start).toHaveBeenCalledWith(dashboard, expect.any(Function), true);
+      expect(repositories.start).toHaveBeenCalledWith(dashboard, expect.any(Function), true, true);
+      const disabled = await fetch(`${url}/api/features`, {
+        method: 'PUT', headers: { Origin: url, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ autoRepositoryDetection: false }),
+      });
+      expect(disabled.status).toBe(200);
+      expect(repositories.start).toHaveBeenLastCalledWith(dashboard, expect.any(Function), false, false);
+      expect(await (await post({})).json()).toMatchObject({ autoRepositoryDetection: false });
+      expect(repositories.start).toHaveBeenLastCalledWith(dashboard, expect.any(Function), false, false);
       await fetch(`${url}/api/connections/azure-devops`, {
         method: 'POST', headers: { Origin: url, 'Content-Type': 'application/json' }, body: JSON.stringify({ method: 'none' }),
       });
