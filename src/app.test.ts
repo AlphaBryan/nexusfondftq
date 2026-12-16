@@ -54,7 +54,8 @@ class Element {
     return this.parentElement?.closest(selector);
   }
   querySelector(selector: string): Element | undefined {
-    return find(this, (item) => selector.startsWith('.') && item.className.split(' ').includes(selector.slice(1)));
+    return find(this, (item) => (selector.startsWith('.') && item.className.split(' ').includes(selector.slice(1)))
+      || (selector === 'dialog[open]' && item.tag === 'dialog' && item.open) || item.tag === selector);
   }
   getBoundingClientRect(): { left: number; top: number; width: number; height: number; right: number; bottom: number } {
     return { left: 100, top: 100, width: 80, height: 32, right: 180, bottom: 132 };
@@ -62,7 +63,11 @@ class Element {
   focus(): void { Element.activeElement = this; }
   select(): void {}
   showModal(): void { this.open = true; }
-  close(): void { this.open = false; }
+  close(): void {
+    if (!this.open) return;
+    this.open = false;
+    this.listeners.close?.();
+  }
 }
 
 function find(element: Element, predicate: (element: Element) => boolean): Element | undefined {
@@ -101,20 +106,24 @@ function app(fetchMock: typeof fetch, session = new Map<string, string>(), stora
 } = {}) {
   const root = new Element('root');
   const body = new Element('body');
+  const toastRegion = Object.assign(new Element('div'), { className: 'toast-region' });
   const windowListeners = new Map<string, Set<(event: never) => void>>();
+  const documentListeners = new Map<string, (event: never) => void>();
   body.appendChild(root);
+  body.appendChild(toastRegion);
   body.attributes = root.attributes;
   const scope = readFileSync(new URL('../public/work-items.js', import.meta.url), 'utf8').replace(/^export /gm, '');
   const source = scope + '\n' + readFileSync(new URL('../public/app.js', import.meta.url), 'utf8')
     .replace(/^import .*;\r?\n/gm, '')
-    .replace(/\r?\ninit\(\);\s*$/, '\nglobalThis.testApp = { renderRowActions, calendarTaskBreakdown, renderCalendar, calendarTaskPicker, renderInvestigationFix, renderInvestigationCode, renderStatsRanks, renderBadge, statisticsRank, state, navigate, renderOverview, refreshAzure, refreshPullRequestHistory, renderConnections, openCalendar, syncCalendar, openAnalysis, openStatistics, init, readWorkTime, workTimeTotals, renderTimeCells, effortAlerts, renderFindings, setEstimates: (estimates, loading = false, error = "") => { estimateTracking = { estimates, loading, error }; }, updateTimes: () => timeIndicators.forEach((update) => update()) };');
+    .replace(/\r?\ninit\(\);\s*$/, '\nglobalThis.testApp = { openDeployment, openLinkedPullRequests, renderRowActions, calendarTaskBreakdown, renderCalendar, calendarTaskPicker, renderInvestigationFix, renderInvestigationCode, renderStatsRanks, renderBadge, statisticsRank, state, navigate, renderOverview, refreshAzure, refreshPullRequestHistory, renderConnections, openCalendar, syncCalendar, openAnalysis, openStatistics, init, readWorkTime, workTimeTotals, renderTimeCells, effortAlerts, renderFindings, setEstimates: (estimates, loading = false, error = "") => { estimateTracking = { estimates, loading, error }; }, updateTimes: () => timeIndicators.forEach((update) => update()) };');
   const context = {
     document: {
       body,
       get activeElement() { return Element.activeElement; },
       documentElement: { clientWidth: 800 },
       get visibilityState() { return options.visibilityState?.() ?? 'visible'; },
-      getElementById: () => root,
+      getElementById: (id: string) => id === 'toast-region' ? toastRegion : root,
+      addEventListener: (name: string, callback: (event: never) => void) => documentListeners.set(name, callback),
       createElement: (tag: string) => new Element(tag),
       createTextNode: (text: string) => Object.assign(new Element('#text'), { textContent: text }),
     },
@@ -180,8 +189,10 @@ function app(fetchMock: typeof fetch, session = new Map<string, string>(), stora
     },
   };
   runInNewContext(source, context);
-  return { root: body, windowListeners, ...((context as typeof context & {
+  return { root: body, windowListeners, documentListeners, ...((context as typeof context & {
     testApp: {
+      openDeployment: (subject: string, item: object) => void;
+      openLinkedPullRequests: (item: object, opener: Element) => void;
       renderRowActions: (subject: string, buttons: Element[]) => Element;
       calendarTaskPicker: (tasks: object[], entries: object[], start: string, editing?: object) => { element: Element; input: Element; selected: () => { id: number } | null };
       renderInvestigationFix: (fix: object | null, onFix: () => void) => Element;
@@ -189,7 +200,7 @@ function app(fetchMock: typeof fetch, session = new Map<string, string>(), stora
       renderStatsRanks: (stats: object) => Element;
       renderBadge: (badge: object, stats?: object) => Element;
       statisticsRank: (stats: object) => number;
-      state: { activeNav: string; azure: object | null; azureError: string | null; azureConnectionRevision: string | null; resolvedActions: object[]; calendar: { entries: object[]; range: { start: string; currentWeek: string; today: string } } | null; calendarWeek: string };
+      state: { activeNav: string; azure: object | null; azureError: string | null; azureConnectionRevision: string | null; azureDevOpsConnected: boolean | null; resolvedActions: object[]; calendar: { entries: object[]; range: { start: string; currentWeek: string; today: string } } | null; calendarWeek: string };
       calendarTaskBreakdown: (entries: object[]) => { rows: Array<{ key: string; title: string; workItemId: number | null; hours: number; days: number; share: number; dailyHours: Array<[string, number]> }>; totalHours: number; entriesWithoutHours: number };
       renderCalendar: () => void;
       navigate: (id: string) => void;
@@ -212,6 +223,58 @@ function app(fetchMock: typeof fetch, session = new Map<string, string>(), stora
     };
   }).testApp) };
 }
+
+describe('modale des PR liées', () => {
+  it('affiche erreur et reprise distinctement du résultat vide, puis restaure le focus', async () => {
+    const fetchMock = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(response({ error: 'Permission refusée' }, 403))
+      .mockResolvedValueOnce(response({ azureConnectionRevision: 'rev', pullRequests: [] }));
+    const ui = app(fetchMock);
+    ui.state.azureConnectionRevision = 'rev';
+    ui.state.azure = { accountKey: 'alice' };
+    const opener = new Element('button');
+    ui.openLinkedPullRequests({ id: 12, title: 'Tâche' }, opener);
+    const dialog = find(ui.root, (el) => el.className.includes('linked-pr-dialog'))!;
+    await vi.waitFor(() => expect(find(dialog, (el) => el.getAttribute('role') === 'alert')).toBeDefined());
+    expect(find(dialog, (el) => el.textContent.includes('Aucune PR'))).toBeUndefined();
+    find(dialog, (el) => el.tag === 'button' && el.children.some((child) => child.textContent === 'Réessayer'))!.listeners.click!();
+    await vi.waitFor(() => expect(find(dialog, (el) => el.textContent === 'Aucune PR liée à cet élément.')).toBeDefined());
+    dialog.close(); dialog.listeners.close!();
+    expect(Element.activeElement).toBe(opener);
+  });
+
+  it('écarte une réponse après fermeture ou changement de compte', async () => {
+    const waiting = deferred<Response>();
+    const ui = app(vi.fn(() => waiting.promise));
+    ui.state.azureConnectionRevision = 'rev'; ui.state.azure = { accountKey: 'alice' };
+    ui.openLinkedPullRequests({ id: 12, title: 'Tâche' }, new Element('button'));
+    const dialog = find(ui.root, (el) => el.className.includes('linked-pr-dialog'))!;
+    ui.state.azure = { accountKey: 'bob' };
+    waiting.resolve(response({ azureConnectionRevision: 'rev', pullRequests: [{ id: 1, title: 'Ancienne', url: 'https://example.invalid' }] }));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(find(dialog, (el) => el.textContent.includes('Ancienne'))).toBeUndefined();
+    dialog.close(); dialog.listeners.close!();
+  });
+
+  it('ne mélange pas les réponses de deux éléments ouverts successivement', async () => {
+    const first = deferred<Response>();
+    const second = deferred<Response>();
+    const fetchMock = vi.fn<typeof fetch>().mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise);
+    const ui = app(fetchMock);
+    ui.state.azureConnectionRevision = 'rev'; ui.state.azure = { accountKey: 'alice' };
+    ui.openLinkedPullRequests({ id: 12, title: 'Première' }, new Element('button'));
+    const old = find(ui.root, (el) => el.className.includes('linked-pr-dialog'))!;
+    old.close(); old.listeners.close!();
+    ui.openLinkedPullRequests({ id: 13, title: 'Deuxième' }, new Element('button'));
+    const dialog = find(ui.root, (el) => el.className.includes('linked-pr-dialog'))!;
+    second.resolve(response({ azureConnectionRevision: 'rev', pullRequests: [{ id: 7, title: 'PR terminée', status: 'completed', project: 'Projet', repository: 'Dépôt', url: 'https://example.invalid/pr/7' }] }));
+    await vi.waitFor(() => expect(find(dialog, (el) => el.textContent.includes('PR terminée'))).toBeDefined());
+    first.resolve(response({ azureConnectionRevision: 'rev', pullRequests: [{ id: 8, title: 'Ancienne PR', url: 'https://example.invalid/pr/8' }] }));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(find(dialog, (el) => el.textContent.includes('Ancienne PR'))).toBeUndefined();
+    expect(find(dialog, (el) => el.textContent.includes('Dépôt') && el.textContent.includes('Terminée'))).toBeDefined();
+  });
+});
 
 describe('heures Azure des éléments de travail', () => {
   const node = () => ({
@@ -429,7 +492,8 @@ describe('configuration de première installation', () => {
     expect(find(ui.root, (element) => element.textContent === 'Connecté à Azure DevOps · jeton personnel')).toBeDefined();
     expect(find(ui.root, (element) => element.className.includes('copilot-connection'))).toBeDefined();
     expect(find(ui.root, (element) => element.attributes['aria-label'] === 'Configuration')).toBeUndefined();
-    expect(find(ui.root, (element) => element.attributes['aria-label'] === 'Connexions et outils')).toBeDefined();
+    expect(find(ui.root, (element) => element.attributes['aria-label'] === 'Connexions')).toBeDefined();
+    expect(find(ui.root, (element) => element.tag === 'h1' && element.children[0]?.textContent === 'Connexions')).toBeDefined();
     expect(find(ui.root, (element) => element.textContent === 'Organisation : https://dev.azure.com/fonds-ftq')).toBeDefined();
 
     await ui.renderConnections();
@@ -619,9 +683,168 @@ describe('pull requests à réviser', () => {
     const fusion = (id: number) => find(ui.root, (element) => element.className === 'strip pr-review-row'
       && !!find(element, (child) => child.textContent === `!${id}`))!.children[1]!.children[4]!;
     expect(find(fusion(1), (element) => element.className === 'pr-status-text pending')).toBeDefined();
-    expect(find(fusion(1), (element) => element.textContent === 'Manque 1 approbation · 1 commentaire à résoudre')).toBeDefined();
+    expect(find(fusion(1), (element) => element.textContent === 'Manque 1 approbation')).toBeDefined();
+    expect(find(fusion(1), (element) => element.attributes['aria-label']?.includes('1 commentaire à résoudre') ?? false)).toBeDefined();
     expect(find(fusion(2), (element) => element.textContent === 'Manque 1 approbation')).toBeDefined();
     expect(find(ui.root, (element) => element.textContent === 'Problème détecté')).toBeUndefined();
+  });
+
+  it('montre une seule raison de fusion, même lorsque les commentaires sont déjà affichés', () => {
+    const base = { title: 'PR', project: 'Projet', repository: 'Repo', url: 'https://example.com/pr', commentCount: 1,
+      reviewerVotes: { approved: 0, suggestions: 0, waitingForAuthor: 0, rejected: 0, noVote: 1 }, approvalCount: 0,
+      mergeStatus: 'succeeded', isDraft: false, policyStatus: 'blocked', checksAvailable: true, checks: [{ name: 'CI', state: 'succeeded' }],
+      pipelinesAvailable: true, pipelines: [], unresolvedThreadsAvailable: true, unresolvedThreadCount: 1 };
+    const comments = { kind: 'comments', status: 'blocked' };
+    const ui = app(async () => response({ error: 'Historique indisponible' }, 500));
+    ui.state.azure = { ...dashboard, pullRequests: [
+      { ...base, id: 1, policyBlockers: [comments] },
+      { ...base, id: 2, requiredApprovals: 1, policyBlockers: [
+        { kind: 'approvals', status: 'blocked' }, { kind: 'requiredReviewers', status: 'blocked' },
+        comments, { kind: 'workItems', status: 'blocked' },
+      ] },
+      { ...base, id: 3, unresolvedThreadsAvailable: false, policyBlockers: [comments] },
+      { ...base, id: 4, unresolvedThreadCount: 0, policyBlockers: [comments] },
+      { ...base, id: 5, createdByMe: false, reviewRequested: true, myOpenThreadCount: 0, policyBlockers: [comments] },
+    ] };
+    for (const focus of [undefined, 'pullrequests']) {
+      ui.renderOverview({ focus, refresh: false });
+      const cells = (id: number) => find(ui.root, (element) => element.className === 'strip pr-review-row'
+        && !!find(element, (child) => child.textContent === `!${id}`))!.children[1]!.children;
+      const status = (cell: Element) => find(cell, (element) => element.className.startsWith('pr-status-text'))!;
+      expect(status(cells(1)[3]!).children[0]!.textContent).toBe('1 à traiter');
+      expect(status(cells(1)[3]!).attributes.title).toContain('règle des commentaires non satisfaite');
+      const onlyComments = status(cells(1)[4]!);
+      expect(onlyComments.children[0]!.textContent).toBe('1 commentaire à résoudre');
+      expect(onlyComments.className).toBe('pr-status-text pending');
+      expect(onlyComments.attributes['aria-label']).toContain('1 commentaire à résoudre');
+      expect(onlyComments.attributes.title).toBe(onlyComments.attributes['aria-label']);
+      expect(onlyComments.attributes.tabindex).toBe('0');
+      const multiple = status(cells(2)[4]!);
+      expect(multiple.children[0]!.textContent).toBe('Il vous manque 1 approbation obligatoire');
+      expect(multiple.attributes.title).toContain('1 commentaire à résoudre');
+      expect(multiple.attributes.title).toContain('Élément de travail à lier');
+      for (const [id, detail] of [[3, 'Commentaires indisponibles'], [4, 'Aucun commentaire à traiter']] as const) {
+        const comment = status(cells(id)[3]!);
+        expect(comment.children[0]!.textContent).toBe('Règle commentaires à vérifier');
+        expect(comment.attributes.title).toContain(detail);
+        expect(comment.attributes['aria-label']).toContain('règle des commentaires non satisfaite');
+        expect(find(cells(id)[3]!, (element) => element.className.includes('passed'))).toBeUndefined();
+        expect(status(cells(id)[4]!).children[0]!.textContent).toBe('Règle des commentaires non satisfaite');
+      }
+      expect(find(cells(5)[4]!, (element) => element.attributes['aria-label'] === 'Aucun de mes commentaires ouvert')).toBeDefined();
+      expect(status(cells(5)[5]!).children[0]!.textContent).toBe('1 commentaire à résoudre');
+    }
+  });
+
+  it('nomme les réviseurs obligatoires sans additionner les règles ni masquer les dangers', () => {
+    const base = { title: 'PR', project: 'Projet', repository: 'Repo', url: 'https://example.com/pr', commentCount: 1,
+      reviewerVotes: { approved: 0, suggestions: 0, waitingForAuthor: 0, rejected: 0, noVote: 1 }, approvalCount: 0,
+      requiredApprovals: 1, mergeStatus: 'succeeded', isDraft: false, policyStatus: 'blocked',
+      checksAvailable: true, checks: [{ name: 'CI', state: 'succeeded' }], pipelinesAvailable: true, pipelines: [],
+      unresolvedThreadsAvailable: true, unresolvedThreadCount: 1, myOpenThreadCount: 0 };
+    const policy = { minimumApproverCount: 1, requiredReviewerIds: ['group'] };
+    const blockers = [{ kind: 'approvals', status: 'blocked' }, { kind: 'requiredReviewers', status: 'blocked' },
+      { kind: 'comments', status: 'blocked' }, { kind: 'workItems', status: 'blocked' }];
+    const group = { id: 'group', displayName: '[fstq]\\Integrateur applicatif', isContainer: true, vote: 0 };
+    const ui = app(vi.fn());
+    ui.state.azure = { ...dashboard, pullRequests: [
+      { ...base, id: 1, policyBlockers: blockers, requiredReviewerPolicies: [policy],
+        requiredReviewers: [group, { id: 'optional', displayName: 'Réviseuse optionnelle', isContainer: false, vote: 0 }] },
+      { ...base, id: 2, policyBlockers: blockers, requiredReviewerPolicies: [policy], requiredReviewers: [{ ...group, displayName: 'Marie', isContainer: false }] },
+      { ...base, id: 3, policyBlockers: blockers, requiredReviewerPolicies: [policy], requiredReviewers: [{ ...group, displayName: undefined }] },
+      { ...base, id: 4, policyBlockers: blockers, requiredReviewerPolicies: [policy], requiredReviewers: [] },
+      { ...base, id: 5, policyBlockers: blockers, requiredReviewerPolicies: [policy, { minimumApproverCount: 1, requiredReviewerIds: ['person'] }],
+        requiredReviewers: [group, { id: 'person', displayName: 'Marie', isContainer: false, vote: 0 }] },
+      { ...base, id: 6, policyBlockers: blockers, requiredReviewerPolicies: [policy, policy], requiredReviewers: [group] },
+      { ...base, id: 7, policyBlockers: blockers, requiredReviewerPolicies: [policy], requiredReviewers: [group], mergeStatus: 'conflicts' },
+      { ...base, id: 8, policyBlockers: blockers, requiredReviewerPolicies: [policy], requiredReviewers: [group], checks: [{ name: 'CI', state: 'failed' }] },
+      { ...base, id: 9, approvalCount: 0, policyBlockers: [{ kind: 'workItems', status: 'blocked' }], requiredReviewerPolicies: [], requiredReviewers: [{ ...group, vote: 10 }] },
+      { ...base, id: 10, policyBlockers: blockers, requiredReviewerPolicies: [policy], requiredReviewers: [group], createdByMe: false, reviewRequested: true },
+      { ...base, id: 11, policyBlockers: blockers, requiredReviewerPolicies: [policy], requiredReviewers: [{ ...group, vote: 5 }] },
+      { ...base, id: 12, policyBlockers: blockers, requiredReviewerPolicies: [policy], requiredReviewers: [group], requiredApprovals: 2 },
+      { ...base, id: 13, policyBlockers: blockers, requiredReviewerPolicies: [policy], requiredReviewers: [group],
+        reviewerVotes: { ...base.reviewerVotes, rejected: 1 } },
+      { ...base, id: 14, approvalCount: 1, policyBlockers: [{ kind: 'approvals', status: 'blocked' }, { kind: 'comments', status: 'blocked' }] },
+      { ...base, id: 15, policyBlockers: blockers, requiredReviewerPolicies: [
+        { minimumApproverCount: 1, requiredReviewerIds: ['group', 'second'] },
+        { minimumApproverCount: 1, requiredReviewerIds: ['second'] },
+      ], requiredReviewers: [group, { id: 'second', displayName: '[fstq]\\Developpeurs principaux', isContainer: true, vote: 0 }] },
+      { ...base, id: 16, policyBlockers: blockers,
+        requiredReviewerPolicies: [{ minimumApproverCount: 1, requiredReviewerIds: ['group', 'other-group'] }],
+        requiredReviewers: [group, { id: 'other-group', displayName: '[autre]\\Integrateur applicatif', isContainer: true, vote: 0 }] },
+      { ...base, id: 17, requiredApprovals: 2, policyBlockers: blockers,
+        requiredReviewerPolicies: [{ minimumApproverCount: 2, requiredReviewerIds: ['group', 'approved-group'] }],
+        requiredReviewers: [group, { id: 'approved-group', displayName: 'Groupe déjà approuvé', isContainer: true, vote: 10 }] },
+      { ...base, id: 18, policyBlockers: blockers, requiredReviewerPolicies: [policy, { minimumApproverCount: 1, requiredReviewerIds: ['second'] }],
+        requiredReviewers: [group, { id: 'second', displayName: '[fstq]\\Developpeurs principaux', isContainer: true, vote: 0 }] },
+      { ...base, id: 19, policyBlockers: blockers, requiredReviewerPolicies: [{ minimumApproverCount: 2, requiredReviewerIds: ['group'] }],
+        requiredReviewers: [group] },
+      { ...base, id: 20, policyBlockers: blockers, requiredReviewerPolicies: [{ requiredReviewerIds: ['group'] }], requiredReviewers: [group] },
+      { ...base, id: 21, policyBlockers: blockers, requiredReviewerPolicies: [policy], requiredReviewers: [{ ...group, isContainer: undefined }] },
+      { ...base, id: 22, policyBlockers: blockers, requiredReviewerPolicies: [policy], requiredReviewers: [{ ...group, vote: 10 }] },
+      { ...base, id: 23, policyBlockers: blockers,
+        requiredReviewerPolicies: [policy, { minimumApproverCount: 2, requiredReviewerIds: ['group'] }], requiredReviewers: [group] },
+      { ...base, id: 24, policyBlockers: blockers, requiredReviewerPolicies: [policy], requiredReviewers: [{ ...group,
+        displayName: '[fstq]\\Un nom de groupe particulièrement long pour vérifier le retour à la ligne sans modifier son identité' }] },
+      { ...base, id: 25, approvalCount: 1, requiredApprovals: 2, policyBlockers: blockers,
+        requiredReviewerPolicies: [{ minimumApproverCount: 2, requiredReviewerIds: ['group'] }], requiredReviewers: [group] },
+    ] };
+    ui.renderOverview({ refresh: false });
+    const cells = (id: number) => find(ui.root, (element) => element.className === 'strip pr-review-row'
+      && !!find(element, (child) => child.textContent === `!${id}`))!.children[1]!.children;
+    const status = (id: number, index = 4) => find(cells(id)[index]!, (element) => element.className.startsWith('pr-status-text'))!;
+    const textOf = (element: Element): string => element.tag === '#text' ? element.textContent : element.children.map(textOf).join('');
+    const visible = (id: number, index = 4) => textOf(status(id, index).children[0]!);
+    expect(visible(1, 3)).toBe('1 à traiter');
+    expect(visible(1)).toBe('Il te manque au minimum : 1 approbation de « Integrateur applicatif ».');
+    expect(status(1).children[0]!.children.filter((element) => element.tag === 'strong').map(textOf)).toEqual(['1 approbation']);
+    expect(visible(2)).toBe('Minimum 1 approbation requise de la personne « Marie »');
+    expect(visible(3)).toBe('Approbations obligatoires en attente');
+    expect(visible(4)).toBe('Approbations obligatoires en attente');
+    expect(visible(5)).toBe('Minimum 1 approbation requise du groupe « Integrateur applicatif » et minimum 1 approbation requise de la personne « Marie »');
+    expect(visible(6)).toBe(visible(1));
+    expect(visible(7)).toBe('Conflits');
+    expect(visible(8)).toBe('Build en échec');
+    expect(visible(9)).toBe('Élément de travail à lier');
+    expect(visible(10, 5)).toBe(visible(1));
+    expect(visible(11)).toBe('Approbations obligatoires en attente');
+    expect(visible(12)).toBe(visible(1));
+    expect(visible(13)).toBe('Rejetée par un réviseur');
+    expect(visible(14)).toBe('Règle des approbations non satisfaite');
+    expect(visible(15)).toBe('Révision obligatoire en attente : groupe « Integrateur applicatif » et groupe « Developpeurs principaux »');
+    expect(visible(15)).not.toMatch(/[12] approbation/);
+    expect(status(15).attributes.title!.match(/Règle de réviseurs obligatoires/g)).toHaveLength(2);
+    expect(visible(16)).toBe('Révision obligatoire en attente : groupe « [fstq]\\Integrateur applicatif » et groupe « [autre]\\Integrateur applicatif »');
+    expect(visible(16)).not.toMatch(/[12] approbation/);
+    expect(visible(17)).toBe('Révision obligatoire en attente : groupe « Integrateur applicatif »');
+    expect(visible(17)).not.toContain('Groupe déjà approuvé');
+    expect(visible(18)).toBe('Il te manque au minimum : 1 approbation de « Integrateur applicatif » et 1 de « Developpeurs principaux ».');
+    expect(status(18).children[0]!.children.filter((element) => element.tag === 'strong').map(textOf)).toEqual(['1 approbation', '1']);
+    expect(visible(19)).toBe('Il te manque au minimum : 2 approbations de « Integrateur applicatif ».');
+    expect(status(19).children[0]!.children.filter((element) => element.tag === 'strong').map(textOf)).toEqual(['2 approbations']);
+    expect(visible(20)).toBe('Révision obligatoire en attente : groupe « Integrateur applicatif »');
+    expect(visible(21)).toBe('Minimum 1 approbation requise du réviseur « [fstq]\\Integrateur applicatif »');
+    expect(visible(22)).toBe('Approbations obligatoires en attente');
+    expect(visible(23)).toBe('Il te manque au minimum : 2 approbations de « Integrateur applicatif ».');
+    expect(status(23).children[0]!.children.filter((element) => element.tag === 'strong').map(textOf)).toEqual(['2 approbations']);
+    expect(visible(24)).toContain('Un nom de groupe particulièrement long pour vérifier le retour à la ligne sans modifier son identité');
+    expect(visible(25)).toBe('Révision obligatoire en attente : groupe « Integrateur applicatif »');
+    expect(visible(25)).not.toMatch(/[12] approbation/);
+    expect(status(25).attributes.title).toContain('Manque 1 approbation');
+    expect(status(25).attributes.title).toContain('1/2 approbations');
+    for (const id of [1, 5, 6, 10]) {
+      const detail = status(id, id === 10 ? 5 : 4);
+      expect(detail.attributes.tabindex).toBe('0');
+      expect(detail.attributes['aria-label']).toBe(detail.attributes.title);
+      for (const text of ['1 commentaire à résoudre', 'Élément de travail à lier', 'minimum 1 approbation', 'groupe [fstq]\\Integrateur applicatif']) {
+        expect(detail.attributes.title).toContain(text);
+      }
+      expect(detail.children[0]!.textContent).not.toContain('autre blocage');
+    }
+    expect(status(5).attributes.title).toContain('Marie');
+    expect(status(8).attributes.title).toContain('Build en échec');
+    expect(status(16).attributes.title).toContain('groupe [fstq]\\Integrateur applicatif');
+    expect(status(16).attributes.title).toContain('groupe [autre]\\Integrateur applicatif');
   });
 
   it('réserve la dernière colonne aux actions des deux listes de PR', () => {
@@ -768,6 +991,64 @@ describe('recherche de tâches du calendrier', () => {
   };
   const setup = (editing?: object) => app(vi.fn()).calendarTaskPicker(tasks, entries, '2026-12-07', editing);
 
+  it.each([{ workItemId: 123, title: tasks[0]!.title }, { title: 'Point équipe' }])(
+    'garde les suggestions fermées au focus en édition : %j', (editing) => {
+      const picker = setup(editing);
+      const initial = picker.input.value;
+      picker.input.listeners.focus!();
+      expect(picker.input.attributes['aria-expanded']).toBe('false');
+      expect(find(picker.element, (el) => el.attributes.role === 'listbox')?.hidden).toBe(true);
+      expect(picker.input.attributes['aria-activedescendant']).toBeUndefined();
+      expect(picker.input.value).toBe(initial);
+      expect(picker.selected()?.id ?? null).toBe(editing.workItemId ?? null);
+    },
+  );
+
+  it('ouvre explicitement en édition par clic, saisie et clavier, et ferme avec Escape', () => {
+    const picker = setup({ workItemId: 123 });
+    const list = find(picker.element, (el) => el.attributes.role === 'listbox')!;
+    const escape = () => {
+      const preventDefault = vi.fn(), stopPropagation = vi.fn();
+      picker.input.listeners.keydown!({ key: 'Escape', preventDefault, stopPropagation });
+      expect(preventDefault).toHaveBeenCalledOnce();
+      expect(stopPropagation).toHaveBeenCalledOnce();
+      expect(list.hidden).toBe(true);
+      expect(picker.input.attributes['aria-expanded']).toBe('false');
+      expect(picker.input.attributes['aria-activedescendant']).toBeUndefined();
+    };
+    picker.input.listeners.click!();
+    expect(list.hidden).toBe(false);
+    expect(picker.input.attributes['aria-expanded']).toBe('true');
+    expect(picker.selected()?.id).toBe(123);
+    escape();
+    picker.input.listeners.focus!();
+    expect(list.hidden).toBe(true);
+    picker.input.listeners.keydown!({ key: 'ArrowDown', preventDefault() {} });
+    expect(list.hidden).toBe(false);
+    expect(picker.input.attributes['aria-activedescendant']).toBeDefined();
+    escape();
+    expect(picker.selected()?.id).toBe(123);
+    picker.input.value = 'reseau'; picker.input.listeners.input!();
+    expect(list.hidden).toBe(false);
+    expect(picker.input.attributes['aria-expanded']).toBe('true');
+    expect(picker.selected()).toBeNull();
+    options(picker.element)[1]!.listeners.click!();
+    expect(picker.selected()?.id).toBe(456);
+    expect(list.hidden).toBe(true);
+    const preventDefault = vi.fn(), stopPropagation = vi.fn();
+    picker.input.listeners.keydown!({ key: 'Escape', preventDefault, stopPropagation });
+    expect(preventDefault).not.toHaveBeenCalled();
+    expect(stopPropagation).not.toHaveBeenCalled();
+  });
+
+  it('conserve la découverte au focus en création', () => {
+    const picker = setup();
+    picker.input.listeners.focus!();
+    expect(picker.input.attributes['aria-expanded']).toBe('true');
+    expect(find(picker.element, (el) => el.attributes.role === 'listbox')?.hidden).toBe(false);
+    expect(options(picker.element)).toHaveLength(tasks.length);
+  });
+
   it('filtre par numéro et par mots sans accents et surligne les correspondances', () => {
     const picker = setup();
     for (const query of ['#123', '123', 'RESEAU securite']) {
@@ -813,6 +1094,20 @@ describe('recherche de tâches du calendrier', () => {
     expect(picker.input.value).toBe('Réunion équipe');
     picker.input.value = ''; picker.input.listeners.input!();
     expect(picker.selected()).toBeNull();
+  });
+
+  it('ferme les suggestions avec Tab sans intercepter le déplacement du focus', () => {
+    const picker = setup({ workItemId: 123 });
+    picker.input.listeners.focus!();
+    picker.input.listeners.keydown!({ key: 'ArrowDown', preventDefault() {} });
+    expect(picker.input.attributes['aria-activedescendant']).toBeDefined();
+    const preventDefault = vi.fn();
+    picker.input.listeners.keydown!({ key: 'Tab', preventDefault });
+    expect(preventDefault).not.toHaveBeenCalled();
+    expect(picker.input.attributes['aria-expanded']).toBe('false');
+    expect(picker.input.attributes['aria-activedescendant']).toBeUndefined();
+    expect(find(picker.element, (el) => el.attributes.role === 'listbox')?.hidden).toBe(true);
+    expect(picker.selected()?.id).toBe(123);
   });
 
   it('conserve les charges utiles lors de l’ajout Azure et de la modification manuelle', async () => {
@@ -883,17 +1178,64 @@ describe('recherche de tâches du calendrier', () => {
     expect(JSON.parse(String(put[1]?.body))).toEqual({ date: '2026-12-01', title: 'T\u00e2che modifi\u00e9e' });
   });
 
-  it('conserve la charge utile Azure lorsque seule la dur\u00e9e change', async () => {
+  it.each([true, false])('conserve la tâche lorsque seule la durée change (Azure : %s)', async (azure) => {
+    const task = azure ? { title: tasks[0]!.title, workItemId: 123, url: tasks[0]!.url } : { title: 'Point équipe' };
     const calendar = { range: { start: '2026-11-23', currentWeek: '2026-11-30', end: '2026-12-06', today: '2026-12-06' },
-      entries: [{ id: 'a', date: '2026-12-01', title: tasks[0]!.title, workItemId: 123, url: tasks[0]!.url }] };
+      entries: [{ id: 'a', date: '2026-12-01', ...task, hours: 2.5 }] };
     const fetchMock = vi.fn<typeof fetch>(async (_input, init) => init?.method === 'PUT' ? response({}) : response(calendar));
     const ui = app(fetchMock); ui.state.azure = { ...dashboard, workItems: tasks }; await ui.openCalendar();
     namedButton(ui.root, 'Modifier').listeners.click!();
     const dialog = find(ui.root, (el) => el.className === 'calendar-dialog')!;
+    const input = find(dialog, (el) => el.attributes.id === 'calendar-task')!;
+    input.listeners.focus!();
+    expect(input.attributes['aria-expanded']).toBe('false');
+    expect(find(dialog, (el) => el.attributes.role === 'listbox')?.hidden).toBe(true);
+    expect(find(dialog, (el) => el.attributes.id === 'calendar-date')!.value).toBe('2026-12-01');
+    expect(find(dialog, (el) => el.attributes.id === 'calendar-hours')!.value).toBe('2.5');
     find(dialog, (el) => el.attributes.id === 'calendar-hours')!.value = '3';
     await find(dialog, (el) => el.tag === 'form')!.listeners.submit!({ preventDefault() {} });
     const put = fetchMock.mock.calls.find(([, init]) => init?.method === 'PUT')!;
-    expect(JSON.parse(String(put[1]?.body))).toEqual({ date: '2026-12-01', title: tasks[0]!.title, workItemId: 123, url: tasks[0]!.url, hours: 3 });
+    expect(JSON.parse(String(put[1]?.body))).toEqual({ date: '2026-12-01', ...task, hours: 3 });
+  });
+
+  it('garde le titre long, la date et les heures après un échec et permet de réessayer', async () => {
+    const title = 'Orchestrateur — Vérification des documents et des paramètres '.repeat(5);
+    const calendar = { range: { start: '2026-11-23', currentWeek: '2026-11-30', today: '2026-12-06' },
+      entries: [{ id: 'a', date: '2026-12-01', title, workItemId: 123, url: tasks[0]!.url, hours: 2.5 }] };
+    let attempts = 0;
+    const fetchMock = vi.fn<typeof fetch>(async (_input, init) => init?.method === 'PUT'
+      ? ++attempts === 1 ? response({ error: 'Enregistrement indisponible. Réessaie.' }, 503) : response({})
+      : response(calendar));
+    const ui = app(fetchMock);
+    // Sans données Azure, le formulaire réintègre la tâche de l'entrée existante.
+    await ui.openCalendar();
+    const opener = namedButton(ui.root, 'Modifier');
+    opener.listeners.click!();
+    const dialog = find(ui.root, (el) => el.className === 'calendar-dialog')!;
+    const input = find(dialog, (el) => el.attributes.id === 'calendar-task')!;
+    const date = find(dialog, (el) => el.attributes.id === 'calendar-date')!;
+    const hours = find(dialog, (el) => el.attributes.id === 'calendar-hours')!;
+    expect(input.value).toBe(`#123 — ${title}`);
+    expect(date.attributes).toMatchObject({ min: '2026-11-23', max: '2026-12-06' });
+    date.value = '2026-12-02'; hours.value = '3.75';
+    const form = find(dialog, (el) => el.tag === 'form')!;
+    await form.listeners.submit!({ preventDefault() {} });
+    expect(dialog.open).toBe(true);
+    expect(find(dialog, (el) => el.attributes.role === 'alert')?.textContent).toContain('Réessaie');
+    expect(namedButton(dialog, 'Enregistrer les modifications').disabled).toBe(false);
+    expect(input.value).toBe(`#123 — ${title}`);
+    expect(date.value).toBe('2026-12-02');
+    expect(hours.value).toBe('3.75');
+    await form.listeners.submit!({ preventDefault() {} });
+    const saves = fetchMock.mock.calls.filter(([, init]) => init?.method === 'PUT');
+    expect(saves).toHaveLength(2);
+    for (const [url, init] of saves) {
+      expect(url).toBe('/api/calendar/a');
+      expect(JSON.parse(String(init?.body))).toEqual({
+        date: '2026-12-02', title, workItemId: 123, url: tasks[0]!.url, hours: 3.75,
+      });
+    }
+    expect(dialog.open).toBe(false);
   });
 
   it('ne ferme le fond que lorsque le formulaire est intact', async () => {
@@ -1041,6 +1383,134 @@ describe('aide et avis', () => {
     expect(manual.hidden).toBe(false);
     expect(manual.value).toBe('Suggestion de fonctionnalité\n\nMon idée');
     expect(find(ui.root, (element) => element.textContent.includes('Copie impossible : refusé'))).toBeDefined();
+  });
+});
+
+describe('déploiement des PR sans navigation', () => {
+  const pr = { id: 9, title: 'PR à vérifier', repository: 'Repo', project: 'Projet' };
+  const running = { id: 'job-9', status: 'running', environment: 'TI', output: '', html: '', log: [] };
+  const modal = (ui: ReturnType<typeof app>) => find(ui.root, (el) => el.tag === 'dialog' && el.open)!;
+  const submit = (ui: ReturnType<typeof app>) => find(ui.root, (el) => el.className === 'deployment-environment-form')!.listeners.submit!();
+
+  it('ferme le choix de cible avant la réponse et poursuit le suivi hors de la vue PR sans double lancement', async () => {
+    const started = deferred<Response>();
+    let poll = () => {};
+    let job: object | null = null;
+    const fetchMock = vi.fn<typeof fetch>(async (input, options) => {
+      if (String(input).endsWith('/pullrequests/9/deploiement')) {
+        return options?.method === 'POST' ? started.promise : response({ job });
+      }
+      return response({ counts: {}, job: null });
+    });
+    const ui = app(fetchMock, new Map(), new Map(), { setInterval: (callback) => { poll = callback; return 1; } });
+    ui.state.activeNav = 'pullrequests';
+    ui.state.azureConnectionRevision = 'revision';
+    ui.state.azure = { ...dashboard, accountKey: 'compte-a' };
+    ui.openDeployment('pullrequests', pr);
+    await vi.waitFor(() => expect(namedButton(ui.root, 'Vérifier le déploiement').disabled).toBe(false));
+    const selector = find(ui.root, (el) => el.getAttribute('aria-label') === 'Environnement de déploiement')!;
+    const original = modal(ui);
+    submit(ui);
+    expect(original.open).toBe(true);
+    expect(find(original, (el) => el.textContent.includes('Choisis TI'))).toBeDefined();
+    selector.value = 'TI';
+    const form = find(original, (el) => el.tag === 'form')!;
+    submit(ui);
+    expect(original.open).toBe(false);
+    form.listeners.submit!();
+    expect(ui.state.activeNav).toBe('pullrequests');
+    expect(fetchMock.mock.calls.filter(([, options]) => options?.method === 'POST')).toHaveLength(1);
+    job = running;
+    started.resolve(response({ job }));
+    await vi.waitFor(() => expect(find(ui.root, (el) => el.textContent === 'Vérification en cours.')).toBeDefined());
+    ui.navigate('help');
+    job = { ...running, status: 'completed', deploymentVerdict: 'unknown', html: '<p>Preuve indisponible</p>' };
+    poll();
+    await vi.waitFor(() => expect(find(ui.root, (el) => el.textContent === 'Vérification terminée.')).toBeDefined());
+    await namedButton(ui.root, 'Voir le suivi').listeners.click!();
+    expect(ui.state.activeNav).toBe('help');
+    expect(namedButton(modal(ui), 'Relancer la vérification')).toBeDefined();
+    expect(fetchMock.mock.calls.filter(([, options]) => options?.method === 'POST')).toHaveLength(1);
+  });
+
+  it('notifie une permission une seule fois, laisse décider plus tard et transmet le consentement exact', async () => {
+    let poll = () => {};
+    let job: object = { ...running, permission: { id: 'permission-1', details: 'Lecture du document', sessionScope: 'read' } };
+    const fetchMock = vi.fn<typeof fetch>(async (input) => {
+      if (String(input).endsWith('/permission')) { job = running; return response({ job }); }
+      return response({ job });
+    });
+    const ui = app(fetchMock, new Map(), new Map(), { setInterval: (callback) => { poll = callback; return 1; } });
+    ui.state.azure = { accountKey: 'compte-a' };
+    ui.state.azureConnectionRevision = 'revision';
+    ui.openDeployment('pullrequests', pr);
+    await vi.waitFor(() => expect(namedButton(modal(ui), 'Autoriser cette lecture pour ce traitement')).toBeDefined());
+    const permissionModal = modal(ui);
+    const firstButton = namedButton(permissionModal, 'Autoriser une fois');
+    await poll();
+    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+    expect(namedButton(modal(ui), 'Autoriser une fois')).toBe(firstButton);
+    namedButton(permissionModal, 'Décider plus tard').listeners.click!();
+    await poll();
+    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(3));
+    expect(modal(ui)).toBeUndefined();
+    expect(fetchMock.mock.calls.some(([, options]) => options?.method === 'POST')).toBe(false);
+    namedButton(ui.root, 'Répondre à la demande').listeners.click!();
+    await namedButton(modal(ui), 'Autoriser cette lecture pour ce traitement').listeners.click!();
+    const permission = fetchMock.mock.calls.find(([input]) => String(input).endsWith('/permission'))!;
+    expect(JSON.parse(String(permission[1]?.body))).toEqual({ id: 'permission-1', allowed: true, remember: true });
+    expect(modal(ui)).toBeUndefined();
+    expect(find(ui.root, (el) => el.textContent === 'Copilot attend ton autorisation.')).toBeUndefined();
+    expect(find(ui.root, (el) => el.textContent === 'Vérification en cours.')).toBeDefined();
+  });
+
+  it('affiche un refus de réponse et permet de refuser sans mémoriser une permission sensible', async () => {
+    let fail = true;
+    const job = { ...running, permission: { id: 'sensitive', details: 'Action à examiner' } };
+    const fetchMock = vi.fn<typeof fetch>(async (input) => {
+      if (String(input).endsWith('/permission')) {
+        if (fail) { fail = false; return response({ error: 'Réponse non enregistrée' }, 502); }
+        return response({ job: running });
+      }
+      return response({ job });
+    });
+    const ui = app(fetchMock);
+    ui.state.azure = { accountKey: 'compte-a' };
+    ui.openDeployment('pullrequests', pr);
+    await vi.waitFor(() => expect(namedButton(modal(ui), 'Refuser')).toBeDefined());
+    expect(find(modal(ui), (el) => el.tag === 'button' && el.children.some((c) => c.textContent.includes('pour ce traitement')))).toBeUndefined();
+    await namedButton(modal(ui), 'Refuser').listeners.click!();
+    expect(find(modal(ui), (el) => el.getAttribute('role') === 'alert' && el.textContent === 'Réponse non enregistrée')).toBeDefined();
+    await namedButton(modal(ui), 'Refuser').listeners.click!();
+    const posts = fetchMock.mock.calls.filter(([input]) => String(input).endsWith('/permission'));
+    expect(posts).toHaveLength(2);
+    for (const [, options] of posts) expect(JSON.parse(String(options?.body))).toEqual({ id: 'sensitive', allowed: false });
+    expect(modal(ui)).toBeUndefined();
+  });
+
+  it('ne remplace pas une autre modale et supprime les demandes obsolètes au changement de compte', async () => {
+    let poll = () => {};
+    let job: object = running;
+    const ui = app(async () => response({ job }), new Map(), new Map(), { setInterval: (callback) => { poll = callback; return 1; } });
+    ui.state.azure = { accountKey: 'compte-a' };
+    ui.state.azureConnectionRevision = 'rev-a';
+    ui.openDeployment('pullrequests', pr);
+    await vi.waitFor(() => expect(find(ui.root, (el) => el.textContent === 'Vérification en cours.')).toBeDefined());
+    namedButton(modal(ui), 'Fermer').listeners.click!();
+    const other = new Element('dialog');
+    ui.root.appendChild(other);
+    other.showModal();
+    job = { ...running, permission: { id: 'pending', details: 'Demande' } };
+    poll();
+    await vi.waitFor(() => expect(namedButton(ui.root, 'Répondre à la demande')).toBeDefined());
+    expect(modal(ui)).toBe(other);
+    ui.state.azureConnectionRevision = 'rev-b';
+    ui.state.azure = { accountKey: 'compte-b' };
+    poll();
+    await Promise.resolve();
+    expect(find(ui.root, (el) => el.className.split(' ').includes('deployment-notification'))).toBeUndefined();
+    expect(find(ui.root, (el) => el.className.includes('deployment-dialog'))).toBeUndefined();
+    expect(other.open).toBe(true);
   });
 });
 
@@ -1233,11 +1703,12 @@ describe('navigation du tableau de bord', () => {
     expect(prAction).toBeDefined();
     prAction.listeners.click!();
     await vi.waitFor(() => expect(namedButton(ui.root, 'Vérifier le déploiement').disabled).toBe(false));
-    await namedButton(ui.root, 'Vérifier le déploiement').listeners.click!();
+    find(ui.root, (element) => element.tag === 'form' && element.className === 'deployment-environment-form')!.listeners.submit!();
     expect(fetchMock.mock.calls.some(([, options]) => options?.method === 'POST')).toBe(false);
     const prSelector = find(ui.root, (element) => element.attributes['aria-label'] === 'Environnement de déploiement')!;
     prSelector.value = 'TI';
-    await namedButton(ui.root, 'Vérifier le déploiement').listeners.click!();
+    find(ui.root, (element) => element.tag === 'form' && element.className === 'deployment-environment-form')!.listeners.submit!();
+    await vi.waitFor(() => expect(fetchMock.mock.calls.some(([input, options]) => String(input).endsWith('/pullrequests/9/deploiement') && options?.method === 'POST')).toBe(true));
     const prCall = fetchMock.mock.calls.find(([input, options]) => String(input).endsWith('/pullrequests/9/deploiement') && options?.method === 'POST')!;
     expect(JSON.parse(String(prCall[1]?.body))).toEqual({ environment: 'TI', azureConnectionRevision: 'revision' });
   });
@@ -1582,12 +2053,17 @@ describe('navigation du tableau de bord', () => {
       status: 'completed', total: 1, processed: 1, copilotCalls: 1, cacheHits: 0, warnings: [], azureConnectionRevision: null, items: { 1: item },
     });
     let rejectFailure = true;
+    let resetFailure = true;
     const fetchMock = vi.fn<typeof fetch>(async (input, options) => {
       if (String(input).endsWith('/confirmation')) {
         const ids = JSON.parse(String(options?.body)).repositoryIds;
         if (ids?.length === 0 && rejectFailure) {
           rejectFailure = false;
           return response({ error: 'Enregistrement indisponible' }, 409);
+        }
+        if (ids === null && resetFailure) {
+          resetFailure = false;
+          return response({ error: 'Réinitialisation indisponible' }, 409);
         }
         return response(state(ids === null ? suggested : ids.length ? confirmed : { ...confirmed, matches: [], suggestions: suggested.matches }));
       }
@@ -1602,6 +2078,9 @@ describe('navigation du tableau de bord', () => {
     expect(find(cell, (element) => element.tag === 'button')).toBeUndefined();
     await namedButton(ui.root, 'Configurer le dépôt').listeners.click!();
     let dialog = find(ui.root, (element) => element.tag === 'dialog' && element.open)!;
+    expect(namedButton(dialog, 'Annuler la validation')).toBeUndefined();
+    const menu = namedButton(ui.root, 'Configurer le dépôt').parentElement!;
+    expect(find(menu, (element) => element.attributes['data-action-label'] === 'Annuler la validation')).toBeUndefined();
     await namedButton(dialog, 'Enregistrer la sélection').listeners.click!();
     const call = fetchMock.mock.calls.find(([input]) => String(input) === '/api/azure-devops/repositories/1/confirmation')!;
     expect(call[1]?.method).toBe('POST');
@@ -1611,6 +2090,7 @@ describe('navigation du tableau de bord', () => {
     expect(namedButton(ui.root, '✓ C’est le bon')).toBeUndefined();
     await namedButton(ui.root, 'Configurer le dépôt').listeners.click!();
     dialog = find(ui.root, (element) => element.tag === 'dialog' && element.open)!;
+    expect(namedButton(dialog, 'Annuler la validation')).toBeDefined();
     await namedButton(dialog, 'Aucun de ces dépôts').listeners.click!();
     expect(dialog.open).toBe(true);
     expect(find(dialog, (element) => element.textContent === 'Enregistrement indisponible')).toBeDefined();
@@ -1618,10 +2098,43 @@ describe('navigation du tableau de bord', () => {
     await namedButton(dialog, 'Aucun de ces dépôts').listeners.click!();
     expect(JSON.parse(String(fetchMock.mock.calls.at(-1)![1]?.body))).toEqual({ repositoryIds: [] });
     expect(find(ui.root, (element) => element.textContent === 'Aucun dépôt (validé par toi)')).toBeDefined();
-    await namedButton(ui.root, 'Annuler la validation').listeners.click!();
+    await namedButton(ui.root, 'Configurer le dépôt').listeners.click!();
+    dialog = find(ui.root, (element) => element.tag === 'dialog' && element.open)!;
+    await namedButton(dialog, 'Annuler la validation').listeners.click!();
+    expect(dialog.open).toBe(true);
+    expect(find(dialog, (element) => element.textContent === 'Réinitialisation indisponible')).toBeDefined();
+    expect(namedButton(dialog, 'Annuler la validation').disabled).toBe(false);
+    await namedButton(dialog, 'Annuler la validation').listeners.click!();
+    expect(dialog.open).toBe(false);
     const calls = fetchMock.mock.calls.filter(([input]) => String(input).endsWith('/confirmation'));
     expect(JSON.parse(String(calls.at(-1)![1]?.body))).toEqual({ repositoryIds: null });
     await vi.waitFor(() => expect(find(ui.root, (element) => element.textContent === 'Détecté automatiquement · Copilot')).toBeDefined());
+  });
+
+  it('annule une validation sans prétendre activer la détection désactivée', async () => {
+    const repository = { id: 'alpha', name: 'depot-fictif', url: 'https://fstq.visualstudio.com/Code/_git/alpha' };
+    const match = { repository, source: 'copilot', reason: 'Suggestion.' };
+    const association = (confirmed: boolean) => ({
+      status: 'completed', total: 1, processed: 1, copilotCalls: 1, cacheHits: 0,
+      warnings: [], azureConnectionRevision: null, autoRepositoryDetection: false,
+      items: { 1: { reason: '', confirmed, accepted: !confirmed, matches: [{ ...match, source: confirmed ? 'user' : 'copilot' }], suggestions: [match] } },
+    });
+    const fetchMock = vi.fn<typeof fetch>(async (input) => response(association(!String(input).endsWith('/confirmation'))));
+    const ui = app(fetchMock);
+    ui.state.azure = { ...dashboard, accountKey: 'synthetic', contextParents: [] };
+    ui.renderOverview({ focus: 'workitems', refresh: false });
+    await vi.waitFor(() => expect(find(ui.root, (element) => element.textContent === 'Validé par toi')).toBeDefined());
+    await namedButton(ui.root, 'Configurer le dépôt').listeners.click!();
+    const dialog = find(ui.root, (element) => element.tag === 'dialog' && element.open)!;
+    expect(find(dialog, (element) => element.textContent.includes('ne sera pas retenu tant que la détection est désactivée'))).toBeDefined();
+    await namedButton(dialog, 'Annuler la validation').listeners.click!();
+    expect(JSON.parse(String(fetchMock.mock.calls.at(-1)![1]?.body))).toEqual({ repositoryIds: null });
+    expect(dialog.open).toBe(false);
+    expect(find(ui.root, (element) => element.textContent === 'Détecté automatiquement · Copilot')).toBeUndefined();
+    expect(find(ui.root, (element) => element.textContent === 'Suggéré · Copilot')).toBeDefined();
+    await namedButton(ui.root, 'Configurer le dépôt').listeners.click!();
+    const next = find(ui.root, (element) => element.tag === 'dialog' && element.open)!;
+    expect(namedButton(next, 'Annuler la validation')).toBeUndefined();
   });
 
   it('permet de confirmer plusieurs dépôts depuis l’analyse et de modifier cette validation', async () => {
@@ -1667,7 +2180,9 @@ describe('navigation du tableau de bord', () => {
     const confirmation = fetchMock.mock.calls.find(([input]) => String(input).endsWith('/confirmation'))!;
     expect(JSON.parse(String(confirmation[1]?.body))).toEqual({ repositoryIds: ['alpha', 'beta'] });
     expect(find(panel, (element) => element.textContent === 'Dépôts validés par toi.')).toBeDefined();
-    await namedButton(panel, 'Annuler la validation').listeners.click!();
+    await namedButton(panel, 'Configurer le dépôt').listeners.click!();
+    const dialog = find(ui.root, (element) => element.tag === 'dialog' && element.open)!;
+    await namedButton(dialog, 'Annuler la validation').listeners.click!();
     expect(JSON.parse(String(fetchMock.mock.calls.at(-1)![1]?.body))).toEqual({ repositoryIds: null });
     expect(namedButton(panel, 'Confirmer la sélection')).toBeDefined();
   });
@@ -1842,6 +2357,28 @@ describe('navigation du tableau de bord', () => {
     await namedButton(ui.root, 'Refuser').listeners.click!();
     const call = fetchMock.mock.calls.find(([input]) => String(input).endsWith('/validation/permission'))!;
     expect(JSON.parse(String(call[1]?.body))).toEqual({ id: 'permission-1', allowed: false });
+  });
+
+  it('écarte une permission reçue après un changement de compte Azure DevOps', async () => {
+    const pending = deferred<Response>();
+    const fetchMock = vi.fn<typeof fetch>(async (input) => {
+      const path = String(input);
+      if (path.endsWith('/validation')) return pending.promise;
+      if (path.includes('/copilot/')) return response({ job: null });
+      return response({ sources: [], wikis: [], warnings: [] });
+    });
+    const ui = app(fetchMock);
+    ui.state.azureConnectionRevision = 'ancienne';
+    ui.state.azure = { ...dashboard, accountKey: 'compte-a' };
+    await ui.openAnalysis(1);
+    ui.state.azureConnectionRevision = 'nouvelle';
+    ui.state.azure = { ...dashboard, accountKey: 'compte-b' };
+    pending.resolve(response({ job: { status: 'running', output: '', html: '', log: [],
+      permission: { id: 'ancienne', details: 'Détails de l’ancien compte' } } }));
+    await vi.waitFor(() => expect(find(ui.root, (element) => element.textContent
+      === 'La connexion Azure DevOps a changé. Rouvre cette page pour reprendre le suivi.')).toBeDefined());
+    expect(find(ui.root, (element) => element.textContent === 'Détails de l’ancien compte')).toBeUndefined();
+    expect(fetchMock.mock.calls.some(([, options]) => options?.method === 'POST')).toBe(false);
   });
 
   it('propose une autorisation limitée au traitement uniquement pour une demande admissible', async () => {
@@ -2031,7 +2568,7 @@ describe('navigation du tableau de bord', () => {
     await vi.waitFor(() => expect(namedButton(ui.root, 'Relancer la préparation').disabled).toBe(false));
     expect(find(ui.root, (element) => element.textContent === 'Copilot n’est pas connecté.')).toBeDefined();
     expect(namedButton(ui.root, 'Configurer Copilot et le terminal')).toBeUndefined();
-    expect(find(ui.root, (element) => element.attributes['aria-label'] === 'Connexions et outils')).toBeDefined();
+    expect(find(ui.root, (element) => element.attributes['aria-label'] === 'Connexions')).toBeDefined();
   });
 
   it.each([
@@ -2411,6 +2948,105 @@ describe('navigation du tableau de bord', () => {
     expect(find(ui.root, (element) => element.className === 'pr-history')).toBeUndefined();
     ui.navigate('pullrequests');
     expect(fetchMock.mock.calls.filter(([input]) => String(input).endsWith('/history'))).toHaveLength(1);
+  });
+
+  it('navigue quatre semaines de création, fins de semaine incluses, sans mêler les PR actives', async () => {
+    const end = new Date(2027, 0, 3, 12);
+    const days = [new Date(2026, 11, 28), new Date(2026, 11, 27, 23), new Date(2026, 11, 20, 12), new Date(2026, 11, 7)];
+    const active = { id: 1, title: 'Active séparée', project: 'Projet', repository: 'Repo', url: 'https://example.com', commentCount: 0 };
+    let historyEnd = end;
+    const fetchMock = vi.fn<typeof fetch>(async (input) => String(input).endsWith('/history')
+      ? response({
+        azureConnectionRevision: 'a', startDate: new Date(2026, 11, historyEnd === end ? 7 : 14).toISOString(),
+        endDate: historyEnd.toISOString(), errors: [],
+        pullRequests: days.map((date, index) => ({
+          id: index + 10, title: `Semaine ${index + 1}`, status: 'completed', creationDate: date.toISOString(),
+          project: 'Projet', repository: 'Repo', url: 'https://example.com',
+        })),
+      }) : response({ ...dashboard, azureConnectionRevision: 'a', pullRequests: [active] }));
+    const ui = app(fetchMock);
+    ui.state.azureConnectionRevision = 'a';
+    ui.state.azure = { ...dashboard, pullRequests: [active] };
+    ui.navigate('pullrequests');
+    await ui.refreshPullRequestHistory();
+    const history = () => find(ui.root, (element) => element.className === 'pr-history')!;
+    const newer = () => namedButton(history(), 'Plus récent');
+    const older = () => namedButton(history(), 'Plus ancien');
+    expect(newer().disabled).toBe(true);
+    expect(find(ui.root, (element) => element.textContent === 'Active séparée')).toBeDefined();
+    const labels = ['Cette semaine', 'La semaine passée', 'Il y a deux semaines', 'Il y a trois semaines'];
+    const ranges = [
+      [new Date(2026, 11, 28), new Date(2027, 0, 3)],
+      [new Date(2026, 11, 21), new Date(2026, 11, 27)],
+      [new Date(2026, 11, 14), new Date(2026, 11, 20)],
+      [new Date(2026, 11, 7), new Date(2026, 11, 13)],
+    ];
+    const formatDate = (date: Date) => date.toLocaleDateString('fr-CA', { day: 'numeric', month: 'short', year: 'numeric' });
+    for (let week = 0; week < 4; week++) {
+      expect(find(history(), (element) => element.textContent === `Semaine ${week + 1}`)).toBeDefined();
+      const dates = find(history(), (element) => element.className === 'pr-history-dates')!;
+      expect(dates.attributes).toMatchObject({ role: 'status', 'aria-live': 'polite' });
+      expect(dates.children.map((child) => child.tag)).toEqual(['strong', '#text']);
+      expect(dates.children[0]?.children[0]?.textContent).toBe(labels[week]);
+      expect(dates.children[1]?.textContent).toBe(` · ${formatDate(ranges[week]![0]!)} au ${formatDate(ranges[week]![1]!)}`);
+      if (week < 3) older().listeners.click!();
+    }
+    expect(older().disabled).toBe(true);
+    expect(Element.activeElement).toBe(newer());
+    await ui.refreshPullRequestHistory(true);
+    expect(find(history(), (element) => element.textContent === 'Semaine 4')).toBeDefined();
+    newer().listeners.click!();
+    expect(find(history(), (element) => element.textContent === 'Semaine 3')).toBeDefined();
+    historyEnd = new Date(2027, 0, 4, 12);
+    await ui.refreshPullRequestHistory(true);
+    expect(newer().disabled).toBe(true);
+    expect(find(history(), (element) => element.textContent === 'Aucune PR terminée créée cette semaine dans les projets chargés.')).toBeDefined();
+    expect(find(ui.root, (element) => element.textContent === 'Active séparée')).toBeDefined();
+  });
+
+  it('réinitialise la semaine et l’historique lorsque le compte change', async () => {
+    let account = 'a';
+    const fetchMock = vi.fn<typeof fetch>(async (input) => String(input).endsWith('/history')
+      ? response({ azureConnectionRevision: 'revision', startDate: new Date(2026, 11, 7).toISOString(),
+        endDate: new Date(2027, 0, 3, 12).toISOString(), errors: [], pullRequests: [{
+          id: account === 'a' ? 1 : 2, title: `Historique ${account}`, status: 'completed',
+          creationDate: new Date(2026, 11, 28).toISOString(), project: 'Projet', repository: 'Repo', url: 'https://example.com',
+        }] })
+      : response({ ...dashboard, workItems: [], accountKey: account, azureConnectionRevision: 'revision' }));
+    const ui = app(fetchMock);
+    ui.navigate('pullrequests');
+    await ui.refreshAzure();
+    await ui.refreshPullRequestHistory();
+    namedButton(ui.root, 'Plus ancien').listeners.click!();
+    expect(find(ui.root, (element) => element.className === 'pr-history-dates')?.children[0]?.children[0]?.textContent).toBe('La semaine passée');
+    account = 'b';
+    await ui.refreshAzure();
+    await ui.refreshPullRequestHistory();
+    expect(find(ui.root, (element) => element.className === 'pr-history-dates')?.children[0]?.children[0]?.textContent).toBe('Cette semaine');
+    expect(find(ui.root, (element) => element.textContent === 'Historique b')).toBeDefined();
+    expect(find(ui.root, (element) => element.textContent === 'Historique a')).toBeUndefined();
+  });
+
+  it('classe les bornes hebdomadaires autour du changement d’heure sans perdre le dimanche', async () => {
+    const monday = new Date(2026, 2, 9);
+    const dates = [monday, new Date(monday.getTime() - 1), new Date(2026, 2, 15, 11)];
+    const fetchMock = vi.fn<typeof fetch>(async (input) => String(input).endsWith('/history')
+      ? response({ azureConnectionRevision: 'a', startDate: new Date(2026, 1, 16).toISOString(),
+        endDate: new Date(2026, 2, 15, 12).toISOString(), errors: [],
+        pullRequests: dates.map((date, index) => ({ id: index + 1, title: `Borne ${index + 1}`, status: 'completed',
+          creationDate: date.toISOString(), project: 'Projet', repository: 'Repo', url: 'https://example.com' })) })
+      : response({ ...dashboard, workItems: [], azureConnectionRevision: 'a' }));
+    const ui = app(fetchMock);
+    ui.state.azureConnectionRevision = 'a';
+    ui.state.azure = { ...dashboard, workItems: [] };
+    ui.navigate('pullrequests');
+    await ui.refreshPullRequestHistory();
+    expect(find(ui.root, (element) => element.textContent === 'Borne 1')).toBeDefined();
+    expect(find(ui.root, (element) => element.textContent === 'Borne 3')).toBeDefined();
+    expect(find(ui.root, (element) => element.textContent === 'Borne 2')).toBeUndefined();
+    namedButton(ui.root, 'Plus ancien').listeners.click!();
+    expect(find(ui.root, (element) => element.textContent === 'Borne 2')).toBeDefined();
+    expect(find(ui.root, (element) => element.textContent === 'Borne 1')).toBeUndefined();
   });
 
   it('signale un échec d’historique sans boucle de requêtes et permet de réessayer avec Actualiser', async () => {
@@ -3349,7 +3985,7 @@ describe('navigation du tableau de bord', () => {
     expect(find(ui.root, (element) => element.className === 'startup-screen')).toBeUndefined();
     expect(fetchMock.mock.calls.filter(([input]) => String(input).endsWith('/api/azure-devops'))).toHaveLength(0);
     find(ui.root, (element) => element.tag === 'button'
-      && element.children.some((child) => child.textContent === 'Ouvrir Connexions et outils'))!.listeners.click!();
+      && element.children.some((child) => child.textContent === 'Ouvrir Connexions'))!.listeners.click!();
     expect(ui.state.activeNav).toBe('connexions');
   });
 
@@ -3379,10 +4015,11 @@ describe('navigation du tableau de bord', () => {
     const ui = app(fetchMock, undefined, undefined, {
       setTimeout: (callback, delay) => { if (delay === 1500) polls.push(callback); return delay; },
     });
+    Object.assign(ui.state, { azureDevOpsConnected: true, azureConnectionRevision: 'a' });
     ui.navigate('statistics');
     await vi.waitFor(() => expect(find(ui.root, (element) => element.textContent === 'Projet Test : 120 éléments')).toBeDefined());
     expect(find(ui.root, (element) => element.textContent === 'Première analyse de ton historique')).toBeDefined();
-    expect(JSON.parse(String(fetchMock.mock.calls[0]![1]?.body))).toEqual({ refresh: false });
+    expect(JSON.parse(String(fetchMock.mock.calls.find(([, init]) => init?.method === 'POST')![1]?.body))).toEqual({ refresh: false });
     polls.shift()!();
     await vi.waitFor(() => expect(find(ui.root, (element) => element.textContent === 'Dompteur de Logic Apps')).toBeDefined());
     expect(find(ui.root, (element) => element.textContent === 'Chevalier')).toBeDefined();
@@ -3397,11 +4034,12 @@ describe('navigation du tableau de bord', () => {
     const fetchMock = vi.fn<typeof fetch>(() => Promise.resolve(response(
       { error: 'Connecte Azure DevOps dans Connexions et outils.', code: 'not-connected' }, 409)));
     const ui = app(fetchMock);
+    Object.assign(ui.state, { azureDevOpsConnected: true, azureConnectionRevision: 'a' });
     ui.openStatistics();
     await vi.waitFor(() => expect(find(ui.root, (element) => element.textContent === 'Bienvenue, Slayer')).toBeDefined());
     expect(find(ui.root, (element) => element.tag === 'button' && element.children.some((child) => child.textContent === 'Actualiser'))?.disabled).toBe(true);
     ui.openStatistics();
-    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 
   it('conserve le cache affiché et signale une erreur d’actualisation', async () => {
@@ -3774,6 +4412,251 @@ describe('navigation du tableau de bord', () => {
 });
 
 describe('fonctionnalités et investigations automatiques', () => {
+  const feature = { id: 'autoInvestigation', name: 'Investigation automatique', description: 'Analyse des bugs', enabled: false };
+  const featureStatus = (root: Element) => find(find(root, (element) => element.className === 'card features-card')!, (element) => element.attributes.role === 'status')!;
+  const navButton = (root: Element, label: string) => find(root, (element) => element.tag === 'button' && element.attributes['aria-label'] === label)!;
+
+  it('demande explicitement la cible, permet annulation, erreur et reprise sans double sauvegarde', async () => {
+    const auto = { id: 'autoRecentDeployment', name: 'Vérification automatique des MR récentes', description: 'PR récentes', enabled: false };
+    const pending = deferred<Response>();
+    let saves = 0;
+    const fetchMock = vi.fn<typeof fetch>(async (_input, options) => {
+      if (options?.method === 'PUT') {
+        saves++;
+        if (saves === 1) return pending.promise;
+        return response({ azureConnectionRevision: 'rev', autoDeploymentEnvironment: 'TI MIG', features: [{ ...auto, enabled: true }] });
+      }
+      return response({ azureConnectionRevision: 'rev', autoDeploymentEnvironment: null, features: [auto] });
+    });
+    const ui = app(fetchMock);
+    ui.state.azureConnectionRevision = 'rev';
+    ui.state.azure = { ...dashboard, accountKey: 'compte-a' };
+    ui.navigate('features');
+    await vi.waitFor(() => expect(find(ui.root, (el) => el.attributes.role === 'switch')).toBeDefined());
+    const control = find(ui.root, (el) => el.attributes.role === 'switch')!;
+    control.checked = true; control.listeners.change!();
+    let dialog = find(ui.root, (el) => el.tag === 'dialog' && el.open)!;
+    expect(control.checked).toBe(false);
+    expect(find(dialog, (el) => el.tag === 'select')!.value).toBe('');
+    namedButton(dialog, 'Annuler').listeners.click!();
+    expect(control.checked).toBe(false);
+    control.checked = true; control.listeners.change!();
+    dialog = find(ui.root, (el) => el.tag === 'dialog' && el.open)!;
+    const form = find(dialog, (el) => el.tag === 'form')!;
+    await form.listeners.submit!();
+    expect(saves).toBe(0);
+    expect(find(dialog, (el) => el.textContent.includes('Choisis un environnement'))).toBeDefined();
+    find(dialog, (el) => el.tag === 'select')!.value = 'TI MIG';
+    const saving = form.listeners.submit!();
+    await form.listeners.submit!();
+    expect(saves).toBe(1);
+    expect(namedButton(dialog, 'Annuler').disabled).toBe(true);
+    pending.resolve(response({ error: 'Refus temporaire' }, 503));
+    await saving;
+    expect(find(dialog, (el) => el.textContent.includes('Refus temporaire'))).toBeDefined();
+    await form.listeners.submit!();
+    expect(JSON.parse(String(fetchMock.mock.calls.at(-1)?.[1]?.body))).toEqual({
+      autoRecentDeployment: true, autoDeploymentEnvironment: 'TI MIG', azureConnectionRevision: 'rev',
+    });
+    expect(find(ui.root, (el) => el.attributes.role === 'switch')!.checked).toBe(true);
+    expect(find(ui.root, (el) => el.children.some((c) => c.textContent === 'Environnement choisi : TI MIG'))).toBeDefined();
+    namedButton(ui.root, 'Modifier l’environnement').listeners.click!();
+    dialog = find(ui.root, (el) => el.tag === 'dialog' && el.open)!;
+    expect(find(dialog, (el) => el.tag === 'select')!.value).toBe('TI MIG');
+    ui.state.azureConnectionRevision = 'autre';
+    await find(dialog, (el) => el.tag === 'form')!.listeners.submit!();
+    expect(saves).toBe(2);
+    expect(find(dialog, (el) => el.textContent.includes('connexion Azure DevOps a changé'))).toBeDefined();
+  });
+
+  it('affiche les états automatiques courants, priorise les résultats et arrête le polling hors vue', async () => {
+    const now = new Date();
+    const old = new Date(now); old.setDate(old.getDate() - 7);
+    const make = (id: number, date: Date) => ({ id, title: `PR ${id}`, status: 'completed', creationDate: date.toISOString(), project: 'Projet', repository: 'Repo', url: 'https://example.com' });
+    let calls = 0;
+    let poll: (() => void) | undefined;
+    const fetchMock = vi.fn<typeof fetch>(async (input) => {
+      if (String(input).endsWith('/history')) return response({ azureConnectionRevision: 'rev', startDate: old.toISOString(), endDate: now.toISOString(), errors: [], pullRequests: [make(1, now), make(2, now), make(3, now), make(4, old)] });
+      if (String(input).includes('/copilot/deployments?')) {
+        calls++;
+        const ids = new URL(String(input), 'http://localhost').searchParams.get('ids')!.split(',');
+        return response({ azureConnectionRevision: 'rev', autoDeploymentEnabled: true,
+          deployments: Object.fromEntries(ids.map((id) => [id, id === '3' ? { status: 'completed', verdict: 'deployed' } : null])),
+          autoDeployments: Object.fromEntries(ids.map((id) => [id, { state: id === '2' ? 'blocked' : 'queued', reason: 'Raison locale', updatedAt: now.toISOString() }])),
+        });
+      }
+      return response({});
+    });
+    const ui = app(fetchMock, undefined, undefined, { setTimeout: (callback, delay) => { if (delay === 5000) poll = callback; return delay; } });
+    ui.state.azureConnectionRevision = 'rev';
+    ui.state.azure = { ...dashboard, workItems: [], accountKey: 'compte-a' };
+    ui.renderOverview({ focus: 'pullrequests', refresh: false });
+    await ui.refreshPullRequestHistory();
+    await vi.waitFor(() => expect(find(ui.root, (el) => el.textContent === 'Configuration requise')).toBeDefined());
+    expect(find(ui.root, (el) => el.textContent === 'En attente')?.attributes.title).toBe('Raison locale');
+    expect(find(ui.root, (el) => el.textContent === 'Déployé')).toBeDefined();
+    expect(poll).toBeDefined();
+    const before = calls;
+    poll!();
+    await vi.waitFor(() => expect(calls).toBe(before + 1));
+    namedButton(ui.root, 'Plus ancien').listeners.click!();
+    await vi.waitFor(() => expect(find(ui.root, (el) => el.textContent === 'À vérifier')).toBeDefined());
+    expect(fetchMock.mock.calls.some(([input]) => String(input).includes('ids=4'))).toBe(true);
+    ui.navigate('help');
+    const stopped = calls;
+    poll?.();
+    await Promise.resolve();
+    expect(calls).toBe(stopped);
+  });
+
+  it('désactive sans cible et ignore une sauvegarde revenue après changement de compte', async () => {
+    const auto = { id: 'autoRecentDeployment', name: 'Vérification automatique des MR récentes', description: 'PR récentes', enabled: true };
+    const pending = deferred<Response>();
+    let active = true;
+    const fetchMock = vi.fn<typeof fetch>(async (_input, options) => {
+      if (options?.method === 'PUT') {
+        const body = JSON.parse(String(options.body));
+        if (body.autoRecentDeployment) return pending.promise;
+        active = false;
+      }
+      return response({ azureConnectionRevision: 'rev', autoDeploymentEnvironment: 'TI', features: [{ ...auto, enabled: active }] });
+    });
+    const ui = app(fetchMock);
+    ui.state.azure = { ...dashboard, accountKey: 'a' };
+    ui.state.azureConnectionRevision = 'rev';
+    ui.navigate('features');
+    await vi.waitFor(() => expect(find(ui.root, (el) => el.attributes.role === 'switch')).toBeDefined());
+    const control = find(ui.root, (el) => el.attributes.role === 'switch')!;
+    control.checked = false;
+    await control.listeners.change!();
+    expect(JSON.parse(String(fetchMock.mock.calls.at(-1)?.[1]?.body))).toEqual({ autoRecentDeployment: false });
+    const disabled = find(ui.root, (el) => el.attributes.role === 'switch')!;
+    disabled.checked = true; disabled.listeners.change!();
+    const dialog = find(ui.root, (el) => el.tag === 'dialog' && el.open)!;
+    expect(find(dialog, (el) => el.tag === 'select')!.value).toBe('TI');
+    const saving = find(dialog, (el) => el.tag === 'form')!.listeners.submit!();
+    ui.state.azureConnectionRevision = 'autre';
+    pending.resolve(response({ azureConnectionRevision: 'rev', autoDeploymentEnvironment: 'TI', features: [auto] }));
+    await saving;
+    expect(find(dialog, (el) => el.textContent.includes('connexion Azure DevOps a changé'))).toBeDefined();
+    expect(disabled.checked).toBe(false);
+  });
+
+  it('affiche une erreur automatique dans l’historique sans masquer un verdict existant', async () => {
+    const now = new Date();
+    const ui = app(async (input) => {
+      if (String(input).endsWith('/history')) return response({ azureConnectionRevision: 'rev', startDate: now.toISOString(), endDate: now.toISOString(), errors: [],
+        pullRequests: [1, 2].map((id) => ({ id, title: 'PR', status: 'completed', creationDate: now.toISOString(), project: 'Projet', repository: 'Repo', url: 'https://example.com' })) });
+      if (String(input).includes('/copilot/deployments?')) return response({ azureConnectionRevision: 'rev', autoDeploymentEnabled: true,
+        autoDeploymentError: 'Service local indisponible', autoDeployments: {}, deployments: { 1: null, 2: { status: 'completed', verdict: 'deployed' } } });
+      return response({});
+    });
+    ui.state.azureConnectionRevision = 'rev';
+    ui.state.azure = { ...dashboard, workItems: [], accountKey: 'a' };
+    ui.renderOverview({ focus: 'pullrequests', refresh: false });
+    await ui.refreshPullRequestHistory();
+    await vi.waitFor(() => expect(find(ui.root, (el) => el.textContent.includes('Service local indisponible'))).toBeDefined());
+    expect(find(ui.root, (el) => el.textContent === 'Statut indisponible')).toBeDefined();
+    expect(find(ui.root, (el) => el.textContent === 'Déployé')).toBeDefined();
+  });
+
+  it('reconnecte un vrai traitement automatique et laisse la permission à la personne', async () => {
+    const now = new Date();
+    const job = { id: 'local', status: 'running', environment: 'TI', output: '', html: '', log: [],
+      permission: { id: 'permission-locale', details: 'Lecture locale' } };
+    const fetchMock = vi.fn<typeof fetch>(async (input) => {
+      if (String(input).endsWith('/history')) return response({ azureConnectionRevision: 'rev', startDate: now.toISOString(), endDate: now.toISOString(), errors: [],
+        pullRequests: [{ id: 9, title: 'PR', status: 'completed', creationDate: now.toISOString(), project: 'Projet', repository: 'Repo', url: 'https://example.com' }] });
+      if (String(input).includes('/copilot/deployments?')) return response({ azureConnectionRevision: 'rev', autoDeploymentEnabled: true, autoDeployments: {}, deployments: { 9: job } });
+      if (String(input).includes('/copilot/pullrequests/9/deploiement')) return response({ job });
+      return response({});
+    });
+    const ui = app(fetchMock);
+    ui.state.azureConnectionRevision = 'rev';
+    ui.state.azure = { ...dashboard, workItems: [], accountKey: 'a' };
+    ui.renderOverview({ focus: 'pullrequests', refresh: false });
+    await ui.refreshPullRequestHistory();
+    await vi.waitFor(() => expect(find(ui.root, (el) => el.textContent === 'Copilot attend ton autorisation.')).toBeDefined());
+    expect(namedButton(ui.root, 'Autoriser une fois')).toBeDefined();
+    expect(fetchMock.mock.calls.some(([, options]) => options?.method === 'POST')).toBe(false);
+  });
+
+  it('ouvre Feature flags dans Compte sans attendre les connexions ni charger leurs diagnostics', async () => {
+    const pending = deferred<Response>();
+    let featureLoads = 0;
+    const fetchMock = vi.fn<typeof fetch>(async (input) => input === '/api/features'
+      ? ++featureLoads === 1 ? pending.promise : response({ features: [feature] })
+      : response({}));
+    const ui = app(fetchMock);
+    ui.state.azureDevOpsConnected = false;
+    ui.navigate('features');
+    expect(ui.state.activeNav).toBe('features');
+    const nav = find(ui.root, (element) => element.className === 'rail')!;
+    const entry = find(nav, (element) => element.attributes['aria-label'] === 'Feature flags')!;
+    expect(entry.attributes['aria-current']).toBe('page');
+    expect(nav.children[nav.children.indexOf(entry) - 2]?.children[0]?.textContent).toBe('Compte');
+    expect(find(ui.root, (element) => element.tag === 'h1' && element.children[0]?.textContent === 'Feature flags')).toBeDefined();
+    expect(featureStatus(ui.root).textContent).toBe('Chargement des fonctionnalités…');
+    expect(fetchMock.mock.calls.map(([input]) => input)).toEqual(['/api/features']);
+    pending.resolve(response({ features: [feature] }));
+    await vi.waitFor(() => expect(find(ui.root, (element) => element.attributes.role === 'switch')).toBeDefined());
+    await navButton(ui.root, 'Connexions').listeners.click!();
+    expect(find(ui.root, (element) => element.className === 'card features-card')).toBeUndefined();
+    expect(fetchMock.mock.calls.filter(([input]) => input === '/api/features')).toHaveLength(1);
+    navButton(ui.root, 'Feature flags').listeners.click!();
+    await vi.waitFor(() => expect(find(ui.root, (element) => element.attributes.role === 'switch')).toBeDefined());
+    expect(ui.state.activeNav).toBe('features');
+    expect(fetchMock.mock.calls.filter(([input]) => input === '/api/features')).toHaveLength(2);
+  });
+
+  it.each([403, 500])('conserve la valeur et le focus après un refus de sauvegarde HTTP %s, puis permet de réessayer', async (status) => {
+    const pending = deferred<Response>();
+    let failed = false;
+    const fetchMock = vi.fn<typeof fetch>(async (_input, options) => {
+      if (options?.method === 'PUT') {
+        if (!failed) { failed = true; return pending.promise; }
+        return response({ features: [{ ...feature, enabled: true }, { ...feature, id: 'other', name: 'Autre fonctionnalité' }] });
+      }
+      return response({ features: [feature, { ...feature, id: 'other', name: 'Autre fonctionnalité' }] });
+    });
+    const ui = app(fetchMock);
+    ui.navigate('features');
+    await vi.waitFor(() => expect(find(ui.root, (element) => element.attributes.role === 'switch')).toBeDefined());
+    const control = find(ui.root, (element) => element.attributes['aria-label'] === feature.name)!;
+    control.focus();
+    control.checked = true;
+    const saving = control.listeners.change!();
+    expect(control.disabled).toBe(true);
+    expect(find(ui.root, (element) => element.attributes['aria-label'] === 'Autre fonctionnalité')?.disabled).toBe(true);
+    expect(featureStatus(ui.root).textContent).toBe('Enregistrement…');
+    pending.resolve(response({ error: 'Modification refusée' }, status));
+    await saving;
+    expect(control.checked).toBe(false);
+    expect(control.disabled).toBe(false);
+    expect(Element.activeElement).toBe(control);
+    expect(featureStatus(ui.root).textContent).toContain('Modification refusée');
+    control.checked = true;
+    await control.listeners.change!();
+    const saved = find(ui.root, (element) => element.attributes['aria-label'] === feature.name)!;
+    expect(saved.checked).toBe(true);
+    expect(saved.disabled).toBe(false);
+    expect(Element.activeElement).toBe(saved);
+  });
+
+  it('annonce les erreurs de chargement, offre Réessayer et conserve l’état vide', async () => {
+    let calls = 0;
+    const fetchMock = vi.fn<typeof fetch>(async () => ++calls === 1
+      ? response({ error: 'Service indisponible' }, 503)
+      : response({ features: [] }));
+    const ui = app(fetchMock);
+    ui.navigate('features');
+    await vi.waitFor(() => expect(namedButton(ui.root, 'Réessayer').hidden).toBe(false));
+    expect(featureStatus(ui.root).textContent).toContain('Fonctionnalités indisponibles');
+    await namedButton(ui.root, 'Réessayer').listeners.click!();
+    await vi.waitFor(() => expect(featureStatus(ui.root).textContent).toBe('Aucune fonctionnalité disponible.'));
+    expect(namedButton(ui.root, 'Réessayer').hidden).toBe(true);
+  });
+
   it('recharge la politique des dépôts après désactivation sans réutiliser le suivi de recherche précédent', async () => {
     let enabled = true;
     const repository = { id: 'alpha', name: 'depot-fictif', url: 'https://fstq.visualstudio.com/Code/_git/alpha' };
@@ -3793,25 +4676,29 @@ describe('fonctionnalités et investigations automatiques', () => {
     ui.state.azure = { ...dashboard, accountKey: 'synthetic', contextParents: [] };
     ui.renderOverview({ focus: 'workitems', refresh: false });
     await vi.waitFor(() => expect(find(ui.root, (element) => element.textContent === 'Détecté automatiquement · Copilot')).toBeDefined());
-    void ui.renderConnections();
+    ui.navigate('features');
     await vi.waitFor(() => expect(find(ui.root, (element) => element.attributes.role === 'switch')).toBeDefined());
     const control = find(ui.root, (element) => element.attributes.role === 'switch')!;
     control.checked = false;
     await control.listeners.change!();
     ui.renderOverview({ focus: 'workitems', refresh: false });
     await vi.waitFor(() => expect(find(ui.root, (element) => element.textContent.includes('Détection automatique désactivée. Tes validations'))).toBeDefined());
+    expect(find(ui.root, (element) => element.textContent.includes('Active-la dans Compte → Feature flags.'))).toBeDefined();
     expect(fetchMock.mock.calls.filter(([input]) => String(input) === '/api/azure-devops/repositories')).toHaveLength(2);
     expect(find(ui.root, (element) => element.textContent === 'Détecté automatiquement · Copilot')).toBeUndefined();
   });
 
   it('liste les fonctionnalités et enregistre le changement par PUT', async () => {
-    const feature = { id: 'autoInvestigation', name: 'Investigation automatique', description: 'Analyse des bugs', enabled: false };
+    let enabled = false;
     const fetchMock = vi.fn<typeof fetch>(async (input, options) => {
-      if (String(input) === '/api/features') return response({ features: [{ ...feature, enabled: options?.method === 'PUT' }] });
+      if (String(input) === '/api/features') {
+        if (options?.method === 'PUT') enabled = JSON.parse(String(options.body)).autoInvestigation;
+        return response({ features: [{ ...feature, enabled }] });
+      }
       return response({});
     });
     const ui = app(fetchMock);
-    void ui.renderConnections();
+    ui.navigate('features');
     await vi.waitFor(() => expect(find(ui.root, (element) => element.attributes.role === 'switch')).toBeDefined());
     const control = find(ui.root, (element) => element.attributes.role === 'switch')!;
     expect(control.checked).toBe(false);
@@ -3819,6 +4706,15 @@ describe('fonctionnalités et investigations automatiques', () => {
     await control.listeners.change!();
     expect(fetchMock).toHaveBeenCalledWith('/api/features', expect.objectContaining({ method: 'PUT', body: JSON.stringify({ autoInvestigation: true }) }));
     expect(find(ui.root, (element) => element.attributes.role === 'switch')?.checked).toBe(true);
+    await ui.renderConnections();
+    expect(find(ui.root, (element) => element.attributes.role === 'switch')).toBeUndefined();
+    navButton(ui.root, 'Feature flags').listeners.click!();
+    await vi.waitFor(() => expect(find(ui.root, (element) => element.attributes.role === 'switch')?.checked).toBe(true));
+    const restored = find(ui.root, (element) => element.attributes.role === 'switch')!;
+    restored.checked = false;
+    await restored.listeners.change!();
+    expect(fetchMock).toHaveBeenLastCalledWith('/api/features', expect.objectContaining({ method: 'PUT', body: JSON.stringify({ autoInvestigation: false }) }));
+    expect(find(ui.root, (element) => element.attributes.role === 'switch')?.checked).toBe(false);
   });
 
   it('affiche les statuts des bugs dans une colonne et programme le suivi', async () => {
@@ -3995,7 +4891,220 @@ describe('statistiques interactives', () => {
   });
   const dot = (ui: ReturnType<typeof app>) => find(ui.root, (el) => el.className === 'help-nav-dot stats-nav-dot');
 
-  it('initialise silencieusement les paliers au démarrage connecté avec GET seulement', async () => {
+  it.each(['état', 'connexion'])('prépare hors Stats dès que le contexte est connu (%s en premier), sans attendre les tâches ni l’animation', async (first) => {
+    const state = deferred<Response>();
+    const connection = deferred<Response>();
+    const azure = deferred<Response>();
+    const sync = deferred<Response>();
+    const base = requests();
+    const fetchMock = vi.fn<typeof fetch>((input, init) => {
+      const path = String(input);
+      if (path.endsWith('/api/state')) return state.promise;
+      if (path.endsWith('/api/connections/azure-devops')) return connection.promise;
+      if (path.endsWith('/api/azure-devops')) return azure.promise;
+      if (path.endsWith('/api/statistics') && init?.method === 'POST') return sync.promise;
+      return base(input, init);
+    });
+    const timers = new Map<number, () => void>();
+    const ui = app(fetchMock, undefined, undefined, { setTimeout: (callback, delay) => { timers.set(delay, callback); return delay; } });
+    const initialization = ui.init();
+    const resolveState = () => state.resolve(response({ repoContext: null, instanceId: 'local', azureConnectionRevision: 'a' }));
+    const resolveConnection = () => connection.resolve(response({ method: 'pat', connected: true }));
+    (first === 'état' ? resolveState : resolveConnection)();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const posts = () => fetchMock.mock.calls.filter(([input, init]) => String(input).endsWith('/api/statistics') && init?.method === 'POST');
+    expect(posts()).toHaveLength(0);
+    (first === 'état' ? resolveConnection : resolveState)();
+    await initialization;
+    await vi.waitFor(() => expect(posts()).toHaveLength(1));
+    expect(ui.state.activeNav).toBe('overview');
+    expect(find(ui.root, (el) => el.className === 'startup-screen')).toBeDefined();
+    azure.resolve(response({ ...dashboard, accountKey: 'compte-a', azureConnectionRevision: 'a' }));
+    await ui.refreshAzure();
+    timers.get(2500)!();
+    expect(find(ui.root, (el) => el.className === 'startup-screen')).toBeUndefined();
+    expect(find(ui.root, (el) => el.className === 'stats-page')).toBeUndefined();
+    expect(posts()).toHaveLength(1);
+    sync.resolve(response(cached()));
+  });
+
+  it('partage le préchargement avec les clics Stats et affiche le cache pendant le POST', async () => {
+    const sync = deferred<Response>();
+    const base = requests();
+    const fetchMock = vi.fn<typeof fetch>((input, init) => String(input).endsWith('/api/statistics') && init?.method === 'POST'
+      ? sync.promise : base(input, init));
+    const ui = app(fetchMock);
+    await ui.init();
+    ui.navigate('statistics');
+    ui.openStatistics();
+    ui.windowListeners.get('focus')?.forEach((callback) => callback(undefined as never));
+    ui.documentListeners.get('visibilitychange')!(undefined as never);
+    await vi.waitFor(() => expect(find(ui.root, (el) => el.textContent === 'Dompteur de Logic Apps')).toBeDefined());
+    expect(find(ui.root, (el) => el.className === 'refresh-button')?.attributes['aria-busy']).toBe('true');
+    expect(fetchMock.mock.calls.filter(([input, init]) => String(input).endsWith('/api/statistics') && init?.method === 'POST')).toHaveLength(1);
+    sync.resolve(response(cached()));
+    await vi.waitFor(() => expect(find(ui.root, (el) => el.className === 'refresh-button')?.attributes['aria-busy']).toBe('false'));
+  });
+
+  it('arrête le polling après un cache frais et le suspend quand le document est masqué', async () => {
+    let hidden = true;
+    let data: object = { status: 'running', statistics: null };
+    const base = requests();
+    const fetchMock = vi.fn<typeof fetch>((input, init) => String(input).endsWith('/api/statistics')
+      ? Promise.resolve(response(data)) : base(input, init));
+    const timers = new Map<number, () => void>();
+    const storage = new Map([['nexus-fondftq:statistics-seen:compte-a', JSON.stringify({ 'logic-app': 1, reviews: 0 })]]);
+    const ui = app(fetchMock, undefined, storage, {
+      visibilityState: () => hidden ? 'hidden' : 'visible',
+      setTimeout: (callback, delay) => { timers.set(delay, callback); return delay; },
+      clearTimeout: (id) => { timers.delete(id); },
+    });
+    await ui.init();
+    await vi.waitFor(() => expect(timers.has(1500)).toBe(true));
+    const calls = fetchMock.mock.calls.length;
+    timers.get(1500)!();
+    expect(fetchMock.mock.calls).toHaveLength(calls);
+    hidden = false;
+    data = cached(2);
+    timers.get(1500)!();
+    await vi.waitFor(() => expect(timers.has(1500)).toBe(false));
+    expect(timers.has(5000)).toBe(false);
+    expect(ui.state.activeNav).not.toBe('statistics');
+    expect(dot(ui)?.hidden).toBe(false);
+    expect(JSON.parse(storage.get('nexus-fondftq:statistics-seen:compte-a')!)['logic-app']).toBe(1);
+    ui.openStatistics();
+    expect(find(ui.root, (el) => el.className === 'refresh-button')?.attributes['aria-busy']).toBe('false');
+    expect(fetchMock.mock.calls.filter(([input, init]) => String(input).endsWith('/api/statistics') && init?.method === 'POST')).toHaveLength(1);
+  });
+
+  it.each(['POST', 'collecte', 'polling'])('signale un échec %s hors Stats sans relancer en boucle et permet Actualiser', async (failure) => {
+    let attempts = 0;
+    const base = requests();
+    const timers = new Map<number, () => void>();
+    const fetchMock = vi.fn<typeof fetch>((input, init) => {
+      if (!String(input).endsWith('/api/statistics')) return base(input, init);
+      if (init?.method === 'POST') {
+        attempts++;
+        if (attempts > 1) return Promise.resolve(response(cached()));
+        if (failure === 'POST') return Promise.resolve(response({ error: 'Lecture refusée' }, 503));
+        return Promise.resolve(response({ status: 'running', statistics: null }));
+      }
+      if (attempts && failure === 'polling') return Promise.resolve(response({ error: 'Lecture refusée' }, 503));
+      if (attempts) return Promise.resolve(response({ status: 'failed', statistics: null, error: 'Lecture refusée' }));
+      return Promise.resolve(response({ status: 'idle', statistics: null }));
+    });
+    const ui = app(fetchMock, undefined, undefined, {
+      setTimeout: (callback, delay) => { timers.set(delay, callback); return delay; },
+      clearTimeout: (id) => { timers.delete(id); },
+    });
+    await ui.init();
+    if (failure !== 'POST') {
+      await vi.waitFor(() => expect(timers.has(1500)).toBe(true));
+      timers.get(1500)!();
+    }
+    await vi.waitFor(() => expect(find(ui.root, (el) => el.className === 'toast-text'
+      && !!find(el, (text) => text.textContent.includes('Lecture refusée')))).toBeDefined());
+    expect(ui.state.activeNav).not.toBe('statistics');
+    expect(timers.has(1500)).toBe(false);
+    ui.openStatistics();
+    ui.openStatistics();
+    expect(attempts).toBe(1);
+    expect(find(ui.root, (el) => el.attributes.role === 'alert' && el.className === 'error'
+      && !!find(el, (text) => text.textContent.includes('Lecture refusée')))).toBeDefined();
+    const refresh = find(ui.root, (el) => el.className === 'refresh-button')!;
+    expect(refresh.disabled).toBe(false);
+    await refresh.listeners.click!();
+    expect(attempts).toBe(2);
+    const posts = fetchMock.mock.calls.filter(([input, init]) => String(input).endsWith('/api/statistics') && init?.method === 'POST');
+    expect(posts.map(([, init]) => JSON.parse(String(init?.body)))).toEqual([{ refresh: false }, { refresh: true }]);
+    expect(find(ui.root, (el) => el.textContent === 'Dompteur de Logic Apps')).toBeDefined();
+  });
+
+  it.each(['compte', 'révision'])('ignore les GET/POST anciens lors d’un changement de %s et prépare le nouveau contexte', async (change) => {
+    const oldGet = deferred<Response>();
+    const oldPost = deferred<Response>();
+    let revision = 'a';
+    const account = () => change === 'compte' && revision === 'b' ? 'compte-b' : 'compte-a';
+    const base = requests();
+    const fetchMock = vi.fn<typeof fetch>((input, init) => {
+      const path = String(input);
+      if (path.endsWith('/api/connections/azure-devops') && init?.method === 'POST') {
+        revision = 'b';
+        return Promise.resolve(response({ connected: true, method: 'cli', azureConnectionRevision: revision }));
+      }
+      if (path.endsWith('/api/azure-devops')) return Promise.resolve(response({ ...dashboard, accountKey: account(), azureConnectionRevision: revision }));
+      if (path.endsWith('/api/statistics')) {
+        if (revision === 'a') return init?.method === 'POST' ? oldPost.promise : oldGet.promise;
+        return Promise.resolve(response(cached(2, account())));
+      }
+      return base(input, init);
+    });
+    const storage = new Map<string, string>();
+    const ui = app(fetchMock, undefined, storage);
+    await ui.init();
+    await vi.waitFor(() => expect(fetchMock.mock.calls.filter(([input]) => String(input).endsWith('/api/statistics'))).toHaveLength(2));
+    await ui.renderConnections();
+    await namedButton(ui.root, 'Utiliser Azure CLI').listeners.click!();
+    await vi.waitFor(() => expect(storage.has('nexus-fondftq:statistics-seen:' + account())).toBe(true));
+    oldPost.resolve(response(cached(1)));
+    oldGet.resolve(response(cached(1)));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    ui.openStatistics();
+    expect(find(ui.root, (el) => el.textContent === '10 missions')).toBeDefined();
+    expect(dot(ui)?.hidden).toBe(true);
+    if (change === 'compte') expect(storage.has('nexus-fondftq:statistics-seen:compte-a')).toBe(false);
+    expect(fetchMock.mock.calls.filter(([input, init]) => String(input).endsWith('/api/statistics') && init?.method === 'POST')).toHaveLength(2);
+  });
+
+  it('ne prépare rien sans connexion, puis prépare à la reconnexion sans rechargement', async () => {
+    const base = requests(cached(), false);
+    const fetchMock = vi.fn<typeof fetch>((input, init) => String(input).endsWith('/api/connections/azure-devops') && init?.method === 'POST'
+      ? Promise.resolve(response({ connected: true, method: 'cli', azureConnectionRevision: 'a' })) : base(input, init));
+    const ui = app(fetchMock);
+    await ui.init();
+    ui.openStatistics();
+    ui.windowListeners.get('focus')?.forEach((callback) => callback(undefined as never));
+    expect(fetchMock.mock.calls.filter(([input]) => String(input).endsWith('/api/statistics'))).toHaveLength(0);
+    await ui.renderConnections();
+    await namedButton(ui.root, 'Utiliser Azure CLI').listeners.click!();
+    await vi.waitFor(() => expect(fetchMock.mock.calls.filter(([input, init]) => String(input).endsWith('/api/statistics') && init?.method === 'POST')).toHaveLength(1));
+    ui.openStatistics();
+    await vi.waitFor(() => expect(find(ui.root, (el) => el.textContent === 'Dompteur de Logic Apps')).toBeDefined());
+  });
+
+  it('écarte les réponses et le suivi de l’ancien compte après déconnexion', async () => {
+    const oldGet = deferred<Response>();
+    const oldPost = deferred<Response>();
+    const base = requests();
+    const fetchMock = vi.fn<typeof fetch>((input, init) => {
+      if (String(input).endsWith('/api/connections/azure-devops') && init?.method === 'POST') {
+        return Promise.resolve(response({ connected: false, method: 'none', azureConnectionRevision: 'b' }));
+      }
+      if (String(input).endsWith('/api/statistics')) return init?.method === 'POST' ? oldPost.promise : oldGet.promise;
+      return base(input, init);
+    });
+    const timers = new Map<number, () => void>();
+    const storage = new Map<string, string>();
+    const ui = app(fetchMock, undefined, storage, {
+      setTimeout: (callback, delay) => { timers.set(delay, callback); return delay; },
+      clearTimeout: (id) => { timers.delete(id); },
+    });
+    await ui.init();
+    await vi.waitFor(() => expect(fetchMock.mock.calls.filter(([input]) => String(input).endsWith('/api/statistics'))).toHaveLength(2));
+    await ui.renderConnections();
+    await namedButton(ui.root, 'Déconnecter Azure DevOps').listeners.click!();
+    oldGet.resolve(response(cached(2)));
+    oldPost.resolve(response({ ...cached(2), status: 'running' }));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    ui.openStatistics();
+    ui.windowListeners.get('focus')?.forEach((callback) => callback(undefined as never));
+    expect(timers.has(1500)).toBe(false);
+    expect(storage.has('nexus-fondftq:statistics-seen:compte-a')).toBe(false);
+    expect(find(ui.root, (el) => el.textContent === 'Bienvenue, Slayer')).toBeDefined();
+    expect(fetchMock.mock.calls.filter(([input]) => String(input).endsWith('/api/statistics'))).toHaveLength(2);
+  });
+
+  it('réutilise le cache et prépare les statistiques une seule fois au démarrage connecté', async () => {
     const storage = new Map<string, string>();
     const fetchMock = requests();
     const ui = app(fetchMock, undefined, storage);
@@ -4003,9 +5112,14 @@ describe('statistiques interactives', () => {
     await vi.waitFor(() => expect(storage.has('nexus-fondftq:statistics-seen:compte-a')).toBe(true));
     expect(dot(ui)?.hidden).toBe(true);
     const calls = fetchMock.mock.calls.filter(([input]) => String(input).endsWith('/api/statistics'));
-    expect(calls).toHaveLength(1);
+    expect(calls).toHaveLength(2);
     expect(calls[0]?.[1]?.method ?? 'GET').toBe('GET');
+    expect(JSON.parse(String(calls[1]?.[1]?.body))).toEqual({ refresh: false });
     ui.openStatistics();
+    ui.navigate('overview');
+    ui.windowListeners.get('focus')?.forEach((callback) => callback(undefined as never));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(fetchMock.mock.calls.filter(([input, init]) => String(input).endsWith('/api/statistics') && init?.method === 'POST')).toHaveLength(1);
     expect(find(ui.root, (el) => el.className.startsWith('stats-reward'))).toBeUndefined();
   });
 
@@ -4048,15 +5162,15 @@ describe('statistiques interactives', () => {
     await vi.waitFor(() => expect(timers.has(1500)).toBe(true));
     data = cached(1);
     timers.get(1500)!();
-    await vi.waitFor(() => expect(timers.has(5000)).toBe(true));
+    await new Promise((resolve) => setTimeout(resolve, 0));
     expect(dot(ui)?.hidden).toBe(true);
     data = cached(2); // Recalcul, même syncedAt : ne pas se fier à la date du cache.
-    timers.get(5000)!();
+    ui.windowListeners.get('focus')?.forEach((callback) => callback(undefined as never));
     await vi.waitFor(() => expect(dot(ui)?.hidden).toBe(false));
     ui.renderOverview({ refresh: false });
     expect(dot(ui)?.hidden).toBe(false);
     expect(ui.state.activeNav).not.toBe('statistics');
-    expect(fetchMock.mock.calls.filter(([input]) => String(input).endsWith('/api/statistics')).every(([, init]) => !init?.method || init.method === 'GET')).toBe(true);
+    expect(fetchMock.mock.calls.filter(([input, init]) => String(input).endsWith('/api/statistics') && init?.method === 'POST')).toHaveLength(1);
   });
 
   it('ignore un GET ancien terminé après le POST de synchronisation', async () => {
@@ -4148,6 +5262,7 @@ describe('statistiques interactives', () => {
 
   it('affiche les badges verrouillés, tous leurs seuils et une échelle cohérente avec le héros', async () => {
     const ui = app(requests(cached(2)));
+    await ui.init();
     ui.openStatistics();
     await vi.waitFor(() => expect(find(ui.root, (el) => el.className === 'stats-badge locked')).toBeDefined());
     expect(find(ui.root, (el) => el.textContent === 'Écuyer : 5 revues')).toBeDefined();
@@ -4213,12 +5328,41 @@ describe('statistiques interactives', () => {
     expect(find(ui.root, (el) => el.tag === 'dialog')).toBeUndefined();
   });
 
+  it('explique le compteur de missions au survol et au focus clavier', async () => {
+    const ui = app(requests());
+    await ui.init();
+    ui.openStatistics();
+    await vi.waitFor(() => expect(find(ui.root, (el) => el.className === 'tile stats-mission-tile')).toBeDefined());
+    const tile = find(ui.root, (el) => el.className === 'tile stats-mission-tile')!;
+    const tip = find(tile, (el) => el.attributes.role === 'tooltip')!;
+    const text = find(tip, (el) => el.tag === '#text')!.textContent;
+    expect(tile.attributes.tabindex).toBe('0');
+    expect(tile.attributes['aria-label']).toBe('Missions terminées : 3');
+    expect(tile.attributes['aria-describedby']).toBe(tip.attributes.id);
+    expect(text).toContain('365 derniers jours et qui t’ont déjà été assignés');
+    expect(text).toContain('Les tâches d’un même parent comptent pour une seule mission.');
+    expect(tip.hidden).toBe(true);
+    tile.listeners.mouseenter!();
+    expect(tip.hidden).toBe(false);
+    tile.listeners.focus!();
+    tile.listeners.mouseleave!();
+    expect(tip.hidden).toBe(false);
+    tile.listeners.blur!();
+    expect(tip.hidden).toBe(true);
+    tile.listeners.focus!();
+    expect(tip.hidden).toBe(false);
+    tile.listeners.keydown!({ key: 'Escape', preventDefault: () => {}, stopPropagation: () => {} });
+    expect(tip.hidden).toBe(true);
+    tile.listeners.blur!();
+  });
+
 
   it('positionne le detail hebdomadaire dans le panneau pres des colonnes de bord', async () => {
     const ui = app(requests());
+    await ui.init();
     ui.openStatistics();
-    await vi.waitFor(() => expect(find(ui.root, (el) => !!el.attributes['aria-describedby'])).toBeDefined());
-    const week = find(ui.root, (el) => !!el.attributes['aria-describedby'])!;
+    await vi.waitFor(() => expect(find(ui.root, (el) => el.className.startsWith('stats-week '))).toBeDefined());
+    const week = find(ui.root, (el) => el.className.startsWith('stats-week '))!;
     const tip = find(week, (el) => el.attributes.role === 'tooltip')!;
     const rect = { left: 550, right: 570, top: 350 };
     Object.assign(week, {
@@ -4239,9 +5383,10 @@ describe('statistiques interactives', () => {
 
   it('donne le détail hebdomadaire au survol et au focus, et ferme avec ?chap', async () => {
     const ui = app(requests());
+    await ui.init();
     ui.openStatistics();
-    await vi.waitFor(() => expect(find(ui.root, (el) => !!el.attributes['aria-describedby'])).toBeDefined());
-    const week = find(ui.root, (el) => !!el.attributes['aria-describedby'])!;
+    await vi.waitFor(() => expect(find(ui.root, (el) => el.className.startsWith('stats-week '))).toBeDefined());
+    const week = find(ui.root, (el) => el.className.startsWith('stats-week '))!;
     const tip = find(week, (el) => el.attributes.role === 'tooltip')!;
     expect(week.attributes.tabindex).toBe('0');
     expect(week.attributes['aria-describedby']).toBe(tip.attributes.id);
@@ -4325,7 +5470,7 @@ describe('notes personnelles', () => {
     for (const listener of ui.windowListeners.get('pointerdown') ?? []) listener({ target: ui.root } as never);
     expect(other.attributes['aria-expanded']).toBe('false');
   });
-  it('garde un menu pour une action et désactive explicitement le cas sans action', () => {
+  it('garde les menus disponibles et désactive explicitement le cas sans action', () => {
     const ui = app(vi.fn());
     ui.state.azure = { workItems: [work], pullRequests: [{ ...pr, createdByMe: false, reviewRequested: true }], errors: [] };
     ui.renderOverview({ refresh: false });
@@ -4335,7 +5480,8 @@ describe('notes personnelles', () => {
       trigger.listeners.click!();
       const panel = find(ui.root, (el) => el.attributes.id === trigger.attributes['aria-controls'])!;
       expect(panel.hidden).toBe(false);
-      expect(panel.children.filter((slot) => slot.className.startsWith('row-actions-slot'))).toHaveLength(1);
+      expect(panel.children.filter((slot) => slot.className.startsWith('row-actions-slot'))).toHaveLength(name === 'Actions pour #501' ? 2 : 1);
+      if (name === 'Actions pour #501') expect(find(panel, (el) => el.attributes['data-action-label'] === 'PR liées')?.attributes.role).toBe('menuitem');
       expect(find(panel, (el) => el.className === 'note-button')?.attributes.role).toBe('menuitem');
       expect(find(ui.root, (el) => el.className === 'implementation-dialog notes-dialog')).toBeUndefined();
     }

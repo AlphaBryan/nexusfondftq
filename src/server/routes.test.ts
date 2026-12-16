@@ -4,10 +4,12 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { Server } from 'node:http';
 import { NotesStore } from '../notes.js';
+import type { AutoDeploymentTarget } from '../feature-flags.js';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import type { ActionsFile } from '../actions/types.js';
 import type { RepoContext } from '../context/types.js';
 import type { AnalysisContext } from '../azure-analysis.js';
+import type { getAzurePullRequestHistory } from '../azure-devops.js';
 import type { CopilotJob, CopilotJobKind, CopilotService, DeploymentContext, VerificationSetup } from '../copilot.js';
 import type { RepositoryAssociations } from '../repository-associations.js';
 import type { ImplementationJob, ImplementationService } from '../implementation.js';
@@ -16,6 +18,12 @@ import type { createAzureSubtask } from '../azure-subtask.js';
 import { PtySessionManager } from './pty-session-manager.js';
 import { createApiRouter } from './routes.js';
 import { PUBLIC_DIR } from '../paths.js';
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((done) => { resolve = done; });
+  return { promise, resolve };
+}
 
 const actionsFile: ActionsFile = {
   stacks: {},
@@ -142,11 +150,19 @@ const statistics = {
   clear: vi.fn(async () => {}),
 };
 function memoryFeatures(initial = false) {
-  let values = { autoInvestigation: initial, autoRepositoryDetection: true };
+  let values = { autoInvestigation: initial, autoRepositoryDetection: true, autoRecentDeployment: false };
+  let deploymentTarget: AutoDeploymentTarget | null = null;
   return {
     get: vi.fn(async () => ({ ...values })),
     enabled: vi.fn(async (id: keyof typeof values) => values[id]),
-    set: vi.fn(async (changes: Partial<typeof values>) => { values = { ...values, ...changes }; return { ...values }; }),
+    deploymentTarget: vi.fn(async () => deploymentTarget ? { ...deploymentTarget } : null),
+    set: vi.fn(async (changes: Partial<typeof values>, target?: AutoDeploymentTarget) => {
+      for (const id of Object.keys(values) as Array<keyof typeof values>) {
+        if (typeof changes[id] === 'boolean') values[id] = changes[id]!;
+      }
+      if (target) deploymentTarget = { ...target };
+      return { ...values };
+    }),
   };
 }
 const baseRepositories = {
@@ -209,6 +225,49 @@ describe('Favicon', () => {
 });
 
 describe('GET /api/state', () => {
+  it('limite les PR liées aux éléments chargés et rejette une réponse après changement de connexion', async () => {
+    let finish!: (value: never[]) => void;
+    const pending = new Promise<never[]>((resolve) => { finish = resolve; });
+    const linked = vi.fn(() => pending)
+      .mockRejectedValueOnce(new Error('Permission refusée'))
+      .mockResolvedValueOnce([]);
+    const dashboard = {
+      accountKey: 'synthetic', errors: [], pullRequests: [], contextParents: [],
+      workItems: [{ id: 11, title: 'Tâche', state: 'Active', type: 'Task', project: 'Projet', url: 'https://example.invalid/11', changedDate: '2026-12-01' }],
+    };
+    const app = express();
+    app.use(express.json());
+    app.use('/api', createApiRouter({ actionsFile, getRepoContext: () => repoContext, sessions, copilot, azureConnection: connection,
+      getDashboard: async () => dashboard, getLinkedPullRequests: linked }));
+    const local = app.listen(0, '127.0.0.1');
+    await new Promise<void>((resolve) => local.once('listening', resolve));
+    const address = local.address();
+    if (!address || typeof address === 'string') throw new Error('Port indisponible');
+    const url = `http://127.0.0.1:${address.port}`;
+    try {
+      const state = await (await fetch(`${url}/api/state`)).json() as { azureConnectionRevision: string };
+      const path = (id: string, revision = state.azureConnectionRevision) => `${url}/api/azure-devops/workitems/${id}/pullrequests?revision=${revision}`;
+      expect((await fetch(path('11'))).status).toBe(409);
+      await fetch(`${url}/api/azure-devops`);
+      expect((await fetch(path('abc'))).status).toBe(400);
+      expect((await fetch(path('99'))).status).toBe(403);
+      expect((await fetch(path('11', 'ancien'))).status).toBe(409);
+      expect(linked).not.toHaveBeenCalled();
+      const failed = await fetch(path('11'));
+      expect(failed.status).toBe(502);
+      expect(await failed.json()).toMatchObject({ error: expect.stringContaining('Permission refusée') });
+      expect(await (await fetch(path('11'))).json()).toMatchObject({ pullRequests: [], azureConnectionRevision: state.azureConnectionRevision });
+      const loading = fetch(path('11'));
+      await vi.waitFor(() => expect(linked).toHaveBeenCalledTimes(3));
+      const changed = await fetch(`${url}/api/connections/azure-devops`, {
+        method: 'POST', headers: { origin: url, 'content-type': 'application/json' }, body: JSON.stringify({ method: 'none' }),
+      });
+      expect(changed.status).toBe(200);
+      finish([]);
+      expect((await loading).status).toBe(409);
+    } finally { local.close(); }
+  });
+
   it('retourne un diagnostic local sans cache et sans données de connexion', async () => {
     const response = await fetch(`${baseUrl}/api/setup`);
     expect(response.headers.get('cache-control')).toBe('no-store');
@@ -449,7 +508,7 @@ describe('GET /api/state', () => {
 
       expect((await fetch(`${url}/api/features`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: '{"autoInvestigation":true}' })).status).toBe(403);
       const put = await fetch(`${url}/api/features`, { method: 'PUT', headers: { Origin: url, 'Content-Type': 'application/json' }, body: '{"autoInvestigation":true}' });
-      expect(await put.json()).toMatchObject({ features: [{ id: 'autoInvestigation', enabled: true }, { id: 'autoRepositoryDetection', enabled: true }] });
+      expect(await put.json()).toMatchObject({ features: [{ id: 'autoInvestigation', enabled: true }, { id: 'autoRepositoryDetection', enabled: true }, { id: 'autoRecentDeployment', enabled: false }] });
       await vi.waitFor(() => expect(start).toHaveBeenCalledOnce());
       expect(start.mock.calls[0]![0]).toBe(5);
       await vi.waitFor(async () => expect((await statuses()).investigations[7]?.auto).toMatchObject({ state: 'queued' }));
@@ -467,6 +526,198 @@ describe('GET /api/state', () => {
       expect(start).toHaveBeenCalledOnce();
       expect((await fetch(`${url}/api/copilot/investigations?ids=abc`)).status).toBe(400);
     } finally { local.close(); }
+  });
+
+  it('vérifie automatiquement les MR de cette semaine une à la fois, sans écraser un résultat ni relancer un échec', async () => {
+    const now = new Date();
+    const monday = new Date(now);
+    monday.setHours(0, 0, 0, 0);
+    monday.setDate(monday.getDate() - (monday.getDay() + 6) % 7);
+    const previous = new Date(monday); previous.setDate(previous.getDate() - 1);
+    const pr = (id: number, date: Date, status: 'active' | 'completed' | 'abandoned' = 'completed') => ({
+      id, title: `MR ${id}`, project: 'Projet', repository: 'Repo', url: `https://example.invalid/pr/${id}`, creationDate: date.toISOString(), status,
+    });
+    const history = {
+      startDate: previous.toISOString(), endDate: now.toISOString(), errors: [],
+      pullRequests: [pr(1, monday), pr(2, now), pr(3, monday), pr(4, previous), pr(5, now, 'active'),
+        pr(6, new Date(now.getTime() + 86_400_000)), pr(7, now, 'abandoned')],
+    };
+    const jobs = new Map<number, CopilotJob>([[3, { ...copilotJob, workItemId: 3, kind: 'deploiement-pr', status: 'failed', environment: 'TI' }]]);
+    const start = vi.fn<CopilotService['start']>((id, _load, kind, _setup, deployment) => {
+      const job = { ...copilotJob, id: `auto-${id}`, workItemId: id, kind: kind!, status: 'running' as const,
+        environment: deployment!.environment, deploymentAccountKey: deployment!.accountKey };
+      jobs.set(id, job);
+      return job;
+    });
+    const getHistory = vi.fn(async () => history);
+    let copilotConnected = false;
+    const cancel = vi.fn(copilot.cancel);
+    const answerPermission = vi.fn(copilot.answerPermission);
+    const features = memoryFeatures();
+    const app = express(); app.use(express.json());
+    app.use('/api', createApiRouter({
+      actionsFile, getRepoContext: () => repoContext, sessions, features, statistics, azureConnection: connection, repositoryAssociations: baseRepositories,
+      getDashboard: async () => ({ accountKey: 'synthetic', workItems: [], contextParents: [], pullRequests: [], errors: [] }),
+      getPullRequestHistory: getHistory, autoDeploymentPollMs: 10, azurePortal: portal,
+      copilot: { ...copilot, start, cancel, answerPermission, connectionStatus: vi.fn(async () => ({ connected: copilotConnected })),
+        getDeployment: vi.fn(async (id) => jobs.get(id) ?? null) },
+    }));
+    const local = app.listen(0, '127.0.0.1');
+    await new Promise<void>((resolve) => local.once('listening', resolve));
+    const address = local.address();
+    const url = `http://127.0.0.1:${typeof address === 'object' && address ? address.port : 0}`;
+    const put = (body: object) => fetch(`${url}/api/features`, { method: 'PUT', headers: { Origin: url, 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+    try {
+      const { azureConnectionRevision } = await (await fetch(`${url}/api/azure-devops`)).json() as { azureConnectionRevision: string };
+      await new Promise(resolve => setTimeout(resolve, 20));
+      expect(start).not.toHaveBeenCalled();
+      expect(getHistory).not.toHaveBeenCalled();
+      expect((await put({ autoRecentDeployment: true })).status).toBe(409);
+      expect((await put({ autoRecentDeployment: true, autoDeploymentEnvironment: 'TI', azureConnectionRevision: 'stale' })).status).toBe(409);
+      expect((await put({ autoRecentDeployment: true, autoDeploymentEnvironment: 'PROD', azureConnectionRevision })).status).toBe(400);
+      const enabled = await put({ autoRecentDeployment: true, autoDeploymentEnvironment: 'TI MIG', azureConnectionRevision });
+      expect(enabled.status).toBe(200);
+      expect(await enabled.json()).toMatchObject({ autoDeploymentEnvironment: 'TI MIG' });
+      await vi.waitFor(async () => {
+        const status = await (await fetch(`${url}/api/copilot/deployments?subject=pullrequests&ids=1,2`)).json();
+        expect(status).toMatchObject({ autoDeployments: { 1: { state: 'blocked', code: 'copilot-required' } } });
+      });
+      expect(start).not.toHaveBeenCalled();
+      copilotConnected = true;
+      await vi.waitFor(() => expect(start).toHaveBeenCalledOnce());
+      expect(start.mock.calls[0]![0]).toBe(1);
+      expect(start.mock.calls[0]![2]).toBe('deploiement-pr');
+      expect(start.mock.calls[0]![4]).toMatchObject({ environment: 'TI MIG', subject: 'pullrequest', accountKey: 'synthetic', repository: 'Repo' });
+      expect(await start.mock.calls[0]![1]()).toMatchObject({ workItemId: 1, sources: [{ id: 1, title: 'MR 1' }] });
+      await new Promise(resolve => setTimeout(resolve, 30));
+      expect(start).toHaveBeenCalledOnce();
+      const statuses = await (await fetch(`${url}/api/copilot/deployments?subject=pullrequests&ids=1,2,3,4,5,6,7`)).json() as { autoDeployments: Record<number, unknown> };
+      expect(statuses).toMatchObject({
+        autoDeploymentEnabled: true, deployments: { 1: { status: 'running', environment: 'TI MIG' }, 3: { status: 'failed', environment: 'TI' } },
+        autoDeployments: { 2: { state: 'queued' } },
+      });
+      for (const id of [3, 4, 5, 6, 7]) expect(statuses.autoDeployments[id]).toBeUndefined();
+      jobs.set(1, { ...jobs.get(1)!, status: 'failed' });
+      await vi.waitFor(() => expect(start).toHaveBeenCalledTimes(2));
+      expect(start.mock.calls[1]![0]).toBe(2);
+      expect((await put({ autoRecentDeployment: false })).status).toBe(200);
+      expect(jobs.get(2)?.status).toBe('running');
+      expect(cancel).not.toHaveBeenCalled();
+      jobs.set(2, { ...jobs.get(2)!, status: 'completed' });
+      await put({ autoRecentDeployment: true, autoDeploymentEnvironment: 'TI', azureConnectionRevision });
+      await fetch(`${url}/api/azure-devops/pullrequests/history`);
+      await new Promise(resolve => setTimeout(resolve, 40));
+      expect(start).toHaveBeenCalledTimes(2);
+      expect(answerPermission).not.toHaveBeenCalled();
+    } finally { await put({ autoRecentDeployment: false }); local.close(); }
+  });
+
+  it('ne réutilise pas la cible automatique sur un autre compte et ignore un historique devenu obsolète', async () => {
+    let account = 'compte-a';
+    const historyReady = deferred<Awaited<ReturnType<typeof getAzurePullRequestHistory>>>();
+    const getHistory = vi.fn(() => historyReady.promise);
+    const features = memoryFeatures();
+    const start = vi.fn(copilot.start);
+    const app = express(); app.use(express.json());
+    app.use('/api', createApiRouter({
+      actionsFile, getRepoContext: () => repoContext, sessions, features, statistics, azureConnection: connection, repositoryAssociations: baseRepositories,
+      getDashboard: async () => ({ accountKey: account, workItems: [], contextParents: [], pullRequests: [], errors: [] }),
+      getPullRequestHistory: getHistory, autoDeploymentPollMs: 10,
+      copilot: { ...copilot, start, getDeployment: vi.fn(async () => null), connectionStatus: vi.fn(async () => ({ connected: true })) },
+    }));
+    const local = app.listen(0, '127.0.0.1');
+    await new Promise<void>((resolve) => local.once('listening', resolve));
+    const address = local.address();
+    const url = `http://127.0.0.1:${typeof address === 'object' && address ? address.port : 0}`;
+    const put = (body: object) => fetch(`${url}/api/features`, { method: 'PUT', headers: { Origin: url, 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+    try {
+      const { azureConnectionRevision } = await (await fetch(`${url}/api/azure-devops`)).json() as { azureConnectionRevision: string };
+      await put({ autoRecentDeployment: true, autoDeploymentEnvironment: 'TI', azureConnectionRevision });
+      await vi.waitFor(() => expect(getHistory).toHaveBeenCalledOnce());
+      await fetch(`${url}/api/connections/azure-devops`, {
+        method: 'PUT', headers: { Origin: url, 'Content-Type': 'application/json' }, body: JSON.stringify({ method: 'none' }),
+      });
+      account = 'compte-b';
+      await fetch(`${url}/api/azure-devops`);
+      const now = new Date().toISOString();
+      historyReady.resolve({ startDate: now, endDate: now, errors: [], pullRequests: [{
+        id: 25, title: 'Autre compte', project: 'Projet', repository: 'Repo', url: 'https://example.invalid/pr/25', status: 'completed', creationDate: now,
+      }] });
+      await vi.waitFor(async () => expect(await (await fetch(`${url}/api/features`)).json()).toMatchObject({ autoDeploymentEnvironment: null }));
+      await new Promise(resolve => setTimeout(resolve, 30));
+      expect(start).not.toHaveBeenCalled();
+      const statuses = await (await fetch(`${url}/api/copilot/deployments?subject=pullrequests&ids=25`)).json();
+      expect(statuses).toMatchObject({ autoDeploymentError: expect.stringContaining('ce compte') });
+    } finally { await put({ autoRecentDeployment: false }); local.close(); }
+  });
+
+  it('préserve une vérification manuelle terminée pendant la dernière lecture du résultat automatique', async () => {
+    const resultReady = deferred<CopilotJob | null>();
+    let manual: CopilotJob | null = null;
+    let reads = 0;
+    const getDeployment = vi.fn(async () => ++reads === 2 ? resultReady.promise : manual);
+    const features = memoryFeatures();
+    const start = vi.fn(copilot.start);
+    const app = express(); app.use(express.json());
+    app.use('/api', createApiRouter({
+      actionsFile, getRepoContext: () => repoContext, sessions, features, statistics, azureConnection: connection, repositoryAssociations: baseRepositories,
+      getDashboard: async () => ({ accountKey: 'synthetic', workItems: [], contextParents: [], pullRequests: [], errors: [] }),
+      getPullRequestHistory: async () => {
+        const now = new Date().toISOString();
+        return { startDate: now, endDate: now, errors: [], pullRequests: [{
+          id: 27, title: 'Vérification manuelle', project: 'Projet', repository: 'Repo', url: 'https://example.invalid/pr/27', status: 'completed', creationDate: now,
+        }] };
+      }, autoDeploymentPollMs: 10,
+      copilot: { ...copilot, start, getDeployment, get: vi.fn(() => manual), connectionStatus: vi.fn(async () => ({ connected: true })) },
+    }));
+    const local = app.listen(0, '127.0.0.1');
+    await new Promise<void>((resolve) => local.once('listening', resolve));
+    const address = local.address();
+    const url = `http://127.0.0.1:${typeof address === 'object' && address ? address.port : 0}`;
+    const put = (body: object) => fetch(`${url}/api/features`, { method: 'PUT', headers: { Origin: url, 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+    try {
+      const { azureConnectionRevision } = await (await fetch(`${url}/api/azure-devops`)).json() as { azureConnectionRevision: string };
+      await put({ autoRecentDeployment: true, autoDeploymentEnvironment: 'TI', azureConnectionRevision });
+      await vi.waitFor(() => expect(getDeployment).toHaveBeenCalledTimes(2));
+      manual = { ...copilotJob, workItemId: 27, kind: 'deploiement-pr', status: 'completed', environment: 'TI MIG', deploymentAccountKey: 'synthetic' };
+      resultReady.resolve(null);
+      await vi.waitFor(() => expect(getDeployment.mock.calls.length).toBeGreaterThanOrEqual(3));
+      expect(start).not.toHaveBeenCalled();
+    } finally { resultReady.resolve(null); await put({ autoRecentDeployment: false }); local.close(); }
+  });
+
+  it('désactive la file pendant une attente Copilot sans lancer la MR après la réponse', async () => {
+    const ready = deferred<{ connected: boolean }>();
+    const features = memoryFeatures();
+    const start = vi.fn(copilot.start);
+    const connectionStatus = vi.fn(() => ready.promise);
+    const app = express(); app.use(express.json());
+    app.use('/api', createApiRouter({
+      actionsFile, getRepoContext: () => repoContext, sessions, features, statistics, azureConnection: connection, repositoryAssociations: baseRepositories,
+      getDashboard: async () => ({ accountKey: 'synthetic', workItems: [], contextParents: [], pullRequests: [], errors: [] }),
+      getPullRequestHistory: async () => {
+        const now = new Date().toISOString();
+        return { startDate: now, endDate: now, errors: [], pullRequests: [{
+          id: 26, title: 'En attente', project: 'Projet', repository: 'Repo', url: 'https://example.invalid/pr/26', status: 'completed', creationDate: now,
+        }] };
+      }, autoDeploymentPollMs: 10, copilot: { ...copilot, start, connectionStatus, getDeployment: vi.fn(async () => null) },
+    }));
+    const local = app.listen(0, '127.0.0.1');
+    await new Promise<void>((resolve) => local.once('listening', resolve));
+    const address = local.address();
+    const url = `http://127.0.0.1:${typeof address === 'object' && address ? address.port : 0}`;
+    const put = (body: object) => fetch(`${url}/api/features`, { method: 'PUT', headers: { Origin: url, 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+    try {
+      const { azureConnectionRevision } = await (await fetch(`${url}/api/azure-devops`)).json() as { azureConnectionRevision: string };
+      await put({ autoRecentDeployment: true, autoDeploymentEnvironment: 'TI', azureConnectionRevision });
+      await vi.waitFor(() => expect(connectionStatus).toHaveBeenCalledOnce());
+      await put({ autoRecentDeployment: false });
+      ready.resolve({ connected: true });
+      await new Promise(resolve => setTimeout(resolve, 30));
+      expect(start).not.toHaveBeenCalled();
+      const status = await (await fetch(`${url}/api/copilot/deployments?subject=pullrequests&ids=26`)).json();
+      expect(status).toMatchObject({ autoDeploymentEnabled: false, autoDeployments: {} });
+    } finally { ready.resolve({ connected: false }); await put({ autoRecentDeployment: false }); local.close(); }
   });
 
   it('implémente le correctif d’une investigation terminée dans le clone vérifié mémorisé, sur la branche choisie', async () => {

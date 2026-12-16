@@ -44,6 +44,12 @@ let repositoryIndicators = [];
 let timeIndicators = [];
 let effortIndicators = [];
 let deploymentIndicators = [];
+let deploymentPollTimer = null;
+let deploymentPollGeneration = 0;
+let autoDeploymentDialog = null;
+const inlineDeployments = new Map();
+let inlineDeploymentDialog = null;
+let deploymentNotificationRegion = null;
 let investigationIndicators = [];
 let investigationTimer = null;
 let estimateTracking = null;
@@ -187,8 +193,9 @@ function loadStartupChecks() {
 /** Statut Azure DevOps seul, sans attendre les autres vérifications (Azure CLI peut prendre plusieurs secondes). */
 function azureDevOpsStatus() {
   if (!azureDevOpsStatusPromise) {
+    const generation = azureGeneration;
     azureDevOpsStatusPromise = api('/api/connections/azure-devops').then((value) => {
-      if (typeof value?.connected === 'boolean') state.azureDevOpsConnected = value.connected;
+      if (generation === azureGeneration && typeof value?.connected === 'boolean') state.azureDevOpsConnected = value.connected;
       return value;
     });
   }
@@ -229,7 +236,8 @@ const NAV_SECTIONS = [
   {
     group: 'Compte',
     items: [
-      { id: 'connexions', label: 'Connexions et outils', icon: 'person' },
+      { id: 'connexions', label: 'Connexions', icon: 'person' },
+      { id: 'features', label: 'Feature flags', icon: 'flag' },
     ],
   },
   {
@@ -239,8 +247,12 @@ const NAV_SECTIONS = [
 ];
 
 function renderShell(activeNavId, contentEl, dashboardVisible = false) {
+  for (const tracker of inlineDeployments.values()) {
+    if (!tracker.current()) tracker.dispose();
+  }
   if (activeNavId !== 'statistics') dismissStatisticsReward?.();
   if (activeNavId !== 'workitems') clearInvestigationPolling();
+  if (activeNavId !== 'pullrequests' || !dashboardVisible) clearDeploymentPolling();
   state.activeNav = activeNavId;
   state.dashboardVisible = dashboardVisible;
   if (activeNavId !== 'overview' || !dashboardVisible) greetingEl = null;
@@ -347,17 +359,21 @@ function dismissSetupNotice() {
 }
 
 function renderScreen(screenEl) {
+  inlineDeploymentDialog?.close();
+  autoDeploymentDialog?.close();
   closeOpenActions?.();
   dismissStatisticsTooltip?.();
   disposeCopilotView?.();
   disposeCopilotView = null;
   appEl.innerHTML = '';
   appEl.appendChild(screenEl);
+  if (deploymentNotificationRegion) appEl.appendChild(deploymentNotificationRegion);
 }
 
 function navigate(navId) {
   if (state.azureDevOpsConnected === true && navId !== 'statistics') void loadStatisticsCache();
   if (navId === 'connexions' || navId === 'configuration') return renderConnections();
+  if (navId === 'features') return renderFeatures();
   if (navId === 'help') return renderHelp();
   if (navId === 'calendar') return openCalendar();
   if (navId === 'statistics') return openStatistics();
@@ -385,7 +401,7 @@ function renderConnectFirst(purpose) {
         h('strong', {}, step.name),
         h('span', { class: 'onboarding-step-detail' }, step.done ? `${step.detail} Connecté.` : step.detail),
       ]))),
-      h('button', { type: 'button', class: 'onboarding-action', onclick: () => navigate('connexions') }, 'Ouvrir Connexions et outils'),
+      h('button', { type: 'button', class: 'onboarding-action', onclick: () => navigate('connexions') }, 'Ouvrir Connexions'),
     ]),
   ]);
 }
@@ -403,7 +419,7 @@ let statisticsNavButton = null;
 let statisticsNavDot = null;
 const statisticsSeen = new Map();
 let dismissStatisticsReward = null;
-const newStatisticsView = () => ({ data: null, error: null, notConnected: false, request: null, cacheRequest: null, revision: 0, timer: null, pending: [], storageError: false });
+const newStatisticsView = () => ({ data: null, error: null, notConnected: false, request: null, cacheRequest: null, warmed: false, revision: 0, timer: null, pending: [], storageError: false });
 let statisticsView = newStatisticsView();
 
 function resetStatistics() {
@@ -458,7 +474,7 @@ function updateStatisticsIndicator() {
   }
 }
 
-// GET lit seulement le cache local. Aucun démarrage de collecte hors de la section.
+// GET lit seulement le cache local, y compris pendant la préparation du POST.
 function loadStatisticsCache() {
   const view = statisticsView;
   if (azureDisconnected() || view.request) return Promise.resolve();
@@ -467,14 +483,14 @@ function loadStatisticsCache() {
   const connection = state.azureConnectionRevision;
   view.cacheRequest = api('/api/statistics').then((data) => {
     if (view !== statisticsView || revision !== view.revision
-      || (connection && connection !== state.azureConnectionRevision)) return;
+      || connection !== state.azureConnectionRevision) return;
     const changed = Boolean(view.error) || JSON.stringify(view.data) !== JSON.stringify(data);
-    applyStatistics(data);
     view.error = null;
+    applyStatistics(data);
     if (changed) rerenderStatistics();
   }).catch((error) => {
-    if (view === statisticsView && revision === view.revision) {
-      view.error = 'Cache des statistiques indisponible : ' + error.message;
+    if (view === statisticsView && revision === view.revision && connection === state.azureConnectionRevision) {
+      statisticsError('Cache des statistiques indisponible : ' + error.message);
       rerenderStatistics();
     }
   }).finally(() => {
@@ -483,6 +499,18 @@ function loadStatisticsCache() {
     scheduleStatisticsPoll();
   });
   return view.cacheRequest;
+}
+
+function statisticsError(message) {
+  if (statisticsView.error !== message) showToast(`Statistiques : ${message} Réessaie avec Actualiser dans Statistiques.`, 'error');
+  statisticsView.error = message;
+}
+
+function warmStatistics() {
+  if (state.azureDevOpsConnected !== true || typeof state.azureConnectionRevision !== 'string'
+    || statisticsView.warmed) return;
+  void loadStatisticsCache();
+  void startStatistics();
 }
 
 // Ne mémoriser que le badge effectivement présenté, jamais toute la file en attente.
@@ -513,6 +541,7 @@ function applyStatistics(data) {
   statisticsView.notConnected = false;
   detectStatisticsRewards(data);
   updateStatisticsIndicator();
+  if (data.status === 'failed') statisticsError(`La synchronisation a échoué : ${data.error ?? 'erreur inconnue'}`);
 }
 
 function rerenderStatistics() {
@@ -522,14 +551,13 @@ function rerenderStatistics() {
 function scheduleStatisticsPoll() {
   const view = statisticsView;
   window.clearTimeout(view.timer);
-  if (azureDisconnected()) return;
-  // GET ne lance aucune collecte Azure. Continuer hors section, même si le
-  // premier cache est vide : un calcul peut finir en arrière-plan.
+  if (azureDisconnected() || view.request || view.error || view.data?.status !== 'running') return;
+  // Suivre le calcul hors section, mais arrêter à sa fin ou en cas d’erreur.
   view.timer = window.setTimeout(() => {
     if (view !== statisticsView) return;
     if (document.visibilityState === 'hidden') scheduleStatisticsPoll();
     else void loadStatisticsCache();
-  }, view.data?.status === 'running' ? STATISTICS_POLL_MS : 5000);
+  }, STATISTICS_POLL_MS);
 }
 
 window.addEventListener('focus', () => {
@@ -541,21 +569,32 @@ document.addEventListener?.('visibilitychange', () => {
 
 /** Demande au serveur de rafraîchir l’historique ; il ne relit Azure que si le cache est absent ou ancien, sauf `refresh`. */
 function startStatistics(refresh = false) {
-  if (statisticsView.request) return statisticsView.request;
+  if (state.azureDevOpsConnected !== true || typeof state.azureConnectionRevision !== 'string') return;
   const view = statisticsView;
+  if (view.request) return view.request;
+  if (!refresh && view.warmed) return;
+  view.warmed = true;
   view.error = null;
-  ++view.revision; // Une ancienne lecture GET ne doit pas écraser le POST.
+  const connection = state.azureConnectionRevision;
+  const current = () => view === statisticsView && connection === state.azureConnectionRevision && !azureDisconnected();
   view.request = api('/api/statistics', { method: 'POST', body: { refresh } })
-    .then((data) => { if (view === statisticsView) applyStatistics(data); })
+    .then((data) => {
+      if (!current()) return;
+      ++view.revision; // Le cache peut s’afficher avant le POST, jamais l’écraser après.
+      view.error = null;
+      applyStatistics(data);
+    })
     .catch((error) => {
-      if (view !== statisticsView) return;
+      if (!current()) return;
+      ++view.revision;
       if (error.code === 'not-connected') {
         view.notConnected = true;
         updateStartupCheck('azureDevOps', { method: 'none', connected: false });
-      } else view.error = error.message;
+      }
+      statisticsError(error.message);
     })
     .finally(() => {
-      if (view !== statisticsView) return;
+      if (view !== statisticsView || connection !== state.azureConnectionRevision) return;
       view.request = null;
       rerenderStatistics();
       scheduleStatisticsPoll();
@@ -566,7 +605,7 @@ function startStatistics(refresh = false) {
 
 function openStatistics() {
   renderStatistics();
-  if (!azureDisconnected()) startStatistics(false);
+  warmStatistics();
 }
 
 function renderEmblem(id, tier, size = 48) {
@@ -805,6 +844,48 @@ function renderStrengths(stats) {
   ]);
 }
 
+function renderMissionTile(value) {
+  const tip = h('div', { class: 'stats-week-tooltip stats-mission-tooltip', id: 'stats-mission-tip', role: 'tooltip' },
+    'Travaux terminés au cours des 365 derniers jours et qui t’ont déjà été assignés. Les tâches d’un même parent comptent pour une seule mission.');
+  tip.hidden = true;
+  let hovered = false;
+  let focused = false;
+  const escape = (event) => { if (event.key === 'Escape') hide(); };
+  const hide = () => {
+    tip.hidden = true;
+    window.removeEventListener('keydown', escape);
+    window.removeEventListener('scroll', position, true);
+    window.removeEventListener('resize', position);
+    if (dismissStatisticsTooltip === hide) dismissStatisticsTooltip = null;
+  };
+  const position = () => {
+    const anchor = tile.getBoundingClientRect();
+    const width = tip.offsetWidth;
+    const height = tip.offsetHeight;
+    tip.style.left = Math.max(8, Math.min(anchor.left, document.documentElement.clientWidth - width - 8)) + 'px';
+    tip.style.top = Math.max(8, Math.min(anchor.bottom + height <= window.innerHeight - 8 ? anchor.bottom : anchor.top - height, window.innerHeight - height - 8)) + 'px';
+  };
+  const show = () => {
+    dismissStatisticsTooltip?.();
+    dismissStatisticsTooltip = hide;
+    window.addEventListener('keydown', escape);
+    window.addEventListener('scroll', position, true);
+    window.addEventListener('resize', position);
+    tip.hidden = false;
+    position();
+  };
+  const info = icon('info', { size: 15 });
+  info.setAttribute('aria-hidden', 'true');
+  const tile = h('div', {
+    class: 'tile stats-mission-tile', tabindex: '0', role: 'group', 'aria-label': `Missions terminées : ${formatStatNumber(value)}`,
+    'aria-describedby': 'stats-mission-tip',
+    onmouseenter: () => { hovered = true; show(); }, onmouseleave: () => { hovered = false; if (!focused) hide(); },
+    onfocus: () => { focused = true; show(); }, onblur: () => { focused = false; if (!hovered) hide(); },
+    onkeydown: (event) => { if (event.key === 'Escape') { hide(); event.stopPropagation(); } },
+  }, [h('div', { class: 'n' }, formatStatNumber(value)), h('div', { class: 'l stats-mission-label' }, ['Missions terminées', info]), tip]);
+  return tile;
+}
+
 function renderWeeks(stats) {
   const totals = stats.weeks.map((week) => STAT_WORKLOADS.reduce((sum, workload) => sum + week.byWorkload[workload].points, 0));
   const max = Math.max(1, ...totals);
@@ -941,7 +1022,7 @@ function renderBadge(badge, stats) {
 
 function renderStatistics(focusRefresh = false) {
   const data = statisticsView.data;
-  const running = data?.status === 'running' || Boolean(statisticsView.request);
+  const running = (!statisticsView.error && data?.status === 'running') || Boolean(statisticsView.request);
   const disconnected = azureDisconnected() || statisticsView.notConnected;
   const refreshIcon = icon('refresh', { size: 14 });
   refreshIcon.setAttribute('aria-hidden', 'true');
@@ -959,12 +1040,12 @@ function renderStatistics(focusRefresh = false) {
     return;
   }
   if (statisticsView.error) content.appendChild(h('p', { class: 'error', role: 'alert' }, statisticsView.error));
-  if (data?.status === 'failed' && data.error) {
+  if (data?.status === 'failed' && data.error && !statisticsView.error) {
     content.appendChild(h('p', { class: 'error', role: 'alert' }, `La synchronisation a échoué : ${data.error}`));
   }
   const stats = data?.statistics;
   if (!stats) {
-    if (running || !data) content.appendChild(renderStatsLoading(data));
+    if (running || (!data && !statisticsView.error)) content.appendChild(renderStatsLoading(data));
     else content.appendChild(h('button', { type: 'button', onclick: () => startStatistics(true) }, 'Relancer l’analyse'));
     renderShell('statistics', content);
     return;
@@ -975,12 +1056,14 @@ function renderStatistics(focusRefresh = false) {
   content.appendChild(renderStatsHero(stats));
   content.appendChild(renderStatsRanks(stats));
   content.appendChild(h('div', { class: 'tiles stats-tiles' }, [
-    ['Missions terminées', stats.totals.missions],
-    ['Bugs et issues résolus', stats.totals.bugs],
-    ['Heures déclarées', stats.totals.hours],
-    ['PR fusionnées', stats.totals.pullRequests],
-    ['PR révisées', stats.totals.reviews],
-  ].map(([label, value]) => h('div', { class: 'tile' }, [h('div', { class: 'n' }, formatStatNumber(value)), h('div', { class: 'l' }, label)]))));
+    renderMissionTile(stats.totals.missions),
+    ...[
+      ['Bugs et issues résolus', stats.totals.bugs],
+      ['Heures déclarées', stats.totals.hours],
+      ['PR fusionnées', stats.totals.pullRequests],
+      ['PR révisées', stats.totals.reviews],
+    ].map(([label, value]) => h('div', { class: 'tile' }, [h('div', { class: 'n' }, formatStatNumber(value)), h('div', { class: 'l' }, label)])),
+  ]));
   content.appendChild(h('div', { class: 'stats-grid' }, [renderStrengths(stats), renderWeeks(stats)]));
   content.appendChild(h('section', { class: 'stats-badges-section', 'aria-labelledby': 'stats-badges-title' }, [
     h('h2', { id: 'stats-badges-title' }, 'Badges'),
@@ -2013,6 +2096,8 @@ function renderFindings(source, { headingSummary = false } = {}) {
 function renderCopilotAction(id, kind, onChange, options = {}) {
   const config = COPILOT_KIND_CONFIG[kind];
   const endpoint = `/api/copilot/${options.subject ?? 'workitems'}/${id}${config.endpointSuffix}`;
+  const connection = state.azureConnectionRevision;
+  const account = state.azure?.accountKey;
   let disposed = false;
   let job = null;
   let busy = false;
@@ -2025,6 +2110,7 @@ function renderCopilotAction(id, kind, onChange, options = {}) {
   let fit = null;
   let transcript = '';
   let trackingError = '';
+  let permissionVersion = '';
   const status = h('p', { class: 'muted', role: 'status', 'aria-live': 'polite' }, `Vérification des résultats · ${config.heading}…`);
   const output = h('div', { class: 'copilot-result' });
   const permission = h('div', { class: 'implementation-question', 'aria-live': 'polite' });
@@ -2037,7 +2123,7 @@ function renderCopilotAction(id, kind, onChange, options = {}) {
   retry.hidden = true;
   const panel = h('details', { class: 'preparation-detail' }, [
     h('summary', {}, kind === 'validation' ? 'Points à clarifier' : config.heading),
-    status, permission, output, retry,
+    status, ...(options.separatePermissions ? [] : [permission]), output, retry,
   ]);
   if (showCopilotTerminal()) {
     const terminalEl = h('div', { class: 'copilot-terminal', 'aria-label': `Terminal de ${config.heading}, lecture seule` });
@@ -2060,8 +2146,24 @@ function renderCopilotAction(id, kind, onChange, options = {}) {
     if (polling !== null) window.clearInterval(polling);
     polling = null;
   }
+  function current() {
+    if (disposed) return false;
+    if (connection === state.azureConnectionRevision && account === state.azure?.accountKey) return true;
+    stopPolling();
+    start.disabled = true;
+    cancel.disabled = true;
+    permission.hidden = true;
+    permission.innerHTML = '';
+    output.innerHTML = '';
+    status.className = 'error';
+    status.setAttribute('role', 'alert');
+    status.textContent = 'La connexion Azure DevOps a changé. Rouvre cette page pour reprendre le suivi.';
+    retry.hidden = true;
+    options.onStale?.();
+    return false;
+  }
   function update() {
-    if (disposed) return;
+    if (!current()) return;
     status.className = 'muted';
     status.setAttribute('role', 'status');
     const running = job?.status === 'running';
@@ -2076,12 +2178,13 @@ function renderCopilotAction(id, kind, onChange, options = {}) {
     cancel.setAttribute('aria-busy', String(busy));
     cancel.textContent = busy ? 'Annulation…' : `Annuler ${config.cancelNoun}`;
     if (job) {
-      permission.innerHTML = '';
       permission.hidden = !job.permission;
-      if (job.permission) {
+      const nextPermission = JSON.stringify([job.permission ?? null, busy]);
+      if (nextPermission !== permissionVersion) permission.innerHTML = '';
+      if (job.permission && nextPermission !== permissionVersion) {
         panel.open = true;
         const permissionId = job.permission.id;
-        permission.appendChild(h('h3', {}, 'Autorisation demandée'));
+        if (!options.separatePermissions) permission.appendChild(h('h3', {}, 'Autorisation demandée'));
         permission.appendChild(h('p', { class: 'muted' }, 'Cette action peut modifier des fichiers, agir hors du dépôt ou contacter le réseau. Vérifie tous les détails avant de décider.'));
         permission.appendChild(h('pre', {}, job.permission.details));
         const scope = job.permission.sessionScope;
@@ -2101,18 +2204,19 @@ function renderCopilotAction(id, kind, onChange, options = {}) {
         for (const { label, allowed, remember } of choices) {
           permission.appendChild(h('button', { type: 'button', ...(busy ? { disabled: 'true' } : {}),
             onclick: async () => {
-              if (busy) return;
+              if (busy || !current()) return;
               busy = true;
               update();
               try {
                 const data = await api(`${endpoint}/permission`, { method: 'POST', body: { id: permissionId, allowed, ...(remember ? { remember } : {}) } });
-                if (!disposed) { job = data.job; trackingError = ''; }
-              } catch (problem) { showError(problem); }
-              finally { busy = false; if (!disposed) update(); }
+                if (current()) { job = data.job; trackingError = ''; }
+              } catch (problem) { if (current()) showError(problem); }
+              finally { busy = false; if (current()) update(); }
             },
           }, label));
         }
       }
+      permissionVersion = nextPermission;
       status.className = job.status === 'failed' ? 'error' : 'muted';
       status.setAttribute('role', job.status === 'failed' ? 'alert' : 'status');
       status.textContent = (running ? config.runningStatus
@@ -2141,12 +2245,12 @@ function renderCopilotAction(id, kind, onChange, options = {}) {
     } else if (!loading) {
       status.textContent = config.idleStatus;
     }
-    if (running && polling === null) polling = window.setInterval(() => { if (!pending) refresh(); }, 1000);
+    if (running && polling === null) polling = window.setInterval(() => { if (!pending) return refresh(); }, 1000);
     if (!running) stopPolling();
     onChange();
   }
   function showError(error) {
-    if (disposed) return;
+    if (!current()) return;
     status.className = 'error';
     status.setAttribute('role', 'alert');
     status.textContent = error.message;
@@ -2156,25 +2260,25 @@ function renderCopilotAction(id, kind, onChange, options = {}) {
     onChange();
   }
   async function refresh() {
-    if (disposed || pending) return;
+    if (!current() || pending) return;
     const request = revision;
     pending = true;
     try {
       const data = await api(endpoint);
-      if (disposed || request !== revision) return;
+      if (!current() || request !== revision) return;
       job = data.job;
       loading = false;
       trackingError = '';
       retry.hidden = true;
       update();
     } catch (error) {
-      if (request === revision) { loading = false; showError(error); }
+      if (current() && request === revision) { loading = false; showError(error); }
     } finally {
       pending = false;
     }
   }
   async function change(action) {
-    if (busy || disposed) return;
+    if (busy || !current()) return;
     if (action === 'start' && options.startBody && !options.startBody()) {
       showError(new Error(options.startError ?? 'Choisis TI ou TI MIG avant de lancer la vérification.'));
       return;
@@ -2189,7 +2293,7 @@ function renderCopilotAction(id, kind, onChange, options = {}) {
       const data = await api(`${endpoint}${action === 'cancel' ? '/cancel' : ''}`, {
         method: 'POST', body: action === 'start' && options.startBody ? options.startBody() : {},
       });
-      if (disposed) return;
+      if (!current()) return;
       job = data.job;
       loading = false;
       trackingError = '';
@@ -2197,6 +2301,7 @@ function renderCopilotAction(id, kind, onChange, options = {}) {
       busy = false;
       update();
     } catch (error) {
+      if (!current()) return;
       busy = false;
       update();
       showError(error);
@@ -2214,7 +2319,7 @@ function renderCopilotAction(id, kind, onChange, options = {}) {
     }
   };
   void refresh();
-  return { panel, start, cancel, dispose, change, refreshControls: update, snapshot: () => ({ kind, job, loading, busy, error: trackingError }) };
+  return { panel, permission, start, cancel, dispose, change, refresh, refreshControls: update, snapshot: () => ({ kind, job, loading, busy, error: trackingError }) };
 }
 
 function renderDeploymentAction(id, subject) {
@@ -2250,6 +2355,10 @@ function renderDeploymentAction(id, subject) {
 }
 
 function openDeployment(subject, item) {
+  if (subject === 'pullrequests') {
+    trackInlineDeployment(subject, item).open();
+    return;
+  }
   const isPr = subject === 'pullrequests';
   const content = h('div', { class: 'analysis-page' }, [
     h('div', { class: 'page-header' }, [
@@ -2262,6 +2371,162 @@ function openDeployment(subject, item) {
   const deployment = renderDeploymentAction(item.id, subject);
   content.appendChild(deployment.panel);
   disposeCopilotView = deployment.dispose;
+}
+
+function trackInlineDeployment(subject, item) {
+  const connection = state.azureConnectionRevision;
+  const account = state.azure?.accountKey;
+  for (const tracker of inlineDeployments.values()) {
+    if (!tracker.current()) tracker.dispose();
+  }
+  const key = JSON.stringify([connection, account, subject, item.id]);
+  if (inlineDeployments.has(key)) return inlineDeployments.get(key);
+  let action;
+  let selectedEnvironment = '';
+  let notification = null;
+  let notificationVersion = '';
+  let dialog = null;
+  let dialogMode = null;
+  let controls = null;
+  let lastPrompted = null;
+  let disposed = false;
+  const current = () => !disposed && connection === state.azureConnectionRevision && account === state.azure?.accountKey;
+  const dispose = () => {
+    disposed = true;
+    action?.dispose();
+    dialog?.close();
+    notification?.remove();
+    inlineDeployments.delete(key);
+  };
+  function show(mode) {
+    if (!current()) { dispose(); return; }
+    if (mode === 'permission') lastPrompted = action.snapshot().job?.permission?.id;
+    const opener = document.activeElement?.actionTrigger ?? document.activeElement;
+    inlineDeploymentDialog?.close();
+    closeOpenActions?.();
+    const modal = h('dialog', { class: 'implementation-dialog copilot-panel deployment-dialog', 'aria-labelledby': 'deployment-dialog-heading' });
+    dialog = inlineDeploymentDialog = modal;
+    dialogMode = mode;
+    modal.appendChild(h('h2', { id: 'deployment-dialog-heading' }, `${mode === 'permission' ? 'Autorisation requise' : 'Déploiement'} · PR !${item.id}`));
+    const itemTitle = h('p', { class: 'muted deployment-item-title' }, item.title);
+    modal.appendChild(mode === 'permission'
+      ? h('details', { class: 'deployment-item-context' }, [h('summary', {}, 'Contexte de la PR'), itemTitle])
+      : itemTitle);
+    const close = h('button', { type: 'button', onclick: () => modal.close() }, mode === 'permission' ? 'Décider plus tard' : 'Fermer');
+    if (mode === 'permission') {
+      modal.appendChild(action.permission);
+      const error = h('p', { class: 'error', role: 'alert' });
+      modal.appendChild(error);
+      controls = { permissionError: error };
+      modal.appendChild(h('p', { class: 'muted' }, 'Fermer laisse la demande en attente. Retrouve-la dans la notification de déploiement.'));
+    } else {
+      const environment = h('select', { id: 'deployment-environment', 'aria-label': 'Environnement de déploiement' }, [
+        h('option', { value: '' }, 'Choisir un environnement'),
+        h('option', { value: 'TI' }, 'TI'),
+        h('option', { value: 'TI MIG' }, 'TI MIG'),
+      ]);
+      environment.value = selectedEnvironment;
+      environment.addEventListener('change', () => { selectedEnvironment = environment.value; });
+      const error = h('p', { class: 'error', role: 'alert' });
+      const confirm = h('button', { type: 'submit', class: 'primary' }, 'Vérifier le déploiement');
+      const form = h('form', { class: 'deployment-environment-form' }, [
+        h('label', { for: 'deployment-environment' }, 'Environnement'),
+        h('div', { class: 'deployment-environment-controls' }, [environment, confirm]),
+        error,
+      ]);
+      form.addEventListener('submit', (event) => {
+        event.preventDefault();
+        if (!current() || action.snapshot().busy || action.snapshot().loading || action.snapshot().job?.status === 'running') return;
+        selectedEnvironment = environment.value;
+        if (!['TI', 'TI MIG'].includes(selectedEnvironment)) {
+          error.textContent = 'Choisis TI ou TI MIG avant de lancer la vérification.';
+          environment.focus();
+          return;
+        }
+        modal.close();
+        void action.change('start');
+      });
+      modal.appendChild(h('p', { class: 'muted' }, 'Choisis la cible. La vérification continue en arrière-plan, sans quitter cette page.'));
+      modal.appendChild(form);
+      modal.appendChild(action.panel);
+      modal.appendChild(action.cancel);
+      controls = { environment, confirm };
+    }
+    modal.appendChild(close);
+    modal.addEventListener('close', () => {
+      if (inlineDeploymentDialog === modal) inlineDeploymentDialog = null;
+      if (dialog === modal) { dialog = null; dialogMode = null; controls = null; }
+      modal.remove();
+      if (opener?.isConnected) opener.focus();
+    });
+    appEl.appendChild(modal);
+    modal.showModal();
+    update();
+    if (modal.open) (mode === 'permission' ? action.permission.querySelector('button') : controls?.environment)?.focus();
+  }
+  function update() {
+    if (!action) return;
+    if (!current()) { dispose(); return; }
+    const snapshot = action.snapshot();
+    const job = snapshot.job;
+    if (!selectedEnvironment && ['TI', 'TI MIG'].includes(job?.environment)) {
+      selectedEnvironment = job.environment;
+      if (controls?.environment) controls.environment.value = selectedEnvironment;
+    }
+    if (controls?.permissionError) controls.permissionError.textContent = snapshot.error;
+    if (controls?.confirm) {
+      controls.confirm.disabled = snapshot.loading || snapshot.busy || job?.status === 'running';
+      controls.environment.disabled = snapshot.busy || job?.status === 'running';
+      controls.confirm.textContent = job?.status === 'completed' ? 'Relancer la vérification' : 'Vérifier le déploiement';
+    }
+    for (const entry of deploymentIndicators) {
+      if (entry.subject === subject && entry.id === item.id && !snapshot.loading) {
+        updateDeploymentIndicator(entry, job ? { ...job, verdict: job.deploymentVerdict } : null, snapshot.error);
+      }
+    }
+    const version = JSON.stringify([job?.id, job?.status, job?.permission?.id, snapshot.error, snapshot.busy]);
+    if ((job || snapshot.error || snapshot.busy) && notificationVersion !== version) {
+      notificationVersion = version;
+      notification?.remove();
+      const message = snapshot.error ? `Suivi interrompu : ${snapshot.error}`
+        : job?.permission ? 'Copilot attend ton autorisation.'
+          : snapshot.busy ? 'Lancement de la vérification…'
+            : job?.status === 'running' ? 'Vérification en cours.'
+              : job?.status === 'completed' ? 'Vérification terminée.'
+                : job?.status === 'cancelled' ? 'Vérification annulée.' : 'La vérification a échoué.';
+      notification = h('div', { class: 'deployment-notification toast', role: snapshot.error || job?.status === 'failed' ? 'alert' : 'status' }, [
+        h('div', { class: 'toast-body' }, [
+          h('strong', {}, `Déploiement · PR !${item.id}${job?.environment ? ` · ${job.environment}` : ''}`),
+          h('span', {}, message),
+          h('button', { type: 'button', onclick: () => show(action.snapshot().job?.permission ? 'permission' : 'result') },
+            job?.permission ? 'Répondre à la demande' : 'Voir le suivi'),
+        ]),
+        ...(!snapshot.busy && job?.status !== 'running' ? [
+          h('button', { type: 'button', class: 'toast-close', 'aria-label': 'Fermer la notification de déploiement', onclick: dispose }, '×'),
+        ] : []),
+      ]);
+      if (!deploymentNotificationRegion) {
+        deploymentNotificationRegion = h('div', { class: 'toast-region deployment-notifications', 'aria-label': 'Suivi des déploiements' });
+        appEl.appendChild(deploymentNotificationRegion);
+      }
+      deploymentNotificationRegion.appendChild(notification);
+    }
+    if (dialogMode === 'permission' && !job?.permission) dialog?.close();
+    if (job?.permission && job.permission.id !== lastPrompted
+      && (!document.body.querySelector('dialog[open]') || (dialog?.open && dialogMode === 'result'))) {
+      lastPrompted = job.permission.id;
+      show('permission');
+    }
+  }
+  const tracker = { current, dispose, open: () => show(action.snapshot().job?.permission ? 'permission' : 'result') };
+  inlineDeployments.set(key, tracker);
+  action = renderCopilotAction(item.id, 'deploiement', update, {
+    subject, separatePermissions: true, onStale: dispose,
+    startBody: () => ['TI', 'TI MIG'].includes(selectedEnvironment)
+      ? { environment: selectedEnvironment, azureConnectionRevision: connection } : null,
+  });
+  action.panel.open = true;
+  return tracker;
 }
 
 // ---------- investigation des bugs ----------
@@ -3053,12 +3318,26 @@ function calendarTaskPicker(tasks, entries, start, editing) {
     list.hidden = false;
     input.setAttribute('aria-expanded', 'true');
   }
-  input.addEventListener('focus', renderList);
+  input.addEventListener('focus', () => {
+    // En édition, le focus (modale, retour clavier) n'est pas une intention
+    // de changer de tâche. La découverte au focus reste utile en création.
+    if (!editing) renderList();
+  });
   input.addEventListener('click', () => { if (list.hidden) renderList(); });
   input.addEventListener('input', () => { selected = null; renderList(); });
-  input.addEventListener('blur', close);
+  input.addEventListener('blur', (event) => {
+    // Dans le formulaire, le clic ferme la liste après activation du contrôle :
+    // la remise en page ne doit pas déplacer sa cible entre appui et relâchement.
+    if (!input.form?.contains(event.relatedTarget)) close();
+  });
   input.addEventListener('keydown', (event) => {
-    if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+    if (event.key === 'Tab') {
+      close();
+    } else if (event.key === 'Escape' && !list.hidden) {
+      event.preventDefault();
+      event.stopPropagation();
+      close();
+    } else if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
       event.preventDefault();
       if (list.hidden) renderList();
       if (!options.length) return;
@@ -3076,7 +3355,7 @@ function calendarTaskPicker(tasks, entries, start, editing) {
   return { element: h('div', { class: 'calendar-field calendar-task-field' }, [
     h('label', { for: 'calendar-task' }, 'Tâche Azure DevOps ou saisie manuelle'),
     h('div', { class: 'calendar-task-picker' }, [input, list]),
-  ]), input, selected: () => selected };
+  ]), input, close, selected: () => selected };
 }
 function openCalendarForm(opener) {
   const { entries, range } = state.calendar;
@@ -3101,8 +3380,8 @@ function openCalendarForm(opener) {
   const form = h('form', { class: 'calendar-form' }, [
     h('h2', { id: 'calendar-dialog-heading' }, editing ? 'Modifier l’entrée' : 'Ajouter une tâche'),
     h('div', { class: 'calendar-fields' }, [
-      h('label', { class: 'calendar-field' }, [h('span', {}, 'Jour'), dateInput]),
       picker.element,
+      h('label', { class: 'calendar-field' }, [h('span', {}, 'Jour'), dateInput]),
       h('label', { class: 'calendar-field calendar-hours-field' }, [h('span', {}, 'Heures (facultatif)'), hours]),
     ]),
     !state.azure ? h('p', { class: 'muted' }, 'Les tâches Azure ne sont pas chargées. La saisie manuelle reste disponible.') : h('span'),
@@ -3112,6 +3391,9 @@ function openCalendarForm(opener) {
       h('button', { type: 'button', onclick: () => { if (!submit.disabled) closeForm(); } }, 'Annuler'),
     ]),
   ]);
+  form.addEventListener('click', (event) => {
+    if (!picker.element.contains(event.target)) picker.close();
+  });
   form.addEventListener('submit', async (event) => {
     event.preventDefault();
     const item = picker.selected();
@@ -3166,6 +3448,8 @@ function openCalendarForm(opener) {
   appEl.appendChild(dialog);
   dialog.showModal();
   picker.input.focus();
+  picker.input.setSelectionRange?.(0, 0);
+  picker.input.scrollLeft = 0;
 }
 
 function renderCalendar() {
@@ -3786,6 +4070,11 @@ function renderRackRow(item, contextOnly = false, toggle = null, group = { item,
   });
   const workload = showRepositories && !isSubtask ? detectWorkload(item.title) : null;
   const note = renderNoteButton('workitem', item);
+  const linkedPrs = h('button', {
+    type: 'button', 'data-action-label': 'PR liées', 'data-action-icon': 'pull',
+    'aria-label': `PR liées à l’élément #${item.id}`,
+    onclick: () => openLinkedPullRequests(item, linkedPrs.actionTrigger),
+  }, 'PR liées');
   const creator = showRepositories && !isSubtask && item.type ? renderSubtaskCreator(item) : null;
   const titleContent = [titleLink, ...(toggle ? [toggle] : []), effortIndicator];
   const row = strip({
@@ -3803,7 +4092,7 @@ function renderRackRow(item, contextOnly = false, toggle = null, group = { item,
       ...(showRepositories ? renderTimeCells(group, isSubtask) : []),
       h('span', { class: 'c-when' }, relativeTime(item.changedDate)),
       h('span', { class: 'c-actions' }, [renderRowActions(`#${item.id}`, [
-        ...(creator ? [creator.button] : []), note,
+        ...(creator ? [creator.button] : []), note, linkedPrs,
         ...(showRepositories && !isSubtask ? renderRepositoryActions(item) : []),
       ]), ...(creator ? [creator.dialog] : [])]),
     ],
@@ -3813,6 +4102,72 @@ function renderRackRow(item, contextOnly = false, toggle = null, group = { item,
   row.children[1].setAttribute('role', 'presentation');
   for (const cell of row.children[1].children) cell.setAttribute('role', 'cell');
   return row;
+}
+
+let linkedPrDialog = null;
+function openLinkedPullRequests(item, opener) {
+  if (linkedPrDialog?.open) linkedPrDialog.close();
+  closeOpenActions?.();
+  const revision = state.azureConnectionRevision;
+  const account = state.azure?.accountKey;
+  let request = 0;
+  const dialog = h('dialog', { class: 'implementation-dialog linked-pr-dialog', 'aria-labelledby': 'linked-pr-heading' });
+  linkedPrDialog = dialog;
+  const content = h('div', { class: 'linked-pr-content', 'aria-live': 'polite' });
+  const close = h('button', { type: 'button', onclick: () => dialog.close() }, 'Fermer');
+  const current = (generation) => dialog.open && linkedPrDialog === dialog && generation === request
+    && revision === state.azureConnectionRevision && account === state.azure?.accountKey;
+  const load = async () => {
+    const generation = ++request;
+    if (content.contains(document.activeElement)) close.focus();
+    content.innerHTML = '';
+    content.appendChild(h('p', { role: 'status' }, 'Chargement des PR liées…'));
+    try {
+      const data = await api(`/api/azure-devops/workitems/${item.id}/pullrequests?revision=${encodeURIComponent(revision ?? '')}`);
+      if (!current(generation)) return;
+      if (data.azureConnectionRevision !== revision || !Array.isArray(data.pullRequests)) throw new Error('Réponse inattendue.');
+      content.innerHTML = '';
+      if (!data.pullRequests.length) {
+        content.appendChild(h('p', { role: 'status' }, 'Aucune PR liée à cet élément.'));
+        return;
+      }
+      const list = h('ul', { class: 'linked-pr-list' });
+      const statuses = new Map([['active', 'Active'], ['completed', 'Terminée'], ['abandoned', 'Abandonnée']]);
+      for (const pr of data.pullRequests) {
+        const status = statuses.get(pr.status) || (pr.status ? `Inconnu (${pr.status})` : 'Indisponible');
+        const link = h('a', { href: pr.url, target: '_blank', rel: 'noopener noreferrer' }, `!${pr.id} · ${pr.title}`);
+        list.appendChild(h('li', {}, [link, h('p', { class: 'muted' }, `${pr.project || 'Projet indisponible'} · ${pr.repository || 'Dépôt indisponible'} · ${status}`)]));
+      }
+      content.appendChild(list);
+    } catch (error) {
+      if (!current(generation)) return;
+      content.innerHTML = '';
+      content.appendChild(h('p', { class: 'error', role: 'alert' }, `Impossible de charger les PR liées : ${error.message}`));
+      content.appendChild(h('button', { type: 'button', onclick: load }, 'Réessayer'));
+    }
+  };
+  dialog.appendChild(h('h2', { id: 'linked-pr-heading' }, `PR liées · #${item.id}`));
+  dialog.appendChild(h('p', { class: 'muted linked-pr-item-title' }, item.title));
+  dialog.appendChild(content);
+  dialog.appendChild(close);
+  dialog.addEventListener('keydown', (event) => {
+    if (event.key !== 'Tab') return;
+    const controls = [...dialog.querySelectorAll('a[href], button:not([disabled])')];
+    if (!controls.length) return;
+    const first = controls[0], last = controls[controls.length - 1];
+    if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last.focus(); }
+    else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first.focus(); }
+  });
+  dialog.addEventListener('close', () => {
+    request++;
+    if (linkedPrDialog === dialog) linkedPrDialog = null;
+    dialog.remove();
+    opener?.focus();
+  });
+  appEl.appendChild(dialog);
+  dialog.showModal();
+  close.focus();
+  void load();
 }
 
 function renderSubtaskCreator(item) {
@@ -4415,12 +4770,16 @@ function refreshAzure() {
     .then((data) => {
       if (generation !== azureGeneration) return;
       if (state.azureConnectionRevision !== data.azureConnectionRevision || state.azure?.accountKey !== data.accountKey) {
+        if (linkedPrDialog?.open) linkedPrDialog.close();
+        if (state.azureConnectionRevision !== data.azureConnectionRevision
+          || (state.azure?.accountKey && state.azure.accountKey !== data.accountKey)) resetStatistics();
         analysisCache.clear();
         pullRequestHistory = null;
         clearRepositoryTracking();
       }
       state.azureConnectionRevision = data.azureConnectionRevision;
       updateAzure(data);
+      warmStatistics();
       saveAzureCache(data);
       state.azureError = null;
       state.azureLoadedAt = Date.now();
@@ -4442,7 +4801,7 @@ function refreshAzure() {
 }
 
 function refreshPullRequestHistory(force = false) {
-  const history = pullRequestHistory ?? (pullRequestHistory = { data: null, error: null, loadedAt: 0, request: null });
+  const history = pullRequestHistory ?? (pullRequestHistory = { data: null, error: null, loadedAt: 0, request: null, week: 0 });
   if (history.request || (!force && (history.error || (history.loadedAt
     && Date.now() - history.loadedAt < AZURE_REFRESH_INTERVAL
     && new Date(history.loadedAt).toDateString() === new Date().toDateString())))) return history.request;
@@ -4462,6 +4821,7 @@ function refreshPullRequestHistory(force = false) {
           && ['active', 'completed', 'abandoned'].includes(pr.status) && Number.isFinite(Date.parse(pr.creationDate)))) {
         throw new Error('Historique des PR invalide. Réessaie avec Actualiser.');
       }
+      if (history.data && new Date(history.data.startDate).getTime() !== new Date(data.startDate).getTime()) history.week = 0;
       history.data = data;
       history.loadedAt = Date.now();
     })
@@ -4498,6 +4858,7 @@ function renderOverview({ focus, refresh = true } = {}) {
   repositoryIndicators = [];
   effortIndicators = [];
   deploymentIndicators = [];
+  clearDeploymentPolling();
   clearInvestigationPolling();
   investigationIndicators = [];
   const disconnected = azureDisconnected();
@@ -4505,6 +4866,7 @@ function renderOverview({ focus, refresh = true } = {}) {
     refreshAzure();
   }
   const d = state.azure;
+  let deploymentAutoError = null;
 
   const refreshIcon = icon('refresh', { size: 14 });
   refreshIcon.setAttribute('aria-hidden', 'true');
@@ -4670,10 +5032,72 @@ function renderOverview({ focus, refresh = true } = {}) {
       const pipelineUnknown = (pr.pipelines ?? []).some((pipeline) => pipeline.freshness === 'unknown' || (pipeline.freshness === 'current' && pipeline.status === 'unknown'));
       const plural = (n, word) => `${n} ${word}${n > 1 ? 's' : ''}`;
       const blockerOf = (kind) => (pr.policyBlockers ?? []).find((blocker) => blocker.kind === kind);
-      const openThreads = pr.unresolvedThreadsAvailable === true && Number.isSafeInteger(pr.unresolvedThreadCount) ? pr.unresolvedThreadCount : null;
+      const openThreads = pr.unresolvedThreadsAvailable === true && Number.isSafeInteger(pr.unresolvedThreadCount) && pr.unresolvedThreadCount >= 0 ? pr.unresolvedThreadCount : null;
       const missingApprovals = approvals !== null && required !== null ? Math.max(required - approvals, 0) : null;
       const buildBlocker = blockerOf('build');
       const statusBlocker = blockerOf('status');
+      const requiredPolicies = pr.requiredReviewerPolicies ?? [];
+      const requiredReviewers = pr.requiredReviewers ?? [];
+      const reviewerForId = (id) => requiredReviewers.find((reviewer) => reviewer.id.toLowerCase() === id.toLowerCase());
+      const reviewerDescription = (reviewer) => reviewer?.displayName
+        ? `${reviewer.isContainer === true ? 'groupe ' : ''}${reviewer.displayName}` : 'nom indisponible';
+      const reviewerVisibleName = (reviewer) => reviewer?.displayName
+        ? reviewer.isContainer === true ? reviewer.displayName.replace(/^\[[^\]]+\]\\/, '') : reviewer.displayName
+        : null;
+      const requiredPolicyDetails = requiredPolicies.map((policy) => {
+        const minimum = Number.isSafeInteger(policy.minimumApproverCount) ? `minimum ${plural(policy.minimumApproverCount, 'approbation')}` : 'minimum indisponible';
+        const candidates = policy.requiredReviewerIds?.length
+          ? policy.requiredReviewerIds.map((id) => reviewerDescription(reviewerForId(id))).join(', ') : 'réviseurs non précisés';
+        return `Règle de réviseurs obligatoires : ${minimum} · ${candidates}`;
+      });
+      const pendingRequiredReviewers = [...new Map(requiredPolicies.flatMap((policy) => policy.requiredReviewerIds ?? [])
+        .map((id) => [id.toLowerCase(), reviewerForId(id)])
+        .filter((entry) => entry[1]?.displayName && entry[1].vote !== 5 && entry[1].vote !== 10)).values()];
+      const visibleNameCounts = new Map();
+      for (const reviewer of pendingRequiredReviewers) {
+        const name = reviewerVisibleName(reviewer);
+        if (name) visibleNameCounts.set(name, (visibleNameCounts.get(name) ?? 0) + 1);
+      }
+      const requiredNames = pendingRequiredReviewers.map((reviewer) => {
+        const visibleName = reviewerVisibleName(reviewer);
+        const name = reviewer.isContainer === true && visibleNameCounts.get(visibleName) > 1
+          ? reviewer.displayName : visibleName;
+        const source = `${reviewer.isContainer === true ? 'groupe' : reviewer.isContainer === false ? 'personne' : 'réviseur'} « ${name} »`;
+        const policies = requiredPolicies.filter((policy) => policy.requiredReviewerIds?.some((id) => id.toLowerCase() === reviewer.id.toLowerCase()));
+        // Un minimum s'applique à toute la règle, pas nécessairement à chacun de ses réviseurs.
+        // Même pour un seul groupe, son vote ne donne pas le nombre de votes déjà acquis.
+        const minimum = policies.length && policies.every((policy) => policy.requiredReviewerIds?.length === 1
+          && Number.isSafeInteger(policy.minimumApproverCount) && policy.minimumApproverCount > 0)
+          ? Math.max(...policies.map((policy) => policy.minimumApproverCount)) : null;
+        return { source, minimum, name, isGroup: reviewer.isContainer === true };
+      }).filter(Boolean);
+      const joinSources = (items) => items.length === 1 ? items[0] : `${items.slice(0, -1).join(', ')} et ${items[items.length - 1]}`;
+      // Sans approbation comptée, les minimums connus peuvent être affichés comme demandes.
+      // Dès qu'il existe déjà des approbations globales, leur répartition par groupe est inconnue.
+      const showGroupMinimums = approvals === 0 && requiredNames.length
+        && requiredNames.every(({ minimum, isGroup }) => minimum !== null && isGroup);
+      const groupApprovalCopy = showGroupMinimums
+        ? `Il te manque au minimum : ${joinSources(requiredNames.map(({ name, minimum }, index) => `${index ? minimum : plural(minimum, 'approbation')} de « ${name} »`))}.`
+        : null;
+      const groupApprovalDisplay = showGroupMinimums
+        ? h('span', {}, [
+          'Il te manque au minimum : ',
+          ...requiredNames.flatMap(({ name, minimum }, index) => [
+            ...(index ? [index === requiredNames.length - 1 ? ' et ' : ', '] : []),
+            h('strong', {}, index ? String(minimum) : plural(minimum, 'approbation')),
+            ` de « ${name} »`,
+          ]),
+          '.',
+        ])
+        : null;
+      const requiredText = requiredNames.length && requiredNames.every(({ isGroup }) => isGroup)
+        ? groupApprovalCopy ?? `Révision obligatoire en attente : ${joinSources(requiredNames.map(({ source }) => source))}`
+        : requiredNames.length
+          ? requiredNames.every(({ minimum }) => minimum !== null)
+            ? joinSources(requiredNames.map(({ source, minimum }, index) => `${index ? 'minimum' : 'Minimum'} ${plural(minimum, 'approbation')} requise${minimum > 1 ? 's' : ''} ${source.startsWith('personne ') ? 'de la' : 'du'} ${source}`))
+            : `Révision obligatoire en attente : ${joinSources(requiredNames.map(({ source }) => source))}`
+          : requiredPolicies.length ? 'Approbations obligatoires en attente'
+            : missingApprovals === 1 ? 'Il vous manque 1 approbation obligatoire' : 'Réviseur obligatoire en attente';
       const mergeBlockers = [
         ...(pr.mergeStatus === 'conflicts' ? [{ text: 'Conflits', className: 'failed' }] : []),
         ...(pr.mergeStatus === 'rejected' || pr.mergeStatus === 'failure' ? [{ text: 'Fusion refusée par Azure', className: 'failed' }] : []),
@@ -4681,12 +5105,12 @@ function renderOverview({ focus, refresh = true } = {}) {
         ...(failedChecks.length || pipelineFailed || buildBlocker?.status === 'blocked' ? [{ text: 'Build en échec', className: 'failed' }] : []),
         ...(statusBlocker?.status === 'blocked' && !failedChecks.length ? [{ text: 'Statut requis en échec', className: 'failed' }] : []),
         ...(pr.isDraft ? [{ text: 'MR en brouillon', className: 'pending' }] : []),
-        ...(missingApprovals ? [{ text: `Manque ${plural(missingApprovals, 'approbation')}`, className: 'pending' }]
-          : missingApprovals === null && blockerOf('approvals') ? [{ text: 'Approbations manquantes', className: 'pending' }] : []),
-        ...(blockerOf('requiredReviewers') ? [{ text: 'Réviseur obligatoire en attente', className: 'pending' }] : []),
+        ...(blockerOf('requiredReviewers') ? [{ text: requiredText, displayText: groupApprovalDisplay, className: 'pending' }] : []),
+        ...(missingApprovals && (pr.policyBlockers === undefined || blockerOf('approvals')) ? [{ text: `Manque ${plural(missingApprovals, 'approbation')}`, className: 'pending' }]
+          : blockerOf('approvals') ? [{ text: 'Règle des approbations non satisfaite', className: 'pending' }] : []),
         ...(voteCounts?.waitingForAuthor ? [{ text: 'Changements demandés', className: 'pending' }] : []),
-        ...(openThreads && (blockerOf('comments') || pr.policyBlockers === undefined) ? [{ text: `${plural(openThreads, 'commentaire')} à résoudre`, className: 'pending' }]
-          : blockerOf('comments') ? [{ text: 'Commentaires à résoudre', className: 'pending' }] : []),
+        ...(openThreads && (blockerOf('comments') || pr.policyBlockers === undefined) ? [{ kind: 'comments', text: `${plural(openThreads, 'commentaire')} à résoudre`, className: 'pending' }]
+          : blockerOf('comments') ? [{ kind: 'comments', text: 'Règle des commentaires non satisfaite', className: 'pending' }] : []),
         ...(blockerOf('workItems') ? [{ text: 'Élément de travail à lier', className: 'pending' }] : []),
         ...(!failedChecks.length && !pipelineFailed && buildBlocker?.status !== 'blocked' && (pendingChecks.length || pipelinePending || buildBlocker?.status === 'pending') ? [{ text: 'Build en cours', className: 'pending' }] : []),
         ...(statusBlocker?.status === 'pending' && !pendingChecks.length ? [{ text: 'Statut requis en attente', className: 'pending' }] : []),
@@ -4696,24 +5120,29 @@ function renderOverview({ focus, refresh = true } = {}) {
       // Les anciennes réponses du serveur ne donnent que l’état agrégé des politiques.
       if (!mergeBlockers.length && pr.policyStatus === 'blocked') mergeBlockers.push({ text: 'Règle bloquante non satisfaite', className: 'failed' });
       if (!mergeBlockers.length && pr.policyStatus === 'pending') mergeBlockers.push({ text: 'Règles en évaluation', className: 'pending' });
-      const reasons = [mergeLabel.text, approvalText, ...checkSignals.map((signal) => signal.text), unresolvedLabel, ...pipelineReasons];
+      const reasons = [mergeBlockers.length && mergeLabel.className === 'passed' ? 'Fusion bloquée' : mergeLabel.text,
+        approvalText, ...requiredPolicyDetails, ...checkSignals.map((signal) => signal.text), unresolvedLabel, ...pipelineReasons];
       const combinedClass = mergeBlockers.some((blocker) => blocker.className === 'failed') ? 'failed'
         : mergeBlockers.length ? 'pending'
           : mergeLabel.className !== 'passed' || pr.isDraft !== false || approvals === null || pr.checksAvailable !== true || !observedChecks.length || unknownChecks.length || pipelineUnknown || pr.unresolvedThreadsAvailable !== true || !Number.isSafeInteger(pr.unresolvedThreadCount) || pr.unresolvedThreadCount < 0 || pr.pipelinesAvailable !== true ? 'unavailable' : 'passed';
-      const shownBlockers = mergeBlockers.slice(0, 2).map((blocker) => blocker.text);
       const combinedText = mergeBlockers.length
-        ? `${shownBlockers.join(' · ')}${mergeBlockers.length > 2 ? ` · +${mergeBlockers.length - 2}` : ''}`
+        ? mergeBlockers[0].text
         : combinedClass === 'passed' ? 'Fusion possible' : 'À vérifier';
       const combinedStatus = {
         text: mergeBlockers.length
           ? `Fusion bloquée par : ${mergeBlockers.map((blocker) => blocker.text).join(' · ')}. Détails : ${reasons.join(' · ')}`
           : `${combinedText} : ${reasons.join(' · ')}`,
         className: combinedClass,
+        displayText: mergeBlockers[0]?.displayText,
       };
-      const commentsStatus = pr.unresolvedThreadsAvailable === true && Number.isSafeInteger(pr.unresolvedThreadCount) && pr.unresolvedThreadCount >= 0
-        ? pr.unresolvedThreadCount === 0 ? { text: 'Aucun commentaire à traiter', className: 'passed' }
-          : { text: `${pr.unresolvedThreadCount} à traiter`, className: 'pending' }
-        : { text: 'Commentaires indisponibles', className: 'unavailable' };
+      const commentsBlocker = mergeBlockers.find((blocker) => blocker.kind === 'comments');
+      const commentsStatus = commentsBlocker && !openThreads
+        ? { text: `${openThreads === 0 ? 'Aucun commentaire à traiter' : 'Commentaires indisponibles'} · règle des commentaires non satisfaite`, visibleText: 'Règle commentaires à vérifier', className: 'pending' }
+        : openThreads === 0 ? { text: 'Aucun commentaire à traiter', className: 'passed' }
+          : openThreads !== null ? commentsBlocker
+            ? { text: `${plural(openThreads, 'commentaire')} à traiter · ${blockerOf('comments') ? 'règle des commentaires non satisfaite' : 'fusion en attente'}`, visibleText: `${openThreads} à traiter`, className: 'pending' }
+            : { text: `${openThreads} à traiter`, className: 'pending' }
+            : { text: 'Commentaires indisponibles', className: 'unavailable' };
       const myCommentsStatus = pr.unresolvedThreadsAvailable === true && Number.isSafeInteger(pr.myOpenThreadCount)
         ? pr.myOpenThreadCount === 0 ? { text: 'Aucun de mes commentaires ouvert', className: 'passed' }
           : { text: `${pr.myOpenThreadCount} ouvert${pr.myOpenThreadCount > 1 ? 's' : ''}`, className: 'pending' }
@@ -4725,9 +5154,9 @@ function renderOverview({ focus, refresh = true } = {}) {
       const statusCell = (signal, visibleText) => h('div', { class: 'pr-review-meta pr-status-list' },
         [statusElement(signal), ...(visibleText ? [h('span', { class: signal.className }, visibleText)] : [])]);
       // Soit l’icône seule quand tout va bien, soit le texte coloré seul quand il reste une action.
-      const reviewCell = (signal, visibleText) => signal.className === 'passed' ? statusCell(signal, '')
+      const reviewCell = (signal, visibleText, accessibleDetails = false) => signal.className === 'passed' ? statusCell(signal, '')
         : h('div', { class: 'pr-review-meta pr-status-list' },
-          h('span', { class: `pr-status-text ${signal.className}`, title: signal.text }, visibleText || signal.text));
+          h('span', { class: `pr-status-text ${signal.className}`, title: signal.text, ...(accessibleDetails ? { role: 'img', 'aria-label': signal.text, tabindex: '0' } : {}) }, visibleText || signal.text));
       const row = strip({
         clipFlag: newComments ? 'new' : null,
         href: null,
@@ -4739,9 +5168,9 @@ function renderOverview({ focus, refresh = true } = {}) {
             reviewCell(myVoteStatus, myVoteStatus.text),
             reviewCell(myCommentsStatus, myCommentsStatus.text),
           ] : [
-            reviewCell(commentsStatus, commentsStatus.text),
+            reviewCell(commentsStatus, commentsStatus.visibleText || commentsStatus.text, true),
           ]),
-          reviewCell(combinedStatus, combinedText),
+          reviewCell(combinedStatus, combinedStatus.displayText || combinedText, true),
           h('div', { class: 'c-actions' }, renderRowActions(`la PR !${pr.id}`, review ? [renderNoteButton('pullrequest', pr)] : [renderPullRequestReviewCopy(pr), renderNoteButton('pullrequest', pr)])),
         ],
       });
@@ -4770,34 +5199,73 @@ function renderOverview({ focus, refresh = true } = {}) {
 
   function renderPullRequestHistory() {
     const history = pullRequestHistory;
-    const section = h('section', { class: 'pr-history', 'aria-label': 'Mes PR récentes' }, [h('h2', {}, 'Mes PR récentes · 10 jours ouvrables')]);
+    const section = h('section', { class: 'pr-history', 'aria-label': 'Mes PR récentes' }, [h('h2', {}, 'Mes PR récentes · 4 semaines')]);
+    const autoError = h('p', { class: 'error', role: 'alert' });
+    deploymentAutoError = autoError;
+    section.appendChild(autoError);
     if (history?.error) section.appendChild(h('p', { class: 'error', role: 'alert' }, history.error));
     if (!history?.data) {
       if (history?.request) section.appendChild(h('p', { class: 'muted', role: 'status' }, 'Chargement des PR récentes…'));
       return section;
     }
-    const { startDate, endDate, pullRequests, errors } = history.data;
+    const { endDate, pullRequests, errors } = history.data;
     const formatDate = (date) => new Date(date).toLocaleDateString('fr-CA', { day: 'numeric', month: 'short', year: 'numeric' });
-    section.appendChild(h('p', { class: 'muted' }, `PR terminées créées du ${formatDate(startDate)} au ${formatDate(endDate)}. Aujourd’hui est inclus s’il est ouvrable ; les fins de semaine ne comptent pas dans les 10 jours.`));
+    section.appendChild(h('p', { class: 'muted' }, `PR terminées créées au cours des 4 semaines, fins de semaine incluses. Données jusqu’au ${formatDate(endDate)}.`));
     for (const error of errors) section.appendChild(h('p', { class: 'error' }, `${error.project} — ${error.section} : ${error.message}`));
+    const dates = h('p', { class: 'pr-history-dates', role: 'status', 'aria-live': 'polite' });
+    const pageBody = h('div', {});
+    const newer = h('button', { type: 'button', onclick: () => changeWeek(-1) }, 'Plus récent');
+    const older = h('button', { type: 'button', onclick: () => changeWeek(1) }, 'Plus ancien');
+    section.appendChild(h('nav', { class: 'pr-history-pagination', 'aria-label': 'Semaines des PR récentes' }, [newer, dates, older]));
     section.appendChild(h('p', { class: 'pr-scroll-hint muted' }, 'Défile horizontalement pour voir les autres colonnes.'));
-    section.appendChild(buildRackBody(pullRequests.filter((pr) => pr.status === 'completed').map((pr) => {
-      const [deployment, actions] = renderDeploymentControl('pullrequests', pr, true);
-      const row = strip({
-        href: null,
-        cells: [
-          h('span', { class: 'c-id' }, `!${pr.id}`),
-          h('span', { class: 'c-title', title: pr.title }, [
-            h('a', { href: pr.url, target: '_blank', rel: 'noopener noreferrer' }, pr.title),
-          ]),
-          h('span', { class: 'c-project', title: pr.repository }, pr.repository),
-          h('time', { class: 'c-when', datetime: pr.creationDate, title: new Date(pr.creationDate).toLocaleString('fr-CA') }, new Date(pr.creationDate).toLocaleDateString('fr-CA', { day: 'numeric', month: 'short' })),
-          h('span', { class: 'c-deployment' }, deployment),
-          h('span', { class: 'c-actions' }, actions),
-        ],
+    section.appendChild(pageBody);
+    function changeWeek(delta) {
+      history.week = Math.max(0, Math.min(3, history.week + delta));
+      renderWeek();
+      if (delta < 0 && newer.disabled) older.focus();
+      if (delta > 0 && older.disabled) newer.focus();
+    }
+    function renderWeek() {
+      deploymentIndicators = deploymentIndicators.filter((entry) => entry.subject !== 'pullrequests');
+      clearDeploymentPolling();
+      autoError.textContent = '';
+      const start = new Date(endDate);
+      start.setHours(0, 0, 0, 0);
+      start.setDate(start.getDate() - (start.getDay() + 6) % 7 - history.week * 7);
+      const next = new Date(start);
+      next.setDate(next.getDate() + 7);
+      const sunday = new Date(start);
+      sunday.setDate(sunday.getDate() + 6);
+      const weekLabels = ['Cette semaine', 'La semaine passée', 'Il y a deux semaines', 'Il y a trois semaines'];
+      dates.innerHTML = '';
+      dates.appendChild(h('strong', {}, weekLabels[history.week]));
+      dates.appendChild(document.createTextNode(` · ${formatDate(start)} au ${formatDate(sunday)}`));
+      newer.disabled = history.week === 0;
+      older.disabled = history.week === 3;
+      pageBody.innerHTML = '';
+      const rows = pullRequests.filter((pr) => {
+        const created = new Date(pr.creationDate).getTime();
+        return pr.status === 'completed' && created >= start.getTime() && created < next.getTime();
+      }).map((pr) => {
+        const [deployment, actions] = renderDeploymentControl('pullrequests', pr, true);
+        return strip({
+          href: null,
+          cells: [
+            h('span', { class: 'c-id' }, `!${pr.id}`),
+            h('span', { class: 'c-title', title: pr.title }, [
+              h('a', { href: pr.url, target: '_blank', rel: 'noopener noreferrer' }, pr.title),
+            ]),
+            h('span', { class: 'c-project', title: pr.repository }, pr.repository),
+            h('time', { class: 'c-when', datetime: pr.creationDate, title: new Date(pr.creationDate).toLocaleString('fr-CA') }, new Date(pr.creationDate).toLocaleDateString('fr-CA', { day: 'numeric', month: 'short' })),
+            h('span', { class: 'c-deployment' }, deployment),
+            h('span', { class: 'c-actions' }, actions),
+          ],
+        });
       });
-      return row;
-    }), { dateLabel: 'Créée le', projectLabel: 'Dépôt', showDeployment: true, showState: false, showActions: true }));
+      pageBody.appendChild(buildRackBody(rows, { dateLabel: 'Créée le', projectLabel: 'Dépôt', showDeployment: true, showState: false, showActions: true, emptyText: 'Aucune PR terminée créée cette semaine dans les projets chargés.' }));
+      if (section.parentElement) void refreshDeploymentIndicators(autoError);
+    }
+    renderWeek();
     return section;
   }
 
@@ -4900,7 +5368,7 @@ function renderOverview({ focus, refresh = true } = {}) {
   for (const update of effortIndicators) update();
   renderShell(focus ?? 'overview', content, true);
   void loadNoteCounts(noteIndicators, noteStatus);
-  void refreshDeploymentIndicators();
+  void refreshDeploymentIndicators(deploymentAutoError);
   void refreshInvestigationIndicators();
 }
 
@@ -4913,7 +5381,7 @@ function renderDeploymentControl(subject, item, groupActions = false) {
     'aria-label': `Vérifier le déploiement de ${isPr ? `la PR !${item.id}` : `#${item.id}`}`,
     onclick: () => openDeployment(subject, item),
   }, isPr ? [icon('search', { size: 18 }), h('span', { class: 'deployment-icon-label' }, 'Déploiement')] : 'Déploiement');
-  deploymentIndicators.push({ subject, id: item.id, status, button });
+  deploymentIndicators.push({ subject, item, id: item.id, status, button });
   if (groupActions) return [
     h('span', { class: 'deployment-control' }, status),
     renderRowActions(`la PR !${item.id}`, [button, renderNoteButton('pullrequest', item)]),
@@ -4921,17 +5389,11 @@ function renderDeploymentControl(subject, item, groupActions = false) {
   return h('span', { class: 'deployment-control' }, [button, status]);
 }
 
-async function refreshDeploymentIndicators() {
-  const indicators = deploymentIndicators;
-  const revision = state.azureConnectionRevision;
-  const account = state.azure?.accountKey;
-  if (!indicators.length) return;
-  const current = () => indicators === deploymentIndicators && revision === state.azureConnectionRevision && account === state.azure?.accountKey;
-  const update = (entry, job, error = '') => {
+function updateDeploymentIndicator(entry, job, error = '', auto = null) {
     const labels = { deployed: 'Déployé', not_deployed: 'Non déployé', unknown: 'À confirmer' };
     const status = entry.status;
-    const label = error ? 'Statut indisponible' : !job ? 'À vérifier'
-      : job.status === 'running' ? 'En cours' : job.status === 'failed' ? 'Échec'
+    const label = error ? 'Statut indisponible' : !job ? auto?.state === 'queued' ? 'En attente' : auto?.state === 'blocked' ? 'Configuration requise' : 'À vérifier'
+      : job.status === 'running' ? job.permission || job.waitingPermission ? 'Autorisation requise' : 'En cours' : job.status === 'failed' ? 'Échec'
         : job.status === 'cancelled' ? 'Annulé' : labels[job.verdict] ?? 'Résultat à consulter';
     const verdict = !error && job?.status === 'completed' && ['deployed', 'not_deployed'].includes(job.verdict) ? job.verdict : 'neutral';
     status.className = `deployment-status ${verdict}`;
@@ -4946,13 +5408,39 @@ async function refreshDeploymentIndicators() {
       ? new Date(job.finishedAt).toLocaleDateString('fr-CA', { day: 'numeric', month: 'short', year: 'numeric' }) : '';
     const context = [entry.subject === 'workitems' ? job?.environment : '', date].filter(Boolean).join(' · ');
     if (context) status.appendChild(h('small', {}, context));
-    status.setAttribute('title', error || (job ? 'Résultat Copilot : ouvre la vérification pour consulter les preuves et les limites.' : 'Aucune vérification enregistrée.'));
-  };
+    status.setAttribute('title', error || (job ? 'Résultat Copilot : ouvre la vérification pour consulter les preuves et les limites.' : auto?.reason || 'Aucune vérification enregistrée.'));
+    if (!job && auto?.reason && ['queued', 'blocked'].includes(auto.state)) status.setAttribute('tabindex', '0');
+    else status.removeAttribute('tabindex');
+}
+
+function isCurrentWeekDeploymentCandidate(item) {
+  const now = new Date();
+  const start = new Date(now);
+  start.setHours(0, 0, 0, 0);
+  start.setDate(start.getDate() - (start.getDay() + 6) % 7);
+  const created = new Date(item.creationDate).getTime();
+  return item.status === 'completed' && created >= start.getTime() && created <= now.getTime();
+}
+
+function clearDeploymentPolling() {
+  deploymentPollGeneration++;
+  if (deploymentPollTimer !== null) window.clearTimeout(deploymentPollTimer);
+  deploymentPollTimer = null;
+}
+
+async function refreshDeploymentIndicators(autoError = null) {
+  const indicators = deploymentIndicators;
+  const revision = state.azureConnectionRevision;
+  const account = state.azure?.accountKey;
+  const generation = deploymentPollGeneration;
+  if (!indicators.length) return;
+  const current = () => generation === deploymentPollGeneration && indicators === deploymentIndicators && revision === state.azureConnectionRevision && account === state.azure?.accountKey && !azureDisconnected();
   if (!account || !revision) {
-    for (const entry of indicators) update(entry, null, 'Actualise Azure DevOps pour consulter les résultats.');
+    for (const entry of indicators) updateDeploymentIndicator(entry, null, 'Actualise Azure DevOps pour consulter les résultats.');
     return;
   }
   try {
+    let autoEnabled = false;
     for (const subject of ['workitems', 'pullrequests']) {
       const entries = indicators.filter((entry) => entry.subject === subject);
       const ids = [...new Set(entries.map((entry) => entry.id))];
@@ -4962,14 +5450,27 @@ async function refreshDeploymentIndicators() {
         if (result.azureConnectionRevision !== revision || !result.deployments || typeof result.deployments !== 'object') {
           throw new Error('Réponse de déploiement invalide ou connexion modifiée.');
         }
+        if (subject === 'pullrequests') {
+          autoEnabled ||= result.autoDeploymentEnabled === true;
+          if (autoError) autoError.textContent = result.autoDeploymentError ? `Vérification automatique indisponible : ${result.autoDeploymentError}. Utilise Actualiser pour réessayer.` : '';
+        }
         for (const entry of entries.filter((entry) => ids.slice(index, index + 200).includes(entry.id))) {
           if (!Object.hasOwn(result.deployments, entry.id)) throw new Error('Résultat de déploiement manquant.');
-          update(entry, result.deployments[entry.id]);
+          const job = result.deployments[entry.id];
+          const auto = subject === 'pullrequests' && isCurrentWeekDeploymentCandidate(entry.item) ? result.autoDeployments?.[entry.id] : null;
+          updateDeploymentIndicator(entry, job, !job && result.autoDeploymentError ? `Vérification automatique indisponible : ${result.autoDeploymentError}` : '', auto);
+          if (job?.status === 'running' && entry.subject === 'pullrequests') trackInlineDeployment(entry.subject, entry.item);
         }
       }
     }
+    if (autoEnabled && current() && state.dashboardVisible && state.activeNav === 'pullrequests') {
+      deploymentPollTimer = window.setTimeout(() => {
+        deploymentPollTimer = null;
+        if (current() && state.dashboardVisible && state.activeNav === 'pullrequests') void refreshDeploymentIndicators(autoError);
+      }, 5000);
+    }
   } catch (error) {
-    if (current()) for (const entry of indicators) update(entry, null, `Impossible de charger le statut : ${error.message}`);
+    if (current()) for (const entry of indicators) updateDeploymentIndicator(entry, null, `Impossible de charger le statut : ${error.message}`);
   }
 }
 
@@ -5025,7 +5526,7 @@ async function refreshInvestigationIndicators() {
   if (current() && pending) investigationTimer = window.setTimeout(() => { investigationTimer = null; void refreshInvestigationIndicators(); }, 10000);
 }
 
-function buildRackBody(rows, { dateLabel = '', projectLabel = 'Projet', showTimes = false, showDeployment = false, showState = true, showPrDetails = false, showActions = false, prColumns = ['Commentaires', 'Fusion'] } = {}) {
+function buildRackBody(rows, { dateLabel = '', projectLabel = 'Projet', showTimes = false, showDeployment = false, showState = true, showPrDetails = false, showActions = false, prColumns = ['Commentaires', 'Fusion'], emptyText = 'Rien ici pour le moment.' } = {}) {
   const table = showPrDetails || showTimes || showActions;
   const workTable = showTimes || (showActions && !showDeployment);
   const rack = h('div', table ? { class: 'rack', role: 'region', 'aria-label': workTable ? 'Tableau des éléments de travail, défilement horizontal' : 'Tableau des pull requests, défilement horizontal', tabindex: '0' } : { class: 'rack' });
@@ -5052,8 +5553,8 @@ function buildRackBody(rows, { dateLabel = '', projectLabel = 'Projet', showTime
   } else rack.appendChild(header);
   if (rows.length === 0) {
     body.appendChild(table
-      ? h('div', { role: 'row' }, h('div', { class: 'empty', role: 'cell', 'aria-colspan': String(header.children.length) }, 'Rien ici pour le moment.'))
-      : h('div', { class: 'empty' }, 'Rien ici pour le moment.'));
+      ? h('div', { role: 'row' }, h('div', { class: 'empty', role: 'cell', 'aria-colspan': String(header.children.length) }, emptyText))
+      : h('div', { class: 'empty' }, emptyText));
   } else {
     rows.forEach((row) => {
       if (showPrDetails || showDeployment) {
@@ -5272,22 +5773,15 @@ function renderRepositoryActions(item) {
     type: 'button', 'data-action-label': 'Configurer le dépôt', 'data-action-icon': 'wrench',
     onclick: () => openRepositorySettings(item, configure),
   }, 'Configurer le dépôt');
-  const undo = h('button', {
-    type: 'button', 'data-action-label': 'Annuler la validation', 'data-action-icon': 'refresh',
-    onclick: async () => {
-      if (await confirmRepositoryAssociation(item, null)) showToast('Détection automatique rétablie.');
-    },
-  }, 'Annuler la validation');
   const update = () => {
     const tracking = repositoryTracking;
     const association = tracking?.data?.items[item.id];
     const busy = tracking?.confirming?.has(item.id);
     configure.disabled = !association || !!busy;
-    undo.disabled = !association?.confirmed || !!busy;
   };
   repositoryIndicators.push(update);
   update();
-  return [configure, undo];
+  return [configure];
 }
 
 function openRepositorySettings(item, opener) {
@@ -5299,11 +5793,14 @@ function openRepositorySettings(item, opener) {
   }
   const candidates = association.suggestions ?? association.matches;
   const selected = new Set(association.matches.map((match) => match.repository.id));
+  const trigger = opener?.actionTrigger || opener;
+  const analysisPanel = trigger?.closest('[aria-labelledby="analysis-repositories-heading"]');
   const dialog = h('dialog', { class: 'implementation-dialog repository-settings-dialog', 'aria-labelledby': `repository-settings-${item.id}` });
   const notice = h('p', { class: 'error', role: 'alert' });
   const save = h('button', { type: 'button', class: 'primary' }, 'Enregistrer la sélection');
   const reject = h('button', { type: 'button' }, 'Aucun de ces dépôts');
   const cancel = h('button', { type: 'button', onclick: () => dialog.close() }, 'Annuler');
+  const reset = association.confirmed ? h('button', { type: 'button' }, 'Annuler la validation') : null;
   let busy = false;
   const choices = h('fieldset', {}, h('legend', {}, 'Dépôts concernés'));
   const controls = [];
@@ -5327,34 +5824,48 @@ function openRepositorySettings(item, opener) {
     }
     const focused = document.activeElement;
     busy = true;
-    for (const control of [save, reject, cancel, ...controls]) control.disabled = true;
+    const allControls = [save, reject, cancel, ...controls, ...(reset ? [reset] : [])];
+    for (const control of allControls) control.disabled = true;
     dialog.focus();
     notice.textContent = '';
     try {
       if (await confirmRepositoryAssociation(item, ids)) {
         dialog.close();
-        showToast(ids.length ? 'Dépôts validés par toi.' : 'Dépôts invalidés. Ce choix est conservé après actualisation.');
+        showToast(ids === null
+          ? 'Validation annulée. Ton choix manuel a été supprimé.'
+          : ids.length ? 'Dépôts validés par toi.' : 'Dépôts invalidés. Ce choix est conservé après actualisation.');
       } else {
         notice.textContent = tracking.confirmError?.message || 'Le contexte a changé. Ferme ce panneau et réessaie.';
       }
     } finally {
       busy = false;
-      for (const control of [save, reject, cancel, ...controls]) control.disabled = false;
+      for (const control of allControls) control.disabled = false;
       save.disabled = !candidates.length;
-      if (dialog.open && [save, reject, cancel, ...controls].includes(focused) && !focused.disabled) focused.focus();
+      if (dialog.open && allControls.includes(focused) && !focused.disabled) focused.focus();
     }
   };
   save.disabled = !candidates.length;
   save.addEventListener('click', () => submit([...selected]));
   reject.addEventListener('click', () => submit([]));
+  reset?.addEventListener('click', () => submit(null));
   dialog.addEventListener('cancel', (event) => { if (busy) event.preventDefault(); });
-  dialog.addEventListener('close', () => { dialog.remove(); (opener?.actionTrigger || opener)?.focus(); });
+  dialog.addEventListener('close', () => {
+    dialog.remove();
+    const focusTarget = trigger?.isConnected !== false ? trigger
+      : analysisPanel?.querySelector('.row-actions-trigger') || analysisPanel?.querySelector('h2');
+    focusTarget?.focus();
+  });
   dialog.appendChild(h('h2', { id: `repository-settings-${item.id}` }, `Dépôt concerné · #${item.id}`));
-  dialog.appendChild(h('p', { class: 'muted' }, 'La détection est retenue par défaut. Ton choix manuel est prioritaire et reste enregistré. Si aucun dépôt ne convient, ajoute le bon lien dans Azure DevOps avant de relancer la détection.'));
+  dialog.appendChild(h('p', { class: 'muted' }, tracking.data.autoRepositoryDetection === false
+    ? 'La détection automatique est désactivée : ses résultats ne sont pas retenus. Ton choix manuel est prioritaire et reste enregistré. Si aucun dépôt ne convient, ajoute le bon lien dans Azure DevOps avant de relancer la détection.'
+    : 'La détection est retenue par défaut. Ton choix manuel est prioritaire et reste enregistré. Si aucun dépôt ne convient, ajoute le bon lien dans Azure DevOps avant de relancer la détection.'));
   if (candidates.length) dialog.appendChild(choices);
   else dialog.appendChild(h('p', { class: 'muted' }, 'Aucun dépôt proposé pour cet élément.'));
+  if (reset) dialog.appendChild(h('p', { class: 'muted' }, tracking.data.autoRepositoryDetection === false
+    ? 'Annuler la validation supprime ton choix manuel et revient au résultat automatique, qui ne sera pas retenu tant que la détection est désactivée.'
+    : 'Annuler la validation supprime ton choix manuel et revient au résultat de la détection automatique.'));
   dialog.appendChild(notice);
-  dialog.appendChild(h('div', { class: 'row' }, [save, reject, cancel]));
+  dialog.appendChild(h('div', { class: 'row' }, [save, reject, ...(reset ? [reset] : []), cancel]));
   appEl.appendChild(dialog);
   dialog.showModal();
   (controls[0] ?? reject).focus();
@@ -5371,7 +5882,7 @@ function renderAnalysisRepositories(id) {
   let lastRender = '';
   let lastCandidates = '';
   const panel = h('section', { class: 'copilot-panel', 'aria-labelledby': 'analysis-repositories-heading' }, [
-    h('h2', { id: 'analysis-repositories-heading' }, 'Dépôts concernés'),
+    h('h2', { id: 'analysis-repositories-heading', tabindex: '-1' }, 'Dépôts concernés'),
     h('p', { class: 'muted' }, 'Vérifie les dépôts associés à cette tâche avant de travailler sur son code.'),
     contents,
   ]);
@@ -5527,7 +6038,7 @@ function renderRepositoryProgress() {
     const loading = !!tracking && (!!tracking.request || !data || data.status === 'running' || data.status === 'idle');
     progress.className = error ? 'error' : 'muted';
     progress.textContent = error || (data?.autoRepositoryDetection === false
-      ? 'Détection automatique désactivée. Tes validations manuelles sont conservées. Active-la dans Connexions et outils → Fonctionnalités.'
+      ? 'Détection automatique désactivée. Tes validations manuelles sont conservées. Active-la dans Compte → Feature flags.'
       : data ? `Recherche des dépôts · ${data.processed}/${data.total}` : 'Recherche des dépôts…');
     progress.hidden = !error && !loading && data?.autoRepositoryDetection !== false;
     retry.hidden = !error;
@@ -5603,7 +6114,18 @@ function renderRepositoryCell(item) {
   return cell;
 }
 
-// ---------- connexions ----------
+// ---------- feature flags ----------
+
+function renderFeatures() {
+  const content = h('div', {}, [
+    h('div', { class: 'page-header' }, h('div', {}, [
+      h('h1', {}, 'Feature flags'),
+      h('div', { class: 'sub' }, 'Active ou désactive les fonctionnalités de Dragon Board.'),
+    ])),
+    renderFeaturesCard(),
+  ]);
+  renderShell('features', content);
+}
 
 function renderFeaturesCard() {
   const list = h('div', { class: 'features-list' });
@@ -5611,6 +6133,76 @@ function renderFeaturesCard() {
   const retry = h('button', { type: 'button', onclick: () => load() }, 'Réessayer'); retry.hidden = true;
   const card = h('section', { class: 'card features-card', 'aria-labelledby': 'features-heading' }, [h('h2', { id: 'features-heading' }, 'Fonctionnalités'), list, status, retry]);
   let busy = false, controls = [];
+  function configureAutomaticDeployment(feature, data, input) {
+    if (busy || autoDeploymentDialog) return;
+    const revision = data.azureConnectionRevision;
+    const stateRevision = state.azureConnectionRevision;
+    const account = state.azure?.accountKey;
+    const generation = azureGeneration;
+    const current = () => state.activeNav === 'features' && generation === azureGeneration
+      && state.azureConnectionRevision === stateRevision && state.azure?.accountKey === account;
+    const dialog = h('dialog', { class: 'implementation-dialog copilot-panel auto-deployment-dialog', 'aria-labelledby': 'auto-deployment-heading', 'aria-describedby': 'auto-deployment-explanation' });
+    autoDeploymentDialog = dialog;
+    const environment = h('select', { id: 'auto-deployment-environment' }, [
+      h('option', { value: '' }, 'Choisir un environnement'),
+      h('option', { value: 'TI' }, 'TI'),
+      h('option', { value: 'TI MIG' }, 'TI MIG'),
+    ]);
+    environment.value = ['TI', 'TI MIG'].includes(data.autoDeploymentEnvironment) ? data.autoDeploymentEnvironment : '';
+    const error = h('p', { class: 'error', role: 'alert' });
+    const cancel = h('button', { type: 'button', onclick: () => dialog.close() }, 'Annuler');
+    const confirm = h('button', { type: 'submit', class: 'primary' }, 'Confirmer');
+    const form = h('form', { onsubmit: async (event) => {
+      event.preventDefault();
+      if (busy) return;
+      if (!current() || typeof revision !== 'string' || !revision) {
+        error.textContent = 'La connexion Azure DevOps a changé ou est indisponible. Annule et recharge les fonctionnalités.';
+        return;
+      }
+      if (!['TI', 'TI MIG'].includes(environment.value)) {
+        error.textContent = 'Choisis un environnement avant de confirmer.';
+        environment.focus();
+        return;
+      }
+      busy = true; controls.forEach((c) => { c.disabled = true; });
+      environment.disabled = true; cancel.disabled = true; confirm.disabled = true;
+      error.textContent = '';
+      try {
+        const result = await api('/api/features', { method: 'PUT', body: {
+          autoRecentDeployment: true, autoDeploymentEnvironment: environment.value, azureConnectionRevision: revision,
+        } });
+        if (!dialog.open) return;
+        if (!current()) throw new Error('La connexion Azure DevOps a changé. Annule et recharge les fonctionnalités.');
+        if (result.azureConnectionRevision !== revision) throw new Error('La connexion Azure DevOps a changé. Annule et recharge les fonctionnalités.');
+        dialog.close();
+        render(result);
+        status.className = 'muted'; status.textContent = 'Enregistré.';
+        controls.find((c) => c.getAttribute('aria-label') === feature.name)?.focus();
+      } catch (err) {
+        if (dialog.open) error.textContent = `Enregistrement impossible : ${err.message}. Réessaie ou annule.`;
+      } finally {
+        busy = false; controls.forEach((c) => { c.disabled = false; });
+        environment.disabled = false; cancel.disabled = false; confirm.disabled = false;
+      }
+    } }, [
+      h('label', { for: 'auto-deployment-environment' }, 'Environnement'),
+      environment, error,
+      h('div', { class: 'auto-deployment-actions' }, [cancel, confirm]),
+    ]);
+    dialog.appendChild(h('h2', { id: 'auto-deployment-heading' }, 'Vérification automatique des MR récentes'));
+    dialog.appendChild(h('p', { id: 'auto-deployment-explanation' }, 'Seules les PR terminées créées cette semaine, du lundi local au dimanche inclusivement et sans date future, sont admissibles. Une seule vérification à la fois, uniquement sans résultat de vérification existant : les choix manuels sont conservés, peu importe leur état ou leur environnement. Aucun nouvel essai automatique en boucle après un échec. Les permissions Copilot restent manuelles, par notification et boîte de dialogue. Désactiver la fonction arrête les nouvelles vérifications, sans annuler celles en cours.'));
+    dialog.appendChild(form);
+    dialog.addEventListener('cancel', (event) => { if (busy) event.preventDefault(); });
+    dialog.addEventListener('close', () => {
+      if (autoDeploymentDialog === dialog) autoDeploymentDialog = null;
+      input.checked = feature.enabled;
+      dialog.remove();
+      if (current()) input.focus();
+    });
+    card.appendChild(dialog);
+    dialog.showModal();
+    environment.focus();
+  }
   const render = (data) => {
     if (!Array.isArray(data.features) || !data.features.every((f) => typeof f.id === 'string' && typeof f.name === 'string' && typeof f.description === 'string' && typeof f.enabled === 'boolean')) throw new Error('Réponse de fonctionnalités invalide.');
     list.innerHTML = ''; controls = [];
@@ -5618,6 +6210,11 @@ function renderFeaturesCard() {
       const input = h('input', { type: 'checkbox', role: 'switch', 'aria-label': feature.name }); input.checked = feature.enabled; controls.push(input);
       input.addEventListener('change', async () => {
         if (busy) return;
+        if (feature.id === 'autoRecentDeployment' && input.checked) {
+          input.checked = feature.enabled;
+          configureAutomaticDeployment(feature, data, input);
+          return;
+        }
         const restoreFocus = document.activeElement === input;
         const controlIndex = controls.indexOf(input);
         busy = true; controls.forEach((c) => { c.disabled = true; });
@@ -5631,23 +6228,40 @@ function renderFeaturesCard() {
         catch (error) { input.checked = feature.enabled; status.className = 'error'; status.textContent = 'Enregistrement impossible : ' + error.message + '. Réessaie.'; }
         finally { busy = false; controls.forEach((c) => { c.disabled = false; }); if (restoreFocus) controls[controlIndex]?.focus(); }
       });
-      list.appendChild(h('label', { class: 'feature-option' }, [h('span', {}, [h('strong', {}, feature.name), h('span', { class: 'muted feature-description' }, feature.description)]), input]));
+      const option = h('div', { class: 'card feature-entry' }, [
+        h('label', { class: 'feature-option' }, [h('span', {}, [h('strong', {}, feature.name), h('span', { class: 'muted feature-description' }, feature.description)]), input]),
+      ]);
+      if (feature.id === 'autoRecentDeployment') {
+        const environment = ['TI', 'TI MIG'].includes(data.autoDeploymentEnvironment) ? data.autoDeploymentEnvironment : null;
+        option.appendChild(h('div', { class: 'feature-configuration' }, [
+          h('span', { class: 'muted' }, environment ? `Environnement choisi : ${environment}` : 'Aucun environnement choisi.'),
+          ...(feature.enabled ? [h('button', { type: 'button', onclick: () => configureAutomaticDeployment(feature, data, input) }, 'Modifier l’environnement')] : []),
+        ]));
+      }
+      list.appendChild(option);
     }
     if (!data.features.length) status.textContent = 'Aucune fonctionnalité disponible.';
   };
   async function load() {
+    const revision = state.azureConnectionRevision, account = state.azure?.accountKey, generation = azureGeneration;
     retry.hidden = true; status.className = 'muted'; status.textContent = 'Chargement des fonctionnalités…';
-    try { const data = await api('/api/features'); render(data); if (data.features.length) status.textContent = ''; }
+    try {
+      const data = await api('/api/features');
+      if (revision !== state.azureConnectionRevision || account !== state.azure?.accountKey || generation !== azureGeneration) throw new Error('La connexion Azure DevOps a changé. Réessaie');
+      render(data); if (data.features.length) status.textContent = '';
+    }
     catch (error) { status.className = 'error'; status.textContent = 'Fonctionnalités indisponibles : ' + error.message + '.'; retry.hidden = false; }
   }
   void load(); return card;
 }
 
+// ---------- connexions ----------
+
 async function renderConnections() {
   const startupPromise = loadStartupChecks();
   const content = h('div', {});
   content.appendChild(h('div', { class: 'page-header' }, h('div', {}, [
-    h('h1', {}, 'Connexions et outils'),
+    h('h1', {}, 'Connexions'),
     h('div', { class: 'sub' }, 'Connecte tes services et vérifie les prérequis de ce poste.'),
   ])));
 
@@ -5699,7 +6313,6 @@ async function renderConnections() {
     h('h2', { id: 'connections-heading' }, 'Connexions'),
     h('div', { class: 'connections-grid' }, [card, copilotConnection.card, portalConnection.card]),
   ]));
-  content.appendChild(renderFeaturesCard());
   const checks = h('div', { class: 'setup-checks', 'aria-live': 'polite' }, h('p', { class: 'muted' }, 'Vérification des outils locaux…'));
   const organization = h('p', { class: 'muted' }, 'Chargement…');
   const configPath = h('p', { class: 'muted' }, '');
@@ -5769,6 +6382,7 @@ async function renderConnections() {
     message.textContent = body.method === 'browser' ? 'Termine la connexion dans le navigateur Microsoft. Dragon Board attend sa confirmation…' : 'Vérification en cours…';
     try {
       const result = await api('/api/connections/azure-devops', { method: 'POST', body });
+      if (linkedPrDialog?.open) linkedPrDialog.close();
       azureGeneration++;
       resetStatistics();
       pullRequestHistory = null;
@@ -5788,7 +6402,7 @@ async function renderConnections() {
       updateNotificationBadges();
       token.value = '';
       showMethod(result.method, result.connected);
-      if (result.connected === true) void loadStatisticsCache();
+      if (result.connected === true) warmStatistics();
       message.textContent = result.method === 'none' ? 'Connexion supprimée.' : 'Connexion vérifiée et enregistrée.';
       if (result.method !== 'none') {
         const revision = result.azureConnectionRevision;
@@ -6225,12 +6839,14 @@ async function init() {
     renderOverview({ refresh: false });
     return true;
   };
-  azureDevOpsStatus().then((connection) => {
+  const stateRequest = loadState();
+  Promise.all([stateRequest, azureDevOpsStatus()]).then(([data, connection]) => {
+    if (generation !== startupGeneration || data.azureConnectionRevision !== state.azureConnectionRevision) return;
     if (startupVisible) showConnectFirst();
-    if (connection.connected === true) void loadStatisticsCache();
+    if (connection.connected === true) warmStatistics();
   }, () => {});
   try {
-    const data = await loadState();
+    const data = await stateRequest;
     if (generation !== startupGeneration) return;
     if (showConnectFirst()) {
       // Rien d’autre à charger tant qu’Azure DevOps n’est pas connecté.

@@ -4,6 +4,7 @@ import { z } from 'zod';
 import { buildLocalCommand } from '../actions/build-command.js';
 import { resolveAction } from '../actions/resolve.js';
 import { getAzureDashboard, getAzurePullRequestHistory, type AzureDashboard } from '../azure-devops.js';
+import { getLinkedPullRequests } from '../linked-pull-requests.js';
 import { AZURE_ORGANIZATION } from '../config.js';
 import { azureConnection, type AzureConnection } from '../azure-connection.js';
 import { AzurePortalConnection } from '../azure-portal.js';
@@ -11,7 +12,7 @@ import { CalendarError, CalendarStore } from '../calendar.js';
 import { AzureAnalysis, type AnalysisContext } from '../azure-analysis.js';
 import { AzureEffortError, effortChangesSchema, updateAzureEffort } from '../azure-effort.js';
 import { AzureSubtaskError, createAzureSubtask, subtaskSchema } from '../azure-subtask.js';
-import { CopilotService } from '../copilot.js';
+import { CopilotService, type DeploymentEnvironment } from '../copilot.js';
 import { ImplementationService } from '../implementation.js';
 import { defaultBaseBranch, listBaseBranches } from '../implementation-repository.js';
 import { RepositoryAssociations, type Repository } from '../repository-associations.js';
@@ -20,7 +21,7 @@ import { compareWorkflowTool, createEvidenceDirectory, isInvestigableType, loadB
 import { isLocalJsonRequest } from './local-origin.js';
 import { getSetupStatus } from '../setup.js';
 import { StatisticsService } from '../statistics.js';
-import { FEATURES, FeatureFlags, type FeatureValues } from '../feature-flags.js';
+import { FEATURES, FeatureFlags, type FeatureId, type FeatureValues } from '../feature-flags.js';
 import { MAX_NOTE_LENGTH, NOTE_SUBJECTS, NoteNotFoundError, NotesStore, type NoteSubject } from '../notes.js';
 import type { ActionsFile, FormValues, ResolvedAction } from '../actions/types.js';
 import type { RepoContext } from '../context/types.js';
@@ -36,6 +37,7 @@ export interface RouteDeps {
   azureAnalysis?: Pick<AzureAnalysis, 'getContext' | 'getImage'>;
   getPullRequestHistory?: typeof getAzurePullRequestHistory;
   getDashboard?: typeof getAzureDashboard;
+  getLinkedPullRequests?: typeof getLinkedPullRequests;
   updateEffort?: typeof updateAzureEffort;
   createSubtask?: typeof createAzureSubtask;
   repositoryAssociations?: Pick<RepositoryAssociations, 'get' | 'start' | 'clear' | 'confirm' | 'repositoriesFor'>;
@@ -46,9 +48,10 @@ export interface RouteDeps {
   logicAppWorkflows?: typeof logicAppWorkflows;
   getSetupStatus?: typeof getSetupStatus;
   statistics?: Pick<StatisticsService, 'get' | 'start' | 'clear'>;
-  features?: Pick<FeatureFlags, 'get' | 'enabled' | 'set'>;
+  features?: Pick<FeatureFlags, 'get' | 'enabled' | 'set' | 'deploymentTarget'>;
   notes?: Pick<NotesStore, 'list' | 'counts' | 'add' | 'edit' | 'remove'>;
   autoInvestigationPollMs?: number;
+  autoDeploymentPollMs?: number;
 }
 
 class InvestigationRefused extends Error {
@@ -116,7 +119,8 @@ export function createApiRouter(deps: RouteDeps): Router {
   const analysisRequests = new Map<number, Promise<{ context: AnalysisContext; loadedAt: number }>>();
 
   async function loadHistory(refresh = false) {
-    if (!refresh && historyCache && Date.now() - historyCache.loadedAt < 10 * 60_000) return historyCache.data;
+    if (!refresh && historyCache && Date.now() - historyCache.loadedAt < 10 * 60_000
+      && new Date(historyCache.loadedAt).toDateString() === new Date().toDateString()) return historyCache.data;
     if (historyRequest) return historyRequest;
     const revision = azureConnectionRevision;
     const pending = (deps.getPullRequestHistory ?? getAzurePullRequestHistory)().then((history) => {
@@ -178,6 +182,7 @@ export function createApiRouter(deps: RouteDeps): Router {
       if (revision !== azureConnectionRevision) throw new Error('La connexion Azure DevOps a changé pendant le chargement. Réessaie.');
       latestDashboard = dashboard;
       pumpAutoInvestigations();
+      pumpAutoDeployments();
       res.json({ ...dashboard, azureConnectionRevision: revision });
     } catch (error) {
       res.status(502).json({ error: toMessage(error) });
@@ -190,6 +195,7 @@ export function createApiRouter(deps: RouteDeps): Router {
       const revision = azureConnectionRevision;
       const history = await loadHistory(true);
       if (revision !== azureConnectionRevision) throw new Error('La connexion Azure DevOps a changé pendant le chargement. Réessaie.');
+      pumpAutoDeployments();
       res.json({ ...history, azureConnectionRevision: revision });
     } catch (error) {
       res.status(502).json({ error: `Impossible de charger l’historique des PR : ${toMessage(error)}` });
@@ -389,6 +395,31 @@ export function createApiRouter(deps: RouteDeps): Router {
     } finally { effortWrites--; }
   });
 
+  router.get('/azure-devops/workitems/:id/pullrequests', async (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    const id = Number(req.params.id);
+    if (!/^[1-9]\d*$/.test(req.params.id) || !Number.isSafeInteger(id)) {
+      res.status(400).json({ error: 'Numéro d’élément de travail invalide.' }); return;
+    }
+    const revision = azureConnectionRevision;
+    const account = latestDashboard?.accountKey;
+    if (changingConnection || !account || req.query.revision !== revision) {
+      res.status(409).json({ error: 'La connexion Azure DevOps a changé. Actualise avant de réessayer.' }); return;
+    }
+    if (![...latestDashboard!.workItems, ...latestDashboard!.contextParents].some((item) => item.id === id)) {
+      res.status(403).json({ error: 'Cet élément ne figure pas dans le tableau de bord chargé.' }); return;
+    }
+    try {
+      const pullRequests = await (deps.getLinkedPullRequests ?? getLinkedPullRequests)(id);
+      if (changingConnection || revision !== azureConnectionRevision || account !== latestDashboard?.accountKey) {
+        res.status(409).json({ error: 'La connexion Azure DevOps a changé. Actualise avant de réessayer.' }); return;
+      }
+      res.json({ pullRequests, azureConnectionRevision: revision });
+    } catch (error) {
+      res.status(502).json({ error: `Impossible de charger les PR liées : ${toMessage(error)}` });
+    }
+  });
+
   router.get('/azure-devops/workitems/:id/analysis', async (req, res) => {
     res.set('Cache-Control', 'no-store');
     const id = Number(req.params.id);
@@ -552,6 +583,10 @@ export function createApiRouter(deps: RouteDeps): Router {
       azureConnectionRevision = randomUUID();
       latestDashboard = null;
       autoStates.clear();
+      autoDeploymentStates.clear();
+      autoDeploymentError = null;
+      if (autoDeploymentTimer) clearTimeout(autoDeploymentTimer);
+      autoDeploymentTimer = null;
       historyCache = null;
       historyRequest = null;
       analysisCache.clear();
@@ -651,12 +686,18 @@ export function createApiRouter(deps: RouteDeps): Router {
       const kind = subject === 'workitems' ? 'deploiement' : 'deploiement-pr';
       const entries = await Promise.all([...new Set(ids)].map(async (id) => {
         const job = await copilot.getDeployment(id, kind, account);
-        return [id, job ? { status: job.status, environment: job.environment, finishedAt: job.finishedAt, verdict: job.deploymentVerdict } : null] as const;
+        return [id, job ? { status: job.status, environment: job.environment, finishedAt: job.finishedAt, verdict: job.deploymentVerdict, waitingPermission: Boolean(job.permission) } : null] as const;
       }));
+      const autoDeploymentEnabled = subject === 'pullrequests' && await features.enabled('autoRecentDeployment');
       if (changingConnection || revision !== azureConnectionRevision || latestDashboard?.accountKey !== account) {
         res.status(409).json({ error: 'La connexion Azure DevOps a changé. Actualise la page.' }); return;
       }
-      res.json({ deployments: Object.fromEntries(entries), azureConnectionRevision: revision });
+      res.json({
+        deployments: Object.fromEntries(entries), azureConnectionRevision: revision, autoDeploymentEnabled,
+        autoDeployments: autoDeploymentEnabled
+          ? Object.fromEntries([...new Set(ids)].flatMap((id) => autoDeploymentStates.has(id) ? [[id, autoDeploymentStates.get(id)]] : [])) : {},
+        ...(autoDeploymentEnabled && autoDeploymentError ? { autoDeploymentError } : {}),
+      });
     } catch (error) {
       res.status(502).json({ error: `Impossible de lire les résultats de déploiement : ${toMessage(error)}` });
     }
@@ -873,26 +914,174 @@ export function createApiRouter(deps: RouteDeps): Router {
     }
   }
 
+  function startDeployment(id: number, environment: DeploymentEnvironment, accountKey: string,
+    pr?: Pick<Awaited<ReturnType<typeof getAzurePullRequestHistory>>['pullRequests'][number], 'id' | 'title' | 'url' | 'project' | 'repository'> & { status?: string }) {
+    const loadContext = async (): Promise<AnalysisContext> => pr
+      ? { workItemId: id, sources: [{ id, title: pr.title, url: pr.url, via: null, sections: [] }], wikis: [], warnings: [] }
+      : (await loadAnalysis(id)).context;
+    return copilot.start(id, loadContext, pr ? 'deploiement-pr' : 'deploiement',
+      async () => ({ repositories: pr ? null : await retainedRepositoriesFor(id), azure: await portal.cliAccess() }),
+      { environment, subject: pr ? 'pullrequest' : 'workitem', accountKey,
+        ...(pr ? { project: pr.project, repository: pr.repository, url: pr.url, status: pr.status } : {}) });
+  }
+
+  const autoDeploymentStates = new Map<number, AutoInvestigationState>();
+  let autoDeploymentError: string | null = null;
+  let autoDeploymentTimer: ReturnType<typeof setTimeout> | null = null;
+  let autoDeploymentPumping = false;
+  let autoDeploymentAgain = false;
+  let autoDeploymentSettingsRevision = 0;
+
+  function retryAutoDeployments() {
+    if (autoDeploymentTimer) return;
+    autoDeploymentTimer = setTimeout(() => {
+      autoDeploymentTimer = null;
+      pumpAutoDeployments();
+    }, deps.autoDeploymentPollMs ?? 15_000);
+    autoDeploymentTimer.unref?.();
+  }
+
+  function pumpAutoDeployments() {
+    if (autoDeploymentPumping) { autoDeploymentAgain = true; return; }
+    autoDeploymentPumping = true;
+    const revision = azureConnectionRevision;
+    void (async () => {
+      try {
+        do { autoDeploymentAgain = false; await autoDeploymentStep(); } while (autoDeploymentAgain);
+      } catch (error) {
+        if (revision === azureConnectionRevision && !changingConnection) {
+          autoDeploymentError = `Vérification automatique indisponible : ${toMessage(error)}`;
+          console.error(autoDeploymentError);
+          retryAutoDeployments();
+        }
+      } finally {
+        autoDeploymentPumping = false;
+        if (autoDeploymentAgain) pumpAutoDeployments();
+      }
+    })();
+  }
+
+  async function autoDeploymentStep() {
+    const account = latestDashboard?.accountKey;
+    const revision = azureConnectionRevision;
+    const settingsRevision = autoDeploymentSettingsRevision;
+    const stale = () => changingConnection || revision !== azureConnectionRevision || latestDashboard?.accountKey !== account
+      || settingsRevision !== autoDeploymentSettingsRevision;
+    if (!account || stale() || !(await features.enabled('autoRecentDeployment'))) {
+      autoDeploymentStates.clear();
+      autoDeploymentError = null;
+      if (autoDeploymentTimer) clearTimeout(autoDeploymentTimer);
+      autoDeploymentTimer = null;
+      return;
+    }
+    const target = await features.deploymentTarget();
+    if (stale()) return;
+    if (target?.accountKey !== account) {
+      autoDeploymentStates.clear();
+      autoDeploymentError = 'Choisis un environnement pour ce compte dans Feature flags avant les vérifications automatiques.';
+      return;
+    }
+    const history = await loadHistory();
+    if (stale()) return;
+    const now = new Date();
+    const monday = new Date(now);
+    monday.setHours(0, 0, 0, 0);
+    monday.setDate(monday.getDate() - (monday.getDay() + 6) % 7);
+    const candidates = history.pullRequests.filter((pr) => {
+      const created = Date.parse(pr.creationDate);
+      return pr.status === 'completed' && created >= monday.getTime() && created <= now.getTime();
+    });
+    const ids = new Set(candidates.map((pr) => pr.id));
+    for (const id of autoDeploymentStates.keys()) if (!ids.has(id)) autoDeploymentStates.delete(id);
+    autoDeploymentError = history.errors.length ? 'Historique incomplet : seules les MR des projets chargés peuvent être vérifiées automatiquement.' : null;
+    const pending: typeof candidates = [];
+    let running = false;
+    for (const pr of candidates) {
+      const job = await copilot.getDeployment(pr.id, 'deploiement-pr', account);
+      if (stale()) return;
+      if (job) {
+        running ||= job.status === 'running';
+        autoDeploymentStates.delete(pr.id);
+      } else {
+        pending.push(pr);
+        autoDeploymentStates.set(pr.id, autoState('queued', 'En attente de la prochaine vérification automatique.'));
+      }
+    }
+    if (!pending.length) return;
+    if (running) { retryAutoDeployments(); return; }
+    if (!(await copilot.connectionStatus()).connected) {
+      if (stale()) return;
+      for (const pr of pending) autoDeploymentStates.set(pr.id, autoState('blocked', 'Connecte GitHub Copilot dans Connexions.', 'copilot-required'));
+      retryAutoDeployments();
+      return;
+    }
+    const currentTarget = await features.deploymentTarget();
+    if (stale() || !(await features.enabled('autoRecentDeployment'))
+      || currentTarget?.accountKey !== account || currentTarget.environment !== target.environment) return;
+    const pr = pending[0]!;
+    const enabled = await features.enabled('autoRecentDeployment');
+    if (!enabled || stale()) return;
+    const saved = await copilot.getDeployment(pr.id, 'deploiement-pr', account);
+    if (stale()) return;
+    const current = copilot.get(pr.id, 'deploiement-pr');
+    if (saved || current?.deploymentAccountKey === account) { retryAutoDeployments(); return; }
+    try {
+      startDeployment(pr.id, target.environment, account, pr);
+      autoDeploymentStates.set(pr.id, autoState('started', `Vérification automatique lancée en ${target.environment}.`));
+    } catch (error) {
+      autoDeploymentStates.set(pr.id, autoState('blocked', toMessage(error), 'deployment-start-required'));
+    }
+    retryAutoDeployments();
+  }
+
+  async function featureResponse(values?: FeatureValues) {
+    const revision = azureConnectionRevision;
+    const account = latestDashboard?.accountKey;
+    const [current, target] = await Promise.all([values ?? features.get(), features.deploymentTarget()]);
+    if (revision !== azureConnectionRevision || changingConnection) throw new Error('La connexion Azure DevOps a changé. Actualise la page.');
+    return {
+      features: FEATURES.map((feature) => ({ id: feature.id, name: feature.name, description: feature.description, enabled: current[feature.id] })),
+      autoDeploymentEnvironment: account && target?.accountKey === account ? target.environment : null,
+      azureConnectionRevision: revision,
+    };
+  }
+
   router.get('/features', async (_req, res) => {
     res.set('Cache-Control', 'no-store');
     try {
-      const values = await features.get();
-      res.json({ features: FEATURES.map((feature) => ({ id: feature.id, name: feature.name, description: feature.description, enabled: values[feature.id] })) });
+      res.json(await featureResponse());
     } catch (error) { res.status(500).json({ error: `Impossible de lire les fonctionnalités : ${toMessage(error)}` }); }
   });
 
   router.put('/features', async (req, res) => {
     res.set('Cache-Control', 'no-store');
     if (!isLocalJsonRequest(req)) { res.status(403).json({ error: 'Requête locale invalide.' }); return; }
-    const body = z.object(Object.fromEntries(FEATURES.map((feature) => [feature.id, z.boolean().optional()]))).strict().safeParse(req.body as unknown);
+    const shape = Object.fromEntries(FEATURES.map((feature) => [feature.id, z.boolean().optional()])) as Record<FeatureId, z.ZodOptional<z.ZodBoolean>>;
+    const body = z.object(shape).extend({
+      autoDeploymentEnvironment: z.enum(['TI', 'TI MIG']).optional(),
+      azureConnectionRevision: z.string().min(1).optional(),
+    }).strict().safeParse(req.body as unknown);
     if (!body.success) { res.status(400).json({ error: 'Fonctionnalités invalides.' }); return; }
     try {
-      const values = await features.set(body.data as Partial<FeatureValues>);
+      const target = body.data.autoRecentDeployment === true ? {
+        accountKey: latestDashboard?.accountKey, environment: body.data.autoDeploymentEnvironment,
+      } : null;
+      if (target && (changingConnection || !target.accountKey || !target.environment
+        || body.data.azureConnectionRevision !== azureConnectionRevision)) {
+        res.status(409).json({ error: 'Choisis un environnement pour le compte Azure DevOps courant et actualise la page si la connexion a changé.' }); return;
+      }
+      if (body.data.autoDeploymentEnvironment !== undefined && !target) {
+        res.status(400).json({ error: 'Active la vérification automatique pour choisir son environnement.' }); return;
+      }
+      const values = await features.set(body.data,
+        target?.accountKey && target.environment ? { accountKey: target.accountKey, environment: target.environment } : undefined);
+      if (body.data.autoRecentDeployment !== undefined) autoDeploymentSettingsRevision++;
       if (body.data.autoRepositoryDetection !== undefined && latestDashboard) {
         repositories.start(latestDashboard, () => loadHistory(), false, values.autoRepositoryDetection);
       }
       pumpAutoInvestigations();
-      res.json({ features: FEATURES.map((feature) => ({ id: feature.id, name: feature.name, description: feature.description, enabled: values[feature.id] })) });
+      pumpAutoDeployments();
+      res.json(await featureResponse(values));
     } catch (error) { res.status(500).json({ error: `Impossible d’enregistrer les fonctionnalités : ${toMessage(error)}` }); }
   });
 
@@ -1055,13 +1244,7 @@ export function createApiRouter(deps: RouteDeps): Router {
         if (changingConnection || body.data.azureConnectionRevision !== azureConnectionRevision) {
           res.status(409).json({ error: 'La connexion Azure DevOps a changé. Actualise la page.' }); return;
         }
-        const loadContext = async (): Promise<AnalysisContext> => pr
-          ? { workItemId: id, sources: [{ id, title: pr.title, url: pr.url, via: null, sections: [] }], wikis: [], warnings: [] }
-          : (await loadAnalysis(id)).context;
-        const job = copilot.start(id, loadContext, kind,
-          async () => ({ repositories: subject === 'workitems' ? await retainedRepositoriesFor(id) : null, azure: await portal.cliAccess() }),
-          { environment: body.data.environment, subject: pr ? 'pullrequest' : 'workitem', accountKey,
-            ...(pr ? { project: pr.project, repository: pr.repository, url: pr.url, ...('status' in pr ? { status: pr.status } : {}) } : {}) });
+        const job = startDeployment(id, body.data.environment, accountKey, pr);
         res.status(202).json({ job });
       } catch (error) { res.status(409).json({ error: toMessage(error) }); }
     });

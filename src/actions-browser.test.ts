@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import WebSocket from 'ws';
 import { describe, expect, it } from 'vitest';
+import { FEATURES } from './feature-flags.js';
 
 // Régression de hit-testing : le pseudo-élément du lien de PR couvre toute la ligne.
 // Aucun serveur de l'application ni service externe n'est utilisé.
@@ -20,8 +21,8 @@ describe.skipIf(!browserPath)('actions de PR dans un navigateur local', () => {
     const app = readFileSync(join(root, 'public/app.js'), 'utf8')
       .replace(/^import \{ Terminal \}.*\r?\n/m, 'const Terminal = class {};\n')
       .replace(/^import \{ FitAddon \}.*\r?\n/m, 'const FitAddon = class {};\n')
-      .replace(/\r?\ninit\(\);\s*$/, '\nwindow.fixture = { state, renderOverview, renderRowActions, renderNoteButton, renderSubtaskCreator, get noteIndicators() { return noteIndicators; } };');
-    const html = `<!doctype html><html lang="fr"><head><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="stylesheet" href="/style.css"></head><body><div id="app"></div><div id="toast-region"></div><script>
+      .replace(/\r?\ninit\(\);\s*$/, '\nwindow.fixture = { state, openCalendarForm, renderOverview, renderRowActions, renderNoteButton, renderSubtaskCreator, renderDeploymentControl, renderMissionTile, setHistory(data) { pullRequestHistory = {data, error:null, loadedAt:Date.now(), request:null, week:0}; }, get noteIndicators() { return noteIndicators; } };');
+    const html = `<!doctype html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="stylesheet" href="/style.css"></head><body><div id="app"></div><div id="toast-region"></div><script>
       window.repoFixture = {
         repository: {id:'alpha',name:'depot-fictif',project:'Projet local',url:'https://fstq.visualstudio.com/Code/_git/alpha'},
         calls: [], fail: false,
@@ -31,15 +32,56 @@ describe.skipIf(!browserPath)('actions de PR dans un navigateur local', () => {
         },
         data(item) { return {status:'completed',total:1,processed:1,copilotCalls:1,cacheHits:0,warnings:[],azureConnectionRevision:null,autoRepositoryDetection:true,items:{501:item}}; },
       };
+      window.featureFixture = { enabled: false, calls: [] };
+      window.calendarFixture = { calls: [] };
+      window.linkedFixture = { fail: false, calls: 0 };
+      window.deploymentFixture = { job: null, calls: [] };
       window.fetch = async (url, options = {}) => {
         let data;
-        if (String(url).endsWith('/confirmation')) {
+        if (String(url) === '/api/calendar/locale' && options.method === 'PUT') {
+          calendarFixture.calls.push(JSON.parse(options.body));
+          data = {};
+        } else if (String(url) === '/api/features') {
+          featureFixture.calls.push(options.method || 'GET');
+          if (options.method === 'PUT') {
+            const body = JSON.parse(options.body);
+            if (typeof body.autoRepositoryDetection === 'boolean') featureFixture.enabled = body.autoRepositoryDetection;
+            if (typeof body.autoRecentDeployment === 'boolean') featureFixture.autoRecentDeployment = body.autoRecentDeployment;
+            if (body.autoDeploymentEnvironment) featureFixture.environment = body.autoDeploymentEnvironment;
+          }
+          const features = ${JSON.stringify([...FEATURES])};
+          if (!features.some(f => f.id === 'autoRecentDeployment')) features.push({id:'autoRecentDeployment',name:'Vérification automatique des MR récentes',description:'Vérifie les PR récentes.',default:false});
+          features.sort((a,b) => (a.id === 'autoRepositoryDetection' ? -1 : b.id === 'autoRepositoryDetection' ? 1 : 0));
+          data = {azureConnectionRevision:'fixture-revision',autoDeploymentEnvironment:featureFixture.environment || null,features:(featureFixture.single ? features.slice(0,1) : features).map(f => ({
+            ...f, enabled:f.id === 'autoRepositoryDetection' ? featureFixture.enabled : f.id === 'autoRecentDeployment' ? !!featureFixture.autoRecentDeployment : f.default,
+          }))};
+        } else if (String(url).includes('/workitems/501/pullrequests?')) {
+          linkedFixture.calls++;
+          if (linkedFixture.fail) { linkedFixture.fail = false; return new Response(JSON.stringify({error:'Accès refusé'}),{status:403,headers:{'Content-Type':'application/json'}}); }
+          data = {azureConnectionRevision:null,pullRequests:Array.from({length:18},(_,i)=>({id:i+1,title:'Titre très long '.repeat(15),project:'Projet local',repository:'Dépôt local',status:i%2?'abandoned':'completed',url:'https://fstq.visualstudio.com/Code/_git/repo/pullrequest/'+(i+1)}))};
+        } else if (String(url).endsWith('/confirmation')) {
           const ids = JSON.parse(options.body).repositoryIds;
           repoFixture.calls.push(ids);
           if (repoFixture.hold) await new Promise(resolve => { repoFixture.release = resolve; });
           if (repoFixture.fail) { repoFixture.fail = false; return new Response(JSON.stringify({error:'Enregistrement indisponible'}),{status:409,headers:{'Content-Type':'application/json'}}); }
           data = repoFixture.data(repoFixture.association(ids !== null, ids || ['alpha']));
         } else if (String(url).includes('/repositories')) data = repoFixture.data(repoFixture.association());
+        else if (String(url).includes('/copilot/pullrequests/10/deploiement')) {
+          if (options.method === 'POST') {
+            const body = JSON.parse(options.body);
+            deploymentFixture.calls.push({url,body});
+            if (String(url).endsWith('/permission')) {
+              const {permission, ...job} = deploymentFixture.job;
+              deploymentFixture.job = job;
+            } else {
+              deploymentFixture.job = {id:'deployment-job',status:'running',environment:body.environment,output:'',html:'',log:[]};
+            }
+          }
+          data = {job:deploymentFixture.job};
+        } else if (String(url).includes('/copilot/deployments?')) {
+          const ids = new URL(url, location.origin).searchParams.get('ids').split(',');
+          data = {azureConnectionRevision:fixture.state.azureConnectionRevision,deployments:Object.fromEntries(ids.map(id=>[id,null]))};
+        }
         else if (String(url).includes('/copilot/estimates')) data = {azureConnectionRevision:null,estimates:{}};
         else data = String(url).includes('calendar') ? {range:{currentWeek:'2026-12-07',today:'2026-12-10'},entries:[]} : {counts:{42:2,43:1},notes:[]};
         return new Response(JSON.stringify(data), {status:200,headers:{'Content-Type':'application/json'}});
@@ -101,6 +143,41 @@ describe.skipIf(!browserPath)('actions de PR dans un navigateur local', () => {
       };
       await viWait(async () => !!(await evaluate('window.fixture')));
       await evaluate('document.fonts.ready');
+      // Même tuile et même grille que Stats, avec données locales et sans connexion Azure.
+      for (const width of [1920, 1325, 1000, 390]) {
+        await send('Emulation.setDeviceMetricsOverride', { width, height: 844, deviceScaleFactor: 1, mobile: false });
+        for (const theme of ['dark', 'light']) {
+          await evaluate(`(() => {
+            const app = document.querySelector('#app');
+            app.dataset.theme = ${JSON.stringify(theme)};
+            app.innerHTML = '<div class="shell"><aside class="rail"></aside><main class="main"><div class="stats-page"><div class="tiles stats-tiles"></div></div></main></div>';
+            const grid = app.querySelector('.stats-tiles');
+            grid.appendChild(fixture.renderMissionTile(33));
+            for (let i = 0; i < 4; i++) { const tile = document.createElement('div'); tile.className = 'tile'; tile.textContent = 'Autre indicateur'; grid.appendChild(tile); }
+          })()`);
+          await send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Tab', code: 'Tab', windowsVirtualKeyCode: 9 });
+          await send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Tab', code: 'Tab', windowsVirtualKeyCode: 9 });
+          const state = await evaluate<{ focused: boolean; visible: boolean; inside: boolean; outline: string; text: string }>(`(() => {
+            const tile = document.querySelector('.stats-mission-tile'), tip = document.querySelector('#stats-mission-tip');
+            const r = tip.getBoundingClientRect();
+            return { focused: document.activeElement === tile, visible: !tip.hidden && getComputedStyle(tip).display !== 'none',
+              inside: r.left >= 0 && r.right <= innerWidth && r.top >= 0 && r.bottom <= innerHeight,
+              outline: getComputedStyle(tile).outlineStyle, text: tip.textContent };
+          })()`);
+          expect(state).toMatchObject({ focused: true, visible: true, inside: true, outline: 'solid' });
+          expect(state.text).toContain('Les tâches d’un même parent comptent pour une seule mission.');
+          await send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
+          expect(await evaluate('document.querySelector("#stats-mission-tip").hidden')).toBe(true);
+          await evaluate('document.activeElement.blur()');
+          const box = await evaluate<{ x: number; y: number }>(`(() => { const r = document.querySelector('.stats-mission-tile').getBoundingClientRect(); return {x:r.left+r.width/2,y:r.top+r.height/2}; })()`);
+          await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: 1, y: 1 });
+          await send('Input.dispatchMouseEvent', { type: 'mouseMoved', ...box });
+          expect(await evaluate('document.querySelector("#stats-mission-tip").hidden')).toBe(false);
+          await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: 1, y: 1 });
+        }
+      }
+      await send('Emulation.clearDeviceMetricsOverride');
+      await evaluate("document.querySelector('#app').dataset.theme = 'dark'");
       await evaluate(`(() => {
         fixture.state.setupNoticeDismissed = true;
         fixture.state.azure = {workItems:[], pullRequests:[
@@ -194,6 +271,22 @@ describe.skipIf(!browserPath)('actions de PR dans un navigateur local', () => {
           await send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
           expect(await evaluate('document.activeElement.getAttribute("aria-label")')).toBe('Actions pour tâche locale');
           await evaluate("document.getElementById('icons-fixture').remove()");
+          await evaluate(`(() => {
+            const host=document.createElement('div'); host.id='deployment-icons-fixture';
+            Object.assign(host.style,{position:'fixed',left:'45%',top:'45%'});
+            host.append(...fixture.renderDeploymentControl('pullrequests',{id:10,title:'PR locale'},true));
+            document.getElementById('app').appendChild(host);
+            host.querySelector('.row-actions-trigger').click();
+          })()`);
+          expect(await evaluate(`(() => {
+            const panel=document.querySelector('.row-actions-panel:not([hidden])');
+            const probe=document.createElement('span'); probe.style.color='var(--brand-orange)';
+            panel.appendChild(probe);
+            const matches=getComputedStyle(panel.querySelector('.deployment-icon svg')).color === getComputedStyle(probe).color;
+            probe.remove(); return matches;
+          })()`)).toBe(true);
+          await send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
+          await evaluate("document.getElementById('deployment-icons-fixture').remove()");
         }
       }
 
@@ -559,6 +652,27 @@ describe.skipIf(!browserPath)('actions de PR dans un navigateur local', () => {
         const image = await send('Page.captureScreenshot', { format:'png' }) as {data:string};
         writeFileSync(join(process.env.DRAGON_ACTIONS_SHOTS, name), Buffer.from(image.data, 'base64'));
       };
+      const featureGeometry = async () => evaluate<{
+        columns: number; rows: number; equalWidths: boolean; equalHeights: boolean; contained: boolean;
+      }>(`(() => {
+        const cards=[...document.querySelectorAll('.feature-entry')], boxes=cards.map(c=>c.getBoundingClientRect());
+        const contained=cards.every((card,i) => {
+          const r=boxes[i], description=card.querySelector('.feature-description');
+          const range=document.createRange(); range.selectNodeContents(description);
+          const text=range.getBoundingClientRect(), style=getComputedStyle(description);
+          return card.scrollWidth<=card.clientWidth && card.scrollHeight<=card.clientHeight
+            && description.scrollWidth<=description.clientWidth && description.scrollHeight<=description.clientHeight
+            && style.textOverflow!=='ellipsis' && style.webkitLineClamp==='none'
+            && text.left>=r.left-1 && text.right<=r.right+1 && text.bottom<=r.bottom+1
+            && [...card.querySelectorAll('.feature-option, .feature-configuration, .feature-configuration button')].every(child=>{
+              const b=child.getBoundingClientRect();
+              return b.left>=r.left-1 && b.right<=r.right+1 && b.bottom<=r.bottom+1;
+            });
+        });
+        return {columns:new Set(boxes.map(r=>Math.round(r.left))).size, rows:new Set(boxes.map(r=>Math.round(r.top))).size,
+          equalWidths:boxes.every(r=>Math.abs(r.width-boxes[0].width)<1),
+          equalHeights:boxes.every(r=>Math.abs(r.height-boxes[0].height)<1), contained};
+      })()`);
       for (const width of [1325, 390]) {
         await send('Emulation.setDeviceMetricsOverride', { width, height:800, deviceScaleFactor:1, mobile:false });
         for (const theme of ['dark', 'light']) {
@@ -588,22 +702,99 @@ describe.skipIf(!browserPath)('actions de PR dans un navigateur local', () => {
           })()`)).toEqual([
             {label:'Créer une sous-tâche pour #501',disabled:false},
             {label:'Notes pour Tâche locale avec dépôt · 0 notes',disabled:false},
+            {label:'PR liées',disabled:false},
             {label:'Configurer le dépôt',disabled:false},
-            {label:'Annuler la validation',disabled:true},
           ]);
           expect(await evaluate(`(() => {
             const p=document.querySelector('.row-actions-panel:not([hidden])'),r=p.getBoundingClientRect();
             return {wheel:r.width,hub:p.querySelector('.row-actions-trigger').getBoundingClientRect().width,
               icons:[...p.querySelectorAll('.row-actions-slot svg')].map(s=>s.getBoundingClientRect().width)};
           })()`)).toEqual({wheel:156,hub:72,icons:[24,24,24,24]});
+          // Mesurer les couleurs calculées et les fonds réellement composés du menu,
+          // sur les trois surfaces de thème possibles derrière son panneau translucide.
+          const iconColors = () => evaluate<Array<{color:string; expected:string; contrast:number}>>(`(() => {
+            const panel=document.querySelector('.row-actions-panel:not([hidden])');
+            const theme=getComputedStyle(document.querySelector('#app'));
+            const canvas=document.createElement('canvas'), ctx=canvas.getContext('2d');
+            canvas.width=canvas.height=1;
+            const pixel=(...layers) => {
+              ctx.clearRect(0,0,1,1);
+              for (const layer of layers) { ctx.fillStyle=layer; ctx.fillRect(0,0,1,1); }
+              return [...ctx.getImageData(0,0,1,1).data].slice(0,3);
+            };
+            const luminance=rgb => rgb.map(v=>v/255).map(v=>v<=.04045?v/12.92:((v+.055)/1.055)**2.4)
+              .reduce((sum,v,i)=>sum+v*[.2126,.7152,.0722][i],0);
+            const ratio=(a,b) => {const x=luminance(a),y=luminance(b);return (Math.max(x,y)+.05)/(Math.min(x,y)+.05)};
+            return [...panel.querySelectorAll('.row-actions-slot button')].map((button,i)=>{
+              const fg=pixel(getComputedStyle(button.querySelector('svg')).color);
+              const expected=pixel(theme.getPropertyValue(['--blue','--amber','--green','--brand-orange'][i]).trim());
+              const backgrounds=['--ground','--raised','--raised-2'].map(surface=>pixel(
+                theme.getPropertyValue(surface).trim(),getComputedStyle(panel).backgroundColor,getComputedStyle(button).backgroundColor));
+              return {color:fg.join(','),expected:expected.join(','),contrast:Math.min(...backgrounds.map(bg=>ratio(fg,bg)))};
+            });
+          })()`);
+          const checkColors = (colors: Array<{color:string; expected:string; contrast:number}>) => {
+            expect(new Set(colors.map(item => item.color)).size).toBe(4);
+            for (const item of colors) {
+              expect(item.color).toBe(item.expected);
+              expect(item.contrast).toBeGreaterThanOrEqual(3);
+            }
+          };
+          await point(1,1);
+          await new Promise((resolve) => setTimeout(resolve,150));
+          checkColors(await iconColors());
+          for (let i=0; i<4; i++) {
+            const target = await sectorPoint(i);
+            await point(target.x,target.y);
+            await new Promise((resolve) => setTimeout(resolve,150));
+            expect(await evaluate(`document.querySelectorAll('.row-actions-slot button')[${i}].dataset.active`)).toBe('true');
+            checkColors(await iconColors());
+          }
+          await point(1,1);
+          await evaluate(`document.querySelector(${JSON.stringify(taskTrigger)}).focus()`);
+          for (let i=0; i<4; i++) {
+            await key(i === 0 ? 'Home' : 'ArrowRight',i === 0 ? 36 : 39);
+            await new Promise((resolve) => setTimeout(resolve,150));
+            expect(await evaluate(`document.activeElement === document.querySelectorAll('.row-actions-slot button')[${i}]`)).toBe(true);
+            checkColors(await iconColors());
+          }
           const wheel = await evaluate<{x:number;y:number}>(`(() => {const r=document.querySelector('.row-actions-panel:not([hidden])').getBoundingClientRect();return {x:r.left+r.width/2,y:r.top+r.height/2}})()`);
-          const configPoint = await sectorPoint(2);
+          const configPoint = await sectorPoint(3);
           for (let step=1;step<=12;step++) await point(wheel.x+(configPoint.x-wheel.x)*step/12,wheel.y+(configPoint.y-wheel.y)*step/12);
           await new Promise((resolve) => setTimeout(resolve,350));
           expect(await evaluate('document.querySelector(".row-actions-trigger.is-centered .row-actions-trigger-label").textContent')).toBe('Configurer le dépôt');
           await point(wheel.x,wheel.y);
           expect(await evaluate('document.querySelector(".row-actions-trigger.is-centered .row-actions-trigger-label").textContent')).toBe('Actions');
           await shot(`repository-${width}-${theme}-menu.png`);
+          await point(1,1);
+          await evaluate(`document.querySelector(${JSON.stringify(taskTrigger)}).focus()`);
+          await key('Home',36);
+          await key('ArrowRight',39);
+          await key('ArrowRight',39);
+          expect(await evaluate('document.activeElement.getAttribute("aria-label")')).toBe('PR liées à l’élément #501');
+          await evaluate('linkedFixture.fail = true');
+          await key('Enter',13);
+          await viWait(() => evaluate('document.querySelector(".linked-pr-dialog [role=alert]")?.textContent.includes("Accès refusé")'));
+          await click('.linked-pr-dialog .linked-pr-content button');
+          await viWait(() => evaluate('document.querySelectorAll(".linked-pr-list li").length === 18'));
+          expect(await evaluate('document.activeElement.textContent')).toBe('Fermer');
+          expect(await evaluate(`(() => {
+            const d=document.querySelector('.linked-pr-dialog'), r=d.getBoundingClientRect();
+            return r.left>=0 && r.right<=innerWidth && d.scrollWidth<=d.clientWidth &&
+              d.querySelector('a').target==='_blank' && d.querySelector('a').rel.includes('noopener');
+          })()`)).toBe(true);
+          expect(await evaluate('getComputedStyle(document.querySelector(".linked-pr-dialog")).backgroundColor'))
+            .toBe(theme === 'light' ? 'rgb(255, 255, 255)' : 'rgb(25, 42, 62)');
+          if (process.env.DRAGON_LINKED_PR_SHOTS) {
+            const image = await send('Page.captureScreenshot', { format:'png' }) as {data:string};
+            writeFileSync(join(process.env.DRAGON_LINKED_PR_SHOTS, `linked-pr-${width}-${theme}.png`), Buffer.from(image.data, 'base64'));
+          }
+          await key('Tab',9);
+          expect(await evaluate('document.querySelector(".linked-pr-dialog").contains(document.activeElement)')).toBe(true);
+          await key('Escape',27);
+          await viWait(() => evaluate('!document.querySelector(".linked-pr-dialog")'));
+          expect(await evaluate('document.activeElement.getAttribute("aria-label")')).toBe('Actions pour #501');
+          await click(taskTrigger);
           await point(1,1);
           await evaluate(`document.querySelector(${JSON.stringify(taskTrigger)}).focus()`);
           await key('End',35);
@@ -615,6 +806,7 @@ describe.skipIf(!browserPath)('actions de PR dans un navigateur local', () => {
           await viWait(() => evaluate('!!document.querySelector("dialog[open][aria-labelledby^=repository-settings]")'));
           expect(await evaluate('document.activeElement.matches("dialog[open] input[type=checkbox]")')).toBe(true);
           expect(await evaluate('document.querySelector("dialog[open] input[type=checkbox]").checked')).toBe(true);
+          expect(await evaluate(`[...document.querySelectorAll('dialog[open] button')].some(b=>b.textContent==='Annuler la validation')`)).toBe(false);
           expect(await evaluate(`(() => {
             const d=document.querySelector('dialog[open]'), r=d.getBoundingClientRect();
             return r.left>=0 && r.right<=innerWidth && d.scrollWidth<=d.clientWidth &&
@@ -641,12 +833,12 @@ describe.skipIf(!browserPath)('actions de PR dans un navigateur local', () => {
           expect(await evaluate('document.querySelector(".repository-links").textContent')).toContain('Aucun dépôt (validé par toi)');
           await click(taskTrigger);
           await key('End',35);
-          expect(await evaluate('document.activeElement.getAttribute("aria-label")')).toBe('Annuler la validation');
-          await key('ArrowLeft',37);
           expect(await evaluate('document.activeElement.getAttribute("aria-label")')).toBe('Configurer le dépôt');
           await key('Enter',13);
           await viWait(() => evaluate('!!document.querySelector("dialog[open][aria-labelledby^=repository-settings]")'));
           expect(await evaluate('document.activeElement.checked')).toBe(false);
+          expect(await evaluate(`[...document.querySelectorAll('dialog[open] button')].filter(b=>b.textContent==='Annuler la validation').length`)).toBe(1);
+          await shot(`repository-${width}-${theme}-confirmed.png`);
           await key(' ',32);
           await click('dialog[open] .primary');
           await viWait(() => evaluate('!document.querySelector("dialog[open][aria-labelledby^=repository-settings]")'));
@@ -655,10 +847,440 @@ describe.skipIf(!browserPath)('actions de PR dans un navigateur local', () => {
           expect(await evaluate('document.querySelector(".repository-links").textContent')).toContain('Validé par toi');
           await click(taskTrigger);
           await key('End',35);
-          expect(await evaluate('document.activeElement.getAttribute("aria-label")')).toBe('Annuler la validation');
+          expect(await evaluate('document.activeElement.getAttribute("aria-label")')).toBe('Configurer le dépôt');
+          await key('Enter',13);
+          await viWait(() => evaluate('!!document.querySelector("dialog[open][aria-labelledby^=repository-settings]")'));
+          await evaluate(`Array.from(document.querySelectorAll('dialog[open] button')).find(b=>b.textContent==='Annuler la validation').focus()`);
+          await evaluate('repoFixture.fail = true; repoFixture.hold = true');
+          await key('Enter',13);
+          await viWait(() => evaluate('typeof repoFixture.release === "function"'));
+          await key('Escape',27);
+          expect(await evaluate('!!document.querySelector("dialog[open][aria-labelledby^=repository-settings]")')).toBe(true);
+          expect(await evaluate('document.querySelector("dialog[open]").contains(document.activeElement)')).toBe(true);
+          await evaluate('repoFixture.hold = false; repoFixture.release(); delete repoFixture.release');
+          await viWait(() => evaluate('document.querySelector("dialog[open] [role=alert]").textContent.includes("Enregistrement indisponible")'));
+          expect(await evaluate('document.activeElement.textContent')).toBe('Annuler la validation');
           await key('Enter',13);
           await viWait(() => evaluate('document.querySelector(".repository-links").textContent.includes("Détecté automatiquement · Copilot")'));
-          expect(await evaluate('repoFixture.calls')).toEqual([['alpha'],[],['alpha'],null]);
+          await viWait(() => evaluate(`document.activeElement === document.querySelector(${JSON.stringify(taskTrigger)})`));
+          expect(await evaluate('repoFixture.calls')).toEqual([['alpha'],[],['alpha'],null,null]);
+        }
+      }
+      // Même navigation et mêmes bascules en rail complet et compact, sans backend.
+      for (const width of [1325, 390]) {
+        await send('Emulation.setDeviceMetricsOverride', { width, height: 800, deviceScaleFactor: 1, mobile: false });
+        for (const theme of ['dark', 'light']) {
+          await evaluate(`(() => {
+            document.getElementById('app').dataset.theme = ${JSON.stringify(theme)};
+            fixture.state.azureConnectionRevision = ${JSON.stringify(`deployment-${width}-${theme}`)};
+            fixture.state.azure = {accountKey:'deployment-fixture',workItems:[],contextParents:[],errors:[],pullRequests:[]};
+            deploymentFixture.job = null; deploymentFixture.calls = [];
+            const now = new Date();
+            fixture.setHistory({startDate:now.toISOString(),endDate:now.toISOString(),errors:[],pullRequests:[
+              {id:10,title:'PR terminée avec un titre long '.repeat(8),status:'completed',creationDate:now.toISOString(),
+                project:'Projet',repository:'Dépôt',url:'#pr10'}
+            ]});
+            fixture.renderOverview({focus:'pullrequests',refresh:false});
+          })()`);
+          await evaluate('document.querySelector(\'button[aria-label="Actions pour la PR !10"]\').focus()');
+          await key('Enter', 13);
+          await key('Enter', 13);
+          await viWait(() => evaluate('!!document.querySelector(".deployment-dialog[open]")'));
+          await viWait(() => evaluate('!document.querySelector(".deployment-environment-form button").disabled'));
+          expect(await evaluate('fixture.state.activeNav')).toBe('pullrequests');
+          expect(await evaluate('document.querySelector(".pr-history") !== null')).toBe(true);
+          expect(await evaluate(`(() => {
+            const dialog=document.querySelector('.deployment-dialog'), r=dialog.getBoundingClientRect();
+            return r.left>=0 && r.right<=innerWidth && dialog.scrollWidth<=dialog.clientWidth;
+          })()`)).toBe(true);
+          if (process.env.DRAGON_DEPLOYMENT_SHOTS) {
+            const image = await send('Page.captureScreenshot', { format:'png' }) as {data:string};
+            writeFileSync(join(process.env.DRAGON_DEPLOYMENT_SHOTS, `deployment-environment-${width}-${theme}.png`), Buffer.from(image.data, 'base64'));
+          }
+          await evaluate('document.querySelector("#deployment-environment").value = "TI MIG"');
+          await click('.deployment-environment-form button');
+          await viWait(() => evaluate('!document.querySelector(".deployment-dialog[open]") && deploymentFixture.calls.length === 1'));
+          expect(await evaluate('fixture.state.activeNav')).toBe('pullrequests');
+          expect(await evaluate('deploymentFixture.calls[0].body.environment')).toBe('TI MIG');
+          await evaluate(`deploymentFixture.job.permission = {id:'permission-local',details:'Lecture du document local '.repeat(100),sessionScope:'read'}`);
+          await viWait(() => evaluate('!!document.querySelector(".deployment-dialog[open] .implementation-question")'));
+          expect(await evaluate('document.activeElement.textContent')).toBe('Autoriser une fois');
+          expect(await evaluate(`(() => {
+            const dialog=document.querySelector('.deployment-dialog'), r=dialog.getBoundingClientRect();
+            const close=dialog.lastElementChild.getBoundingClientRect();
+            return r.left>=0 && r.right<=innerWidth && r.top>=0 && r.bottom<=innerHeight && dialog.scrollWidth<=dialog.clientWidth && close.bottom<=innerHeight;
+          })()`)).toBe(true);
+          if (process.env.DRAGON_DEPLOYMENT_SHOTS) {
+            const image = await send('Page.captureScreenshot', { format:'png' }) as {data:string};
+            writeFileSync(join(process.env.DRAGON_DEPLOYMENT_SHOTS, `deployment-permission-${width}-${theme}.png`), Buffer.from(image.data, 'base64'));
+          }
+          await key('Escape', 27);
+          await viWait(() => evaluate('!document.querySelector(".deployment-dialog")'));
+          expect(await evaluate('Math.abs(document.querySelector(".deployment-notification").getBoundingClientRect().right-(document.documentElement.clientWidth-16))<2')).toBe(true);
+          await new Promise(resolve => setTimeout(resolve, 1150));
+          expect(await evaluate('document.querySelector(".deployment-dialog") === null')).toBe(true);
+          expect(await evaluate('deploymentFixture.calls.length')).toBe(1);
+          await click('.deployment-notification button');
+          await viWait(() => evaluate('!!document.querySelector(".deployment-dialog[open]")'));
+          await evaluate(`document.querySelectorAll('.deployment-dialog button')[1].focus()`);
+          expect(await evaluate('document.activeElement.textContent')).toBe('Autoriser cette lecture pour ce traitement');
+          await key('Enter', 13);
+          await viWait(() => evaluate('!document.querySelector(".deployment-dialog") && deploymentFixture.calls.length === 2'));
+          expect(await evaluate('deploymentFixture.calls[1].body')).toEqual({id:'permission-local',allowed:true,remember:true});
+          await evaluate(`deploymentFixture.job = {...deploymentFixture.job,status:'completed',deploymentVerdict:'unknown',html:'<p>Preuve indisponible : résultat à confirmer.</p>'}`);
+          await viWait(() => evaluate('document.querySelector(".deployment-notification").textContent.includes("Vérification terminée.")'));
+          await click('.deployment-notification button');
+          await viWait(() => evaluate('!!document.querySelector(".deployment-dialog[open]")'));
+          expect(await evaluate('document.querySelector(".deployment-dialog").textContent.includes("Preuve indisponible")')).toBe(true);
+          expect(await evaluate('deploymentFixture.calls.length')).toBe(2);
+          await key('Escape', 27);
+          await viWait(() => evaluate('!document.querySelector(".deployment-dialog")'));
+          await click('.deployment-notification .toast-close');
+        }
+      }
+      for (const width of [1920, 1325, 1000, 390]) {
+        await send('Emulation.setDeviceMetricsOverride', { width, height: 900, deviceScaleFactor: 1, mobile: false });
+        for (const theme of ['dark', 'light']) {
+          await evaluate(`document.getElementById('app').setAttribute('data-theme', '${theme}')`);
+          await evaluate(`document.querySelector('.nav-item[aria-label="Feature flags"]').focus()`);
+          await key('Enter', 13);
+          await viWait(() => evaluate('!!document.querySelector(".features-card [role=switch]")'));
+          await evaluate('window.scrollTo(0, 0)');
+          expect(await evaluate('document.querySelector("h1").textContent')).toBe('Feature flags');
+          expect(await evaluate('document.querySelector(".features-card strong").textContent')).toBe('Détection automatique des dépôts');
+          expect(await evaluate('document.querySelector(".nav-item[aria-current=page]").getAttribute("aria-label")')).toBe('Feature flags');
+          expect(await evaluate(`(() => {
+            const nav=document.querySelector('.nav-item[aria-label="Feature flags"]');
+            return nav.querySelector('svg') !== null && getComputedStyle(nav.querySelector('.label')).display === ${JSON.stringify(width < 700 ? 'none' : 'block')};
+          })()`)).toBe(true);
+          expect(await evaluate(`(() => {
+            const main=document.querySelector('main'), switches=[...main.querySelectorAll('[role=switch]')];
+            return document.documentElement.scrollWidth <= innerWidth && switches.every(s => {
+              const r=s.getBoundingClientRect();
+              return r.width>=44 && r.left>=0 && r.right<=innerWidth && s.getAttribute('aria-label');
+            });
+          })()`)).toBe(true);
+          expect(await evaluate(`(() => {
+            const options=[...document.querySelectorAll('.feature-option')];
+            return options.length === 3 && options.every(option => {
+              const label=option.querySelector('strong').getBoundingClientRect(), control=option.querySelector('input').getBoundingClientRect();
+              return label.right <= control.left && Math.abs(label.top-control.top) < 8 && option.scrollWidth <= option.clientWidth;
+            });
+          })()`)).toBe(true);
+          const featureSurface = await evaluate(`(() => {
+            const cards=[...document.querySelectorAll('.feature-entry')];
+            const first=cards[0].getBoundingClientRect(), main=document.querySelector('.features-list').getBoundingClientRect();
+            if (Math.abs(first.left-main.left)>1 || (innerWidth===1920 && first.width<main.width*.45)) throw new Error('Grille de fonctionnalités comprimée');
+            for (const card of cards) {
+              const r=card.getBoundingClientRect();
+              if (!card.matches('.card') || card.scrollWidth>card.clientWidth) throw new Error('Case absente ou débordante');
+              for (const child of card.querySelectorAll('.feature-option, .feature-configuration')) {
+                const c=child.getBoundingClientRect();
+                if (c.left<r.left || c.right>r.right || c.bottom>r.bottom) throw new Error('Contrôle hors de sa case');
+              }
+            }
+            const s=getComputedStyle(cards[0]);
+            return [s.backgroundColor,s.borderTop,s.borderRadius,s.padding];
+          })()`);
+          const before = await evaluate<boolean>('document.querySelector(".features-card [role=switch]").checked');
+          await evaluate('document.querySelector(".features-card [role=switch]").focus()');
+          await key(' ', 32);
+          await viWait(() => evaluate('document.querySelector(".features-card [role=status]").textContent === "Enregistré."'));
+          expect(await evaluate('document.activeElement.matches(".features-card [role=switch]")')).toBe(true);
+          expect(await evaluate('document.activeElement.checked')).toBe(!before);
+          expect(await evaluate('getComputedStyle(document.activeElement).outlineStyle')).not.toBe('none');
+          await shot(`feature-flags-${width}-${theme}.png`);
+          await evaluate(`document.querySelector('[aria-label="Vérification automatique des MR récentes"]').focus()`);
+          await key(' ', 32);
+          await viWait(() => evaluate('!!document.querySelector(".auto-deployment-dialog[open]")'));
+          expect(await evaluate(`(() => {
+            const d=document.querySelector('.auto-deployment-dialog'), r=d.getBoundingClientRect();
+            return document.activeElement.id === 'auto-deployment-environment' && r.left >= 0 && r.right <= innerWidth
+              && d.querySelector('select').value === '' && !document.querySelector('[aria-label="Vérification automatique des MR récentes"]').checked;
+          })()`)).toBe(true);
+          await shot(`feature-flags-dialog-${width}-${theme}.png`);
+          await key('Escape', 27);
+          await viWait(() => evaluate('!document.querySelector(".auto-deployment-dialog")'));
+          expect(await evaluate('document.activeElement.getAttribute("aria-label")')).toBe('Vérification automatique des MR récentes');
+          await key(' ', 32);
+          await viWait(() => evaluate('!!document.querySelector(".auto-deployment-dialog[open]")'));
+          await evaluate('document.querySelector("#auto-deployment-environment").value = "TI MIG"');
+          await key('Tab', 9);
+          await key('Tab', 9);
+          expect(await evaluate('document.activeElement.textContent')).toBe('Confirmer');
+          await key('Enter', 13);
+          await viWait(() => evaluate('!document.querySelector(".auto-deployment-dialog") && document.querySelector(\'[aria-label="Vérification automatique des MR récentes"]\').checked'));
+          expect(await evaluate(`(() => {
+            const card=document.querySelector('[aria-label="Vérification automatique des MR récentes"]').closest('.feature-entry');
+            const config=card.querySelector('.feature-configuration'), button=config.querySelector('button'), r=card.getBoundingClientRect(), b=button.getBoundingClientRect();
+            return {environment:config.textContent.includes('Environnement choisi : TI MIG'),
+              inside:b.left>=r.left && b.right<=r.right && b.bottom<=r.bottom, usable:b.width>=44 && b.height>=24};
+          })()`)).toEqual({environment:true,inside:true,usable:true});
+          const geometry = await featureGeometry();
+          expect(geometry.contained).toBe(true);
+          expect(geometry.equalWidths).toBe(true);
+          if (geometry.columns > 1) expect(geometry.equalHeights).toBe(true);
+          if (width === 390) expect(geometry.columns).toBe(1);
+          if (width === 1920) {
+            // Deux colonnes et trois cartes : la dernière rangée participe aussi à la hauteur commune.
+            await evaluate('document.querySelector(".features-list").style.width = "1100px"');
+            const twoRows = await featureGeometry();
+            expect(twoRows).toEqual({columns:2,rows:2,equalWidths:true,equalHeights:true,contained:true});
+            await evaluate('document.querySelector(".features-list").style.width = ""');
+          }
+          await shot(`feature-flags-configured-${width}-${theme}.png`);
+          await key('Tab', 9);
+          expect(await evaluate('document.activeElement.textContent')).toBe('Modifier l’environnement');
+          await key('Enter', 13);
+          await viWait(() => evaluate('!!document.querySelector(".auto-deployment-dialog[open]")'));
+          expect(await evaluate('document.querySelector("#auto-deployment-environment").value')).toBe('TI MIG');
+          await key('Escape', 27);
+          await viWait(() => evaluate('!document.querySelector(".auto-deployment-dialog")'));
+          await key(' ', 32);
+          await viWait(() => evaluate(`(() => {
+            const control=document.querySelector('[aria-label="Vérification automatique des MR récentes"]');
+            return !control.checked && !control.disabled && document.querySelector('.features-card [role=status]').textContent === 'Enregistré.';
+          })()`));
+          // Une longue description reste entière ; seule une grille multicolonne étire ses pairs.
+          const otherHeight = await evaluate<number>('document.querySelectorAll(".feature-entry")[0].getBoundingClientRect().height');
+          await evaluate(`(() => {
+            const description=[...document.querySelectorAll('.feature-entry')].find(c=>c.textContent.includes('Investigation automatique des bugs')).querySelector('.feature-description');
+            description.dataset.original=description.textContent;
+            description.textContent=description.textContent.repeat(6)+'motSansEspace'.repeat(60);
+          })()`);
+          const longGeometry = await featureGeometry();
+          expect(longGeometry.contained).toBe(true);
+          if (longGeometry.columns > 1) expect(longGeometry.equalHeights).toBe(true);
+          else expect(await evaluate('document.querySelectorAll(".feature-entry")[0].getBoundingClientRect().height')).toBe(otherHeight);
+          await evaluate(`(() => {
+            const description=document.querySelector('.feature-description[data-original]');
+            description.textContent=description.dataset.original; delete description.dataset.original;
+          })()`);
+          await evaluate('document.querySelector(\'.nav-item[aria-label="Connexions"]\').focus()');
+          await key('Enter', 13);
+          expect(await evaluate('document.querySelector(".features-card") === null')).toBe(true);
+          expect(await evaluate('document.querySelector("h1").textContent')).toBe('Connexions');
+          expect(await evaluate('document.querySelector(".nav-item[aria-current=page]").getAttribute("aria-label")')).toBe('Connexions');
+          expect(await evaluate(`(() => {
+            const s=getComputedStyle(document.querySelector('.connections-grid .card'));
+            return [s.backgroundColor,s.borderTop,s.borderRadius,s.padding];
+          })()`)).toEqual(featureSurface);
+          await click('.nav-item[aria-label="Feature flags"]');
+          await viWait(() => evaluate('!!document.querySelector(".features-card [role=switch]")'));
+          expect(await evaluate('document.querySelector(".features-card [role=switch]").checked')).toBe(!before);
+          await evaluate('featureFixture.single = true; document.querySelector(\'.nav-item[aria-label="Feature flags"]\').click()');
+          await viWait(() => evaluate('document.querySelectorAll(".feature-option").length === 1'));
+          expect(await evaluate(`(() => {
+            const option=document.querySelector('.feature-option'), card=document.querySelector('.features-card');
+            return card.getBoundingClientRect().width <= 840 && option.scrollWidth <= option.clientWidth;
+          })()`)).toBe(true);
+          await shot(`feature-flags-single-${width}-${theme}.png`);
+          await evaluate('featureFixture.single = false; featureFixture.environment = null');
+        }
+      }
+      expect(await evaluate<string[]>('featureFixture.calls')).toContain('PUT');
+      for (const width of [1920, 1325, 1000, 390]) {
+        await send('Emulation.setDeviceMetricsOverride', { width, height: 900, deviceScaleFactor: 1, mobile: false });
+        for (const theme of ['dark', 'light']) {
+          await evaluate(`(() => {
+            document.getElementById('app').dataset.theme = ${JSON.stringify(theme)};
+            fixture.state.activeNav = 'pullrequests';
+            fixture.state.azure = {workItems:[],contextParents:[],errors:[],pullRequests:[
+              {id:42,title:'PR active locale',project:'Projet',repository:'Dépôt',url:'#active',commentCount:0}
+            ]};
+            const now = new Date(), monday = new Date(now);
+            monday.setHours(0,0,0,0); monday.setDate(monday.getDate()-(monday.getDay()+6)%7);
+            const previous = new Date(monday); previous.setDate(previous.getDate()-1);
+            const start = new Date(monday); start.setDate(start.getDate()-21);
+            fixture.setHistory({startDate:start.toISOString(),endDate:now.toISOString(),errors:[],pullRequests:[
+              {id:10,title:'PR locale de cette semaine',status:'completed',creationDate:monday.toISOString(),project:'Projet',repository:'Dépôt',url:'#pr10'},
+              {id:11,title:'PR locale du dimanche',status:'completed',creationDate:previous.toISOString(),project:'Projet',repository:'Dépôt',url:'#pr11'}
+            ]});
+            fixture.renderOverview({focus:'pullrequests',refresh:false});
+          })()`);
+          await evaluate("document.querySelector('.pr-history').scrollIntoView({block:'start'})");
+          await shot(`pr-history-initial-${width}-${theme}.png`);
+          const layout = await evaluate<{content:boolean;newer:boolean;older:boolean;region:number;pageWidth:number;viewport:number;buttons:Array<{width:number;left:number;right:number}>}>(`(() => {
+            const section=document.querySelector('.pr-history'), buttons=section.querySelectorAll('nav button');
+            const region=section.querySelector('[role=region]');
+            return {content:section.textContent.includes('PR locale de cette semaine'), newer:buttons[0].disabled, older:buttons[1].disabled,
+              region:region.tabIndex, pageWidth:document.documentElement.scrollWidth, viewport:innerWidth,
+              buttons:[...buttons].map(b=>{const r=b.getBoundingClientRect();return {width:r.width,left:r.left,right:r.right};})};
+          })()`);
+          expect(layout).toMatchObject({content:true,newer:true,older:false,region:0,viewport:width});
+          expect(layout.pageWidth).toBeLessThanOrEqual(width);
+          for (const button of layout.buttons) {
+            expect(button.width).toBeGreaterThanOrEqual(44);
+            expect(button.left).toBeGreaterThanOrEqual(0);
+            expect(button.right).toBeLessThanOrEqual(width);
+          }
+          await evaluate("document.querySelector('.pr-history h2').tabIndex=-1; document.querySelector('.pr-history h2').focus()");
+          await key('Tab', 9);
+          expect(await evaluate('document.activeElement.textContent')).toBe('Plus ancien');
+          expect(await evaluate('getComputedStyle(document.activeElement).outlineStyle')).not.toBe('none');
+          await key('Enter', 13);
+          expect(await evaluate(`document.querySelector('.pr-history').textContent.includes('PR locale du dimanche')`)).toBe(true);
+          expect(await evaluate(`document.activeElement.textContent === 'Plus ancien'`)).toBe(true);
+          await evaluate("document.querySelector('.pr-history').scrollIntoView({block:'start'})");
+          await shot(`pr-history-${width}-${theme}.png`);
+        }
+      }
+      // En édition, le focus initial ne recherche pas une nouvelle tâche.
+      // La liste explicite conserve la même mise en page qu'en création.
+      for (const width of [1920, 1325, 1000, 390]) {
+        await send('Emulation.setDeviceMetricsOverride', { width, height:800, deviceScaleFactor:1, mobile:false });
+        for (const theme of ['dark', 'light']) {
+          for (const editing of [true, false]) {
+            await evaluate(`(() => {
+              const app = document.getElementById('app');
+              app.dataset.theme = ${JSON.stringify(theme)};
+              app.replaceChildren();
+              const opener = document.createElement('button');
+              opener.id = 'calendar-fixture-opener'; opener.textContent = 'Ouvrir le formulaire';
+              app.append(opener); opener.focus();
+              fixture.state.calendar = {range:{start:'2026-11-30',currentWeek:'2026-12-07',today:'2026-12-10'},entries:[]};
+              fixture.state.calendarWeek = 'current';
+              fixture.state.calendarDate = '2026-12-09';
+              fixture.state.azure = {contextParents:[],workItems:Array.from({length:24}, (_,i) => ({
+                id:501+i,type:'Task',state:'Active',url:'#local-'+i,
+                title:'[LA] Orchestrateur tenue de registre — Changement de paramètres et vérification des documents '+i+' '+ 'TitreSansEspace'.repeat(12),
+              }))};
+              fixture.state.calendarEditing = ${editing} ? {id:'locale',workItemId:501,
+                title:fixture.state.azure.workItems[0].title,date:'2026-12-08',hours:2.5} : null;
+              window.initialCalendarEditing = fixture.state.calendarEditing;
+              fixture.state.activeNav = 'calendar-fixture';
+              fixture.openCalendarForm(opener);
+            })()`);
+            await evaluate('new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))');
+            expect(await evaluate('document.activeElement.id')).toBe('calendar-task');
+            expect(await evaluate(`document.querySelector('#calendar-task').getAttribute('aria-expanded')`)).toBe(String(!editing));
+            expect(await evaluate('document.querySelector("[role=listbox]").hidden')).toBe(editing);
+            await shot(`calendar-initial-${editing?'edit':'create'}-${width}-${theme}.png`);
+            if (editing) {
+              // Jour et heures sont atteignables immédiatement, sans ouvrir la liste.
+              await click('#calendar-date');
+              expect(await evaluate('document.activeElement.id')).toBe('calendar-date');
+              await click('#calendar-hours');
+              expect(await evaluate('document.activeElement.id')).toBe('calendar-hours');
+              expect(await evaluate('document.querySelector("[role=listbox]").hidden')).toBe(true);
+              await evaluate('document.querySelector("#calendar-hours").value = "3"');
+              await click('.calendar-actions button[type=submit]');
+              await viWait(() => evaluate('!document.querySelector(".calendar-dialog")'));
+              expect(await evaluate('calendarFixture.calls.at(-1)')).toEqual({
+                date: '2026-12-08', title: await evaluate('initialCalendarEditing.title'),
+                workItemId: 501, url: '#local-0', hours: 3,
+              });
+              await evaluate(`fixture.state.calendarEditing = initialCalendarEditing;
+                fixture.openCalendarForm(document.getElementById('calendar-fixture-opener'))`);
+              await key('ArrowDown', 40);
+              expect(await evaluate(`document.querySelector('#calendar-task').getAttribute('aria-expanded')`)).toBe('true');
+              expect(await evaluate(`document.querySelector('#calendar-task').hasAttribute('aria-activedescendant')`)).toBe(true);
+              await key('Escape', 27);
+              expect(await evaluate('document.querySelector(".calendar-dialog").open')).toBe(true);
+              expect(await evaluate('document.querySelector("[role=listbox]").hidden')).toBe(true);
+              expect(await evaluate(`document.querySelector('#calendar-task').getAttribute('aria-expanded')`)).toBe('false');
+              expect(await evaluate(`document.querySelector('#calendar-task').hasAttribute('aria-activedescendant')`)).toBe(false);
+              await key('Escape', 27);
+              expect(await evaluate('!!document.querySelector(".calendar-dialog")')).toBe(false);
+              expect(await evaluate('document.activeElement.id')).toBe('calendar-fixture-opener');
+              await evaluate(`fixture.state.calendarEditing = initialCalendarEditing;
+                fixture.openCalendarForm(document.getElementById('calendar-fixture-opener'))`);
+              // Clic volontaire dans le champ déjà focalisé, sans effacer la tâche.
+              await click('#calendar-task');
+              expect(await evaluate(`document.querySelector('#calendar-task').getAttribute('aria-expanded')`)).toBe('true');
+              expect(await evaluate('document.querySelector("#calendar-task").value')).toBe(
+                `#501 — ${await evaluate('initialCalendarEditing.title')}`,
+              );
+            }
+            const layout = await evaluate<{
+              taskWidth:number; fieldsWidth:number; listWidth:number; listBottom:number; dateTop:number;
+              hoursTop:number; dateBottom:number; listHeight:number; scrollHeight:number;
+              gap:number; overflow:boolean; inside:boolean; value:string; hours:string; date:string;
+            }>(`(() => {
+              const d=document.querySelector('.calendar-dialog'), f=d.querySelector('.calendar-fields');
+              const task=d.querySelector('#calendar-task'), list=d.querySelector('[role=listbox]');
+              const date=d.querySelector('#calendar-date'), hours=d.querySelector('#calendar-hours');
+              const r=el=>el.getBoundingClientRect(), l=r(list);
+              return {taskWidth:r(task).width,fieldsWidth:r(f).width,listWidth:l.width,listBottom:l.bottom,
+                dateTop:r(date).top,hoursTop:r(hours).top,dateBottom:r(date).bottom,listHeight:l.height,scrollHeight:list.scrollHeight,
+                gap:l.top-r(task).bottom,overflow:d.scrollWidth>d.clientWidth || document.documentElement.scrollWidth>innerWidth,
+                inside:[task,date,hours,...d.querySelectorAll('button')].every(el=>r(el).left>=r(d).left && r(el).right<=r(d).right && r(el).bottom<=innerHeight),
+                value:task.value,hours:hours.value,date:date.value};
+            })()`);
+            expect(layout.taskWidth).toBeCloseTo(layout.fieldsWidth, 0);
+            expect(layout.listWidth).toBeCloseTo(layout.taskWidth, 0);
+            expect(layout.dateTop).toBeGreaterThan(layout.listBottom);
+            expect(layout.gap).toBeGreaterThanOrEqual(4);
+            expect(layout.gap).toBeLessThanOrEqual(8);
+            expect(layout.scrollHeight).toBeGreaterThan(layout.listHeight);
+            expect(layout).toMatchObject({overflow:false,inside:true,hours:editing?'2.5':'',date:editing?'2026-12-08':'2026-12-09'});
+            if (width === 390) expect(layout.hoursTop).toBeGreaterThan(layout.dateBottom);
+            else expect(layout.hoursTop).toBeCloseTo(layout.dateTop, 0);
+            if (editing) expect(layout.value).toContain('#501 — [LA] Orchestrateur');
+            expect(await evaluate('document.querySelector("#calendar-task").scrollLeft')).toBe(0);
+            await shot(`calendar-${editing?'edit':'create'}-${width}-${theme}.png`);
+
+            // Dernière suggestion atteignable au clavier et défilement interne.
+            await key('ArrowUp', 38);
+            expect(await evaluate(`(() => {
+              const input=document.querySelector('#calendar-task'), list=document.querySelector('[role=listbox]');
+              const active=document.getElementById(input.getAttribute('aria-activedescendant'));
+              return document.activeElement===input && active.getAttribute('aria-selected')==='true'
+                && list.scrollTop>0 && active.getBoundingClientRect().bottom<=list.getBoundingClientRect().bottom;
+            })()`)).toBe(true);
+            await key('Enter', 13);
+            expect(await evaluate(`document.querySelector('#calendar-task').getAttribute('aria-expanded')`)).toBe('false');
+            await key('Tab', 9);
+            expect(await evaluate('document.activeElement.id')).toBe('calendar-date');
+            // Le contrôle date natif peut avoir plusieurs segments tabulables.
+            for (let segment=0; segment<5 && await evaluate('document.activeElement.id === "calendar-date"'); segment++) await key('Tab', 9);
+            expect(await evaluate('document.activeElement.id')).toBe('calendar-hours');
+            await key('Tab', 9);
+            expect(await evaluate('document.activeElement.type')).toBe('submit');
+            expect(await evaluate(`(() => {
+              const task=document.querySelector('#calendar-task'), date=document.querySelector('#calendar-date');
+              const gap=date.parentElement.getBoundingClientRect().top-task.getBoundingClientRect().bottom;
+              return gap>=12 && gap<=16;
+            })()`)).toBe(true);
+
+            // Le clic garde le focus sur la combobox et choisit un élément réel.
+            await click('#calendar-task');
+            await click('.calendar-task-option');
+            expect(await evaluate('document.activeElement.id')).toBe('calendar-task');
+            expect(await evaluate(`document.querySelector('#calendar-task').value.startsWith('#501 — ')`)).toBe(true);
+            await evaluate(`(() => {
+              const input=document.querySelector('#calendar-task');
+              input.value='Réunion manuelle — '+ 'TitreSansEspace'.repeat(20);
+              input.dispatchEvent(new Event('input',{bubbles:true}));
+            })()`);
+            expect(await evaluate(`(() => {
+              const l=document.querySelector('[role=listbox]');return l.scrollWidth<=l.clientWidth;
+            })()`)).toBe(true);
+            await key('ArrowDown', 40);
+            await key('Enter', 13);
+            expect(await evaluate(`document.querySelector('#calendar-task').value.startsWith('Réunion manuelle')`)).toBe(true);
+            expect(await evaluate(`(() => {
+              const form=document.querySelector('.calendar-dialog form'), task=document.querySelector('#calendar-task');
+              const date=document.querySelector('#calendar-date'), hours=document.querySelector('#calendar-hours');
+              const value=task.value; task.value=''; const required=!form.checkValidity(); task.value=value;
+              hours.value='25'; const max=!form.checkValidity();
+              hours.value='-1'; const min=!form.checkValidity(); hours.value='2.5';
+              date.value='2026-12-11'; const future=!form.checkValidity(); date.value='2026-12-09';
+              return required && min && max && future && form.checkValidity();
+            })()`)).toBe(true);
+            await send('Input.dispatchKeyEvent', {type:'keyDown',key:'Tab',code:'Tab',windowsVirtualKeyCode:9,modifiers:8});
+            await send('Input.dispatchKeyEvent', {type:'keyUp',key:'Tab',code:'Tab',windowsVirtualKeyCode:9});
+            expect(await evaluate('document.activeElement.textContent')).toBe('Annuler');
+            await key('Tab', 9);
+            expect(await evaluate('document.activeElement.id')).toBe('calendar-task');
+            await click('#calendar-date');
+            expect(await evaluate('document.activeElement.id')).toBe('calendar-date');
+            expect(await evaluate(`document.querySelector('#calendar-task').getAttribute('aria-expanded')`)).toBe('false');
+            await click('#calendar-task');
+            await click('.calendar-actions button[type=button]');
+            expect(await evaluate('document.activeElement.id')).toBe('calendar-fixture-opener');
+            expect(await evaluate('!!document.querySelector(".calendar-dialog")')).toBe(false);
+          }
         }
       }
     } finally {
@@ -666,7 +1288,7 @@ describe.skipIf(!browserPath)('actions de PR dans un navigateur local', () => {
       browser.kill();
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
-  }, 180000);
+  }, 300000);
 });
 
 async function viWait(predicate: () => boolean | Promise<boolean>): Promise<void> {

@@ -6,6 +6,7 @@ import { z } from 'zod';
 import { groupWorkItems, isInMyCourt, isTestableByAnalyst } from '../public/work-items.js';
 import { analysisText, htmlInfo } from './azure-analysis.js';
 import { AZURE_ORGANIZATION, createAzureClient } from './azure-client.js';
+import { parsePullRequestArtifact } from './linked-pull-requests.js';
 import { stripAzureOrganizationPath } from './config.js';
 import type { AzureDashboard, getAzurePullRequestHistory } from './azure-devops.js';
 
@@ -115,7 +116,6 @@ export async function loadRepositoryContext(
   const ids = [...new Set([...items.map((item) => item.id), ...links.flatMap((link) => link.ids)])];
   const details = new Map<number, { title: string; html: string }>();
   const artifacts: Array<{ workItemId: number; projectId: string; repositoryId: string; pullRequestId: number }> = [];
-  const artifactSchema = z.tuple([z.guid(), z.guid(), z.coerce.number().int().positive()]);
   for (let offset = 0; offset < ids.length; offset += 200) {
     signal.throwIfAborted();
     const result = await call('/_apis/wit/workitemsbatch?api-version=7.1',
@@ -133,15 +133,10 @@ export async function loadRepositoryContext(
       });
       if (items.some((scoped) => scoped.id === item.id)) {
         for (const relation of item.relations) {
-          const match = relation.rel === 'ArtifactLink' && relation.url.match(/^vstfs:\/\/\/Git\/PullRequestId\/(.+)$/i);
-          if (!match) continue;
-          let decoded: string;
-          try { decoded = decodeURIComponent(match[1]!); }
-          catch { warnings.push(`Élément ${item.id} : lien PR Azure mal encodé.`); continue; }
-          const parsed = artifactSchema.safeParse(decoded.split('/'));
-          if (!parsed.success) { warnings.push(`Élément ${item.id} : lien PR Azure invalide.`); continue; }
-          const [projectId, repositoryId, pullRequestId] = parsed.data;
-          artifacts.push({ workItemId: item.id, projectId: projectId.toLowerCase(), repositoryId: repositoryId.toLowerCase(), pullRequestId });
+          const parsed = parsePullRequestArtifact(relation);
+          if (!parsed) continue;
+          if ('error' in parsed) { warnings.push(`Élément ${item.id} : lien PR Azure ${parsed.error}.`); continue; }
+          artifacts.push({ workItemId: item.id, projectId: parsed.project, repositoryId: parsed.repository, pullRequestId: parsed.id });
         }
       }
     }

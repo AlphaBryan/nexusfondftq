@@ -30,7 +30,13 @@ const pullRequestSchema = z.object({
   pullRequestId: z.number(),
   title: z.string(),
   repository: z.object({ id: z.string(), name: z.string() }),
-  reviewers: z.array(z.object({ id: z.string(), vote: z.number().optional() })).optional(),
+  reviewers: z.array(z.object({
+    id: z.string(),
+    vote: z.number().optional(),
+    displayName: z.string().nullable().optional(),
+    isRequired: z.boolean().optional(),
+    isContainer: z.boolean().optional(),
+  })).optional(),
   createdBy: z.object({ id: z.string() }).optional(),
   mergeStatus: z.string().optional(),
   isDraft: z.boolean().optional(),
@@ -82,6 +88,7 @@ const policyEvaluationSchema = z.object({
     settings: z.object({
       minimumApproverCount: z.number().int().nonnegative().optional(),
       creatorVoteCounts: z.boolean().optional(),
+      requiredReviewerIds: z.array(z.string()).optional(),
     }).passthrough().optional(),
   }),
 });
@@ -124,6 +131,9 @@ export interface AzureDashboard {
     approvalCount?: number;
     /** Approbations exigées par la politique bloquante « nombre minimal de réviseurs », si elle existe. */
     requiredApprovals?: number;
+    /** Métadonnées déjà présentes sur la PR et règles distinctes de réviseurs obligatoires en attente. */
+    requiredReviewers?: Array<{ id: string; displayName?: string; isContainer?: boolean; vote?: number }>;
+    requiredReviewerPolicies?: Array<{ minimumApproverCount?: number; requiredReviewerIds?: string[] }>;
     /** Discussions ouvertes par l'utilisateur connecté et encore à traiter. */
     myOpenThreadCount?: number;
     mergeStatus?: string | null;
@@ -176,12 +186,7 @@ export async function getAzurePullRequestHistory(
 ) {
   const start = new Date(now);
   start.setHours(0, 0, 0, 0);
-  let weekdays = 0;
-  while (true) {
-    if (start.getDay() !== 0 && start.getDay() !== 6) weekdays++;
-    if (weekdays === 10) break;
-    start.setDate(start.getDate() - 1);
-  }
+  start.setDate(start.getDate() - (start.getDay() + 6) % 7 - 21);
   const { call } = await createAzureClient(authorizationProvider, request);
   const { identity, projects } = await loadScope(call);
   const schema = pullRequestSchema.extend({
@@ -304,6 +309,13 @@ export async function getAzureDashboard(
       : blocking.some(({ status }) => status === 'queued' || status === 'running') ? 'pending' as const
         : 'approved' as const;
     const blockers: Array<{ kind: PolicyBlockerKind; status: 'blocked' | 'pending' }> = [];
+    const requiredReviewerPolicies = blocking
+      .filter(({ status, configuration }) => ['rejected', 'broken', 'queued', 'running'].includes(status)
+        && POLICY_BLOCKER_KINDS[configuration.type?.id.toLowerCase() ?? ''] === 'requiredReviewers')
+      .map(({ configuration }) => ({
+        ...(configuration.settings?.minimumApproverCount !== undefined ? { minimumApproverCount: configuration.settings.minimumApproverCount } : {}),
+        ...(configuration.settings?.requiredReviewerIds !== undefined ? { requiredReviewerIds: configuration.settings.requiredReviewerIds } : {}),
+      }));
     for (const { status: evaluation, configuration } of blocking) {
       const blockerStatus = evaluation === 'rejected' || evaluation === 'broken' ? 'blocked' as const
         : evaluation === 'queued' || evaluation === 'running' ? 'pending' as const : null;
@@ -313,7 +325,7 @@ export async function getAzureDashboard(
       if (!existing) blockers.push({ kind, status: blockerStatus });
       else if (blockerStatus === 'blocked') existing.status = 'blocked';
     }
-    return { status, reviewers, blockers };
+    return { status, reviewers, blockers, requiredReviewerPolicies };
   }
 
   async function loadPullRequestBuilds(projectPath: string, item: z.infer<typeof pullRequestSchema>) {
@@ -604,6 +616,13 @@ export async function getAzureDashboard(
               ...(reviewerVotes ? { reviewerVotes } : {}),
               ...(approvalCount !== undefined ? { approvalCount } : {}),
               ...(policies.value?.reviewers ? { requiredApprovals: policies.value.reviewers.requiredApprovals } : {}),
+              ...(item.reviewers ? { requiredReviewers: item.reviewers.filter((candidate) => candidate.isRequired === true).map((candidate) => ({
+                id: candidate.id,
+                ...(candidate.displayName?.trim() ? { displayName: candidate.displayName.trim() } : {}),
+                ...(candidate.isContainer !== undefined ? { isContainer: candidate.isContainer } : {}),
+                ...(candidate.vote !== undefined ? { vote: candidate.vote } : {}),
+              })) } : {}),
+              ...(policies.value ? { requiredReviewerPolicies: policies.value.requiredReviewerPolicies } : {}),
               mergeStatus: item.mergeStatus ?? null,
               ...(item.isDraft !== undefined ? { isDraft: item.isDraft } : {}),
               ...(policies.value ? { policyStatus: policies.value.status, policyBlockers: policies.value.blockers } : {}),

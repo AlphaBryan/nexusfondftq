@@ -14,10 +14,13 @@ describe('Azure DevOps dashboard', () => {
   });
 
   it.each([
-    [new Date(2026, 11, 2, 12), new Date(2026, 10, 19)],
-    [new Date(2026, 10, 30, 12), new Date(2026, 10, 17)],
-    [new Date(2026, 11, 6, 12), new Date(2026, 10, 23)],
-  ])('borne les dix jours ouvrables à la création, aujourd’hui inclus quand il est ouvrable (%s)', async (now, start) => {
+    [new Date(2026, 11, 2, 12), new Date(2026, 10, 9)],
+    [new Date(2026, 10, 30, 12), new Date(2026, 10, 9)],
+    [new Date(2026, 11, 6, 12), new Date(2026, 10, 9)],
+    [new Date(2027, 0, 3, 12), new Date(2026, 11, 7)],
+    [new Date(2026, 2, 15, 12), new Date(2026, 1, 16)],
+    [new Date(2026, 10, 8, 12), new Date(2026, 9, 12)],
+  ])('borne quatre semaines locales à la création, jusqu’au moment du chargement (%s)', async (now, start) => {
     const fetchMock: typeof fetch = async (input) => {
       const url = new URL(String(input));
       if (url.pathname.endsWith('/connectionData')) return json({ authenticatedUser: { id: userId } });
@@ -38,6 +41,28 @@ describe('Azure DevOps dashboard', () => {
     expect(result.errors).toEqual([]);
     expect(result.startDate).toBe(start.toISOString());
     expect(result.pullRequests.map((pr) => pr.id)).toEqual([1]);
+  });
+
+  it('inclut chaque semaine et ses fins de semaine, sans modifier le statut des PR', async () => {
+    const now = new Date(2026, 11, 6, 12);
+    const dates = [
+      new Date(2026, 10, 9), new Date(2026, 10, 15, 23, 59),
+      new Date(2026, 10, 16), new Date(2026, 10, 22, 12),
+      new Date(2026, 10, 23), new Date(2026, 10, 29, 12),
+      new Date(2026, 10, 30), new Date(2026, 11, 5, 12), now,
+    ];
+    const fetchMock: typeof fetch = async (input) => {
+      const url = new URL(String(input));
+      if (url.pathname.endsWith('/connectionData')) return json({ authenticatedUser: { id: userId } });
+      if (url.pathname.endsWith('/projects')) return json({ value: [{ id: 'p', name: 'Projet' }] });
+      return json({ value: dates.map((date, index) => ({
+        pullRequestId: index + 1, title: `PR ${index + 1}`, status: index === 4 ? 'active' : 'completed',
+        creationDate: date.toISOString(), repository: { id: 'r', name: 'Repo' },
+      })) });
+    };
+    const result = await getAzurePullRequestHistory(async () => 'Bearer test', fetchMock, now);
+    expect(result.pullRequests.map((pr) => pr.id)).toEqual([9, 8, 7, 6, 5, 4, 3, 2, 1]);
+    expect(result.pullRequests.find((pr) => pr.id === 5)?.status).toBe('active');
   });
 
   it('pagine l’historique de tous statuts, déduplique et trie sans charger les commentaires, avec erreurs partielles explicites', async () => {
@@ -505,6 +530,61 @@ describe('Azure DevOps dashboard', () => {
     expect(result.pullRequests[0]).toMatchObject({ approvalCount: 1, requiredApprovals: 2, myOpenThreadCount: 1, unresolvedThreadCount: 2 });
     expect(result.pullRequests[1]).toMatchObject({ approvalCount: 2, myOpenThreadCount: 1 });
     expect(result.pullRequests[1]?.requiredApprovals).toBeUndefined();
+  });
+
+  it('transmet les noms et règles distinctes des réviseurs obligatoires depuis les réponses existantes', async () => {
+    const requiredType = 'fd2167ab-b0be-447a-8ec8-39368250530e';
+    const rule = (id: string, minimumApproverCount = 1, status = 'rejected') => ({
+      status, configuration: { isBlocking: true, type: { id: requiredType },
+        settings: { minimumApproverCount, requiredReviewerIds: [id] } },
+    });
+    const fetchMock: typeof fetch = async (input) => {
+      const url = new URL(String(input));
+      const path = url.pathname;
+      if (path.endsWith('/connectionData')) return json({ authenticatedUser: { id: userId } });
+      if (path.endsWith('/projects')) return json({ value: [{ id: 'p', name: 'Projet' }] });
+      if (path.endsWith('/wiql')) return json({ workItems: [] });
+      if (path.endsWith('/pullrequests')) return json({ value: url.searchParams.has('searchCriteria.creatorId') ? [1, 2].map((id) => ({
+        pullRequestId: id, title: `PR ${id}`, repository: { id: 'repo', name: 'Repo' }, createdBy: { id: 'author' },
+        reviewers: id === 1 ? [
+          { id: 'group', displayName: 'Groupe Alpha', isRequired: true, isContainer: true, vote: 0 },
+          { id: 'optional', displayName: 'Optionnel', isRequired: false, isContainer: false, vote: 0 },
+        ] : [
+          { id: 'author', displayName: 'Auteur', isRequired: true, isContainer: false, vote: 10 },
+          { id: 'person', displayName: 'Marie', isRequired: true, isContainer: false, vote: 5 },
+          { id: 'unknown', isRequired: true, vote: 0 },
+          { id: 'optional', displayName: 'Optionnel', vote: 0 },
+        ],
+      })) : [] });
+      if (path.endsWith('/statuses') || path.endsWith('/build/builds')) return json({ value: [] });
+      if (path.endsWith('/threads')) return json({ value: [{ id: 1, status: 'active', comments: [{ id: 1, commentType: 'text' }] }] });
+      if (path.endsWith('/policy/evaluations')) {
+        const id = Number(url.searchParams.get('artifactId')?.split('/').at(-1));
+        const minimum = { status: 'rejected', configuration: { isBlocking: true,
+          type: { id: 'fa4e907d-c16b-4a4c-9dfa-4906e5d171dd' }, settings: { minimumApproverCount: 1, creatorVoteCounts: false } } };
+        return json({ value: id === 1 ? [minimum, rule('group'),
+          { status: 'rejected', configuration: { isBlocking: true, type: { id: 'c6a1889d-b943-4856-b76f-9e46bb6b0df2' } } },
+          { status: 'rejected', configuration: { isBlocking: true, type: { id: '40e92b44-2fe1-4dd6-b3d8-74a9c21d0c6e' } } },
+        ] : [minimum, rule('person'), rule('unknown', 2, 'running'), rule('author', 1, 'approved')] });
+      }
+      throw new Error(`Unexpected request: ${path}`);
+    };
+    const result = await getAzureDashboard(async () => 'Bearer test', fetchMock);
+    expect(result.pullRequests[0]).toMatchObject({
+      approvalCount: 0, requiredApprovals: 1, unresolvedThreadCount: 1,
+      requiredReviewers: [{ id: 'group', displayName: 'Groupe Alpha', isContainer: true, vote: 0 }],
+      requiredReviewerPolicies: [{ minimumApproverCount: 1, requiredReviewerIds: ['group'] }],
+      policyBlockers: [{ kind: 'approvals', status: 'blocked' }, { kind: 'requiredReviewers', status: 'blocked' },
+        { kind: 'comments', status: 'blocked' }, { kind: 'workItems', status: 'blocked' }],
+    });
+    expect(result.pullRequests[1]).toMatchObject({
+      approvalCount: 1,
+      requiredReviewers: [{ id: 'author', displayName: 'Auteur', isContainer: false, vote: 10 },
+        { id: 'person', displayName: 'Marie', isContainer: false, vote: 5 }, { id: 'unknown', vote: 0 }],
+      requiredReviewerPolicies: [{ minimumApproverCount: 1, requiredReviewerIds: ['person'] },
+        { minimumApproverCount: 2, requiredReviewerIds: ['unknown'] }],
+    });
+    expect(result.errors).toEqual([]);
   });
 
   it('charge la dernière exécution de chaque pipeline PR, ses révisions et les erreurs partielles', async () => {

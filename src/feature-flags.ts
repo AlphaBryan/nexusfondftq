@@ -18,12 +18,25 @@ export const FEATURES = [
     description: 'Recherche les dépôts concernés et retient les résultats sans confirmation systématique. Invalide un résultat depuis Actions. Les validations manuelles restent prioritaires. Désactiver cette option arrête les recherches, sans effacer tes choix.',
     default: true,
   },
+  {
+    id: 'autoRecentDeployment',
+    name: 'Vérification automatique des MR récentes',
+    description: 'Vérifie le déploiement des MR terminées créées cette semaine, du lundi au dimanche, dans l’environnement choisi. Une vérification à la fois, uniquement sans résultat existant ; les échecs ne sont pas relancés automatiquement. Les autorisations Copilot restent soumises à ton accord.',
+    default: false,
+  },
 ] as const;
 
 export type FeatureId = typeof FEATURES[number]['id'];
 export type FeatureValues = Record<FeatureId, boolean>;
 
-const fileSchema = z.object({ version: z.literal(1), features: z.record(z.string(), z.boolean()) }).strict();
+const deploymentTargetSchema = z.object({
+  accountKey: z.string().min(1), environment: z.enum(['TI', 'TI MIG']),
+}).strict();
+export type AutoDeploymentTarget = z.infer<typeof deploymentTargetSchema>;
+const fileSchema = z.object({
+  version: z.literal(1), features: z.record(z.string(), z.boolean()),
+  deploymentTarget: deploymentTargetSchema.optional(),
+}).strict();
 
 export class FeatureFlags {
   private queue: Promise<unknown> = Promise.resolve();
@@ -32,21 +45,27 @@ export class FeatureFlags {
 
   async get(): Promise<FeatureValues> {
     const stored = await this.read();
-    return Object.fromEntries(FEATURES.map((feature) => [feature.id, stored[feature.id] ?? feature.default])) as FeatureValues;
+    return Object.fromEntries(FEATURES.map((feature) => [feature.id, stored.features[feature.id] ?? feature.default])) as FeatureValues;
   }
 
   async enabled(id: FeatureId): Promise<boolean> {
     return (await this.get())[id];
   }
 
-  async set(changes: Partial<FeatureValues>): Promise<FeatureValues> {
+  async deploymentTarget(): Promise<AutoDeploymentTarget | null> {
+    return (await this.read()).deploymentTarget ?? null;
+  }
+
+  async set(changes: Partial<FeatureValues>, target?: AutoDeploymentTarget): Promise<FeatureValues> {
     const task = this.queue.then(async () => {
-      const features = { ...(await this.read()) };
+      const stored = await this.read();
+      const features = { ...stored.features };
       for (const feature of FEATURES) if (typeof changes[feature.id] === 'boolean') features[feature.id] = changes[feature.id]!;
+      const deploymentTarget = target ? deploymentTargetSchema.parse(target) : stored.deploymentTarget;
       await mkdir(dirname(this.file), { recursive: true, mode: 0o700 });
       const temporary = `${this.file}-${randomUUID()}.tmp`;
       try {
-        await writeFile(temporary, JSON.stringify({ version: 1, features }), { mode: 0o600 });
+        await writeFile(temporary, JSON.stringify({ version: 1, features, ...(deploymentTarget ? { deploymentTarget } : {}) }), { mode: 0o600 });
         await rename(temporary, this.file);
       } finally { await rm(temporary, { force: true }); }
     });
@@ -55,14 +74,14 @@ export class FeatureFlags {
     return this.get();
   }
 
-  private async read(): Promise<Record<string, boolean>> {
+  private async read(): Promise<z.infer<typeof fileSchema>> {
     let text: string;
     try { text = await readFile(this.file, 'utf8'); }
     catch (error) {
-      if (error && typeof error === 'object' && 'code' in error && error.code === 'ENOENT') return {};
+      if (error && typeof error === 'object' && 'code' in error && error.code === 'ENOENT') return { version: 1, features: {} };
       throw error;
     }
-    try { return fileSchema.parse(JSON.parse(text) as unknown).features; }
-    catch { return {}; }
+    try { return fileSchema.parse(JSON.parse(text) as unknown); }
+    catch { return { version: 1, features: {} }; }
   }
 }
