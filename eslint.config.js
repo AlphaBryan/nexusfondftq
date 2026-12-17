@@ -42,6 +42,6 @@ export default [
   {
     // .claude/skills et .agents/skills contiennent du code vendorise par des
     // plugins Copilot/Claude tiers (impeccable, taste-skill) : pas notre code.
-    ignores: ['dist/**', 'node_modules/**', '.claude/**', '.agents/**'],
+    ignores: ['dist/**', 'node_modules/**', '.claude/**', '.agents/**', 'public/knight-dragon/index.d.ts'],
   },
 ];

@@ -28,9 +28,9 @@ describe('computeStatistics', () => {
       pullRequests: { 7: { id: 7, title: 'Ajout OrderBy', repository: 'ms-donnees-entreprise', project: 'Projet', status: 'completed', creationDate: daysAgo(5), closedDate: daysAgo(4) } },
     }), now);
 
-    expect(stats.totals).toEqual({ missions: 11, bugs: 1, hours: 8, pullRequests: 1, reviews: 0 });
+    expect(stats.totals).toEqual({ missions: 12, bugs: 1, hours: 8, pullRequests: 1, reviews: 0 });
     expect(stats.workloads['logic-app'].missions).toBe(10);
-    expect(stats.workloads.microservice).toEqual({ missions: 1, hours: 8, pullRequests: 1, reviews: 0 });
+    expect(stats.workloads.microservice).toEqual({ missions: 2, hours: 8, pullRequests: 1, reviews: 0 });
     expect(stats.strengths[0]).toBe('logic-app');
     expect(stats.recentFocus).toEqual(['microservice']);
     expect(stats.weeks).toHaveLength(12);

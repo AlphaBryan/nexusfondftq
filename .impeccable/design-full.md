@@ -90,7 +90,7 @@ Les cartes utilisent principalement un rayon de 8 px ; les éléments de navigat
 - **Actions** : boutons et champs utilisent les variables du thème ; les raccourcis ouvrent les parcours existants.
 - **Thème** : le choix sombre ou clair est conservé localement lorsque le stockage est disponible.
 - **Connexions** : les connexions et leurs actions précèdent les diagnostics locaux et l'organisation Azure DevOps, sans répéter les statuts des services. Aligner les cartes en grille compacte et adaptative, sans comprimer leurs contrôles.
-- **Démarrage** : le logo officiel Dragon Slayers, fourni avec l'application, s'agrandit doucement dans une scène marine qui accompagne les vrais messages de chargement. À la demande de l'utilisateur, le logo et la barre restent animés même lorsque la réduction des animations est activée ; les mouvements décoratifs s'arrêtent. En cas d'erreur, la scène devient statique.
+- **Démarrage** : le logo officiel Dragon Slayers, fourni avec l'application, accompagne les vrais messages de chargement. Le flag Animations et la préférence système s'appliquent aussi au démarrage : la réduction des mouvements reste toujours prioritaire, sans exception pour le logo ou la barre. Les états de chargement restent visibles lorsque les animations s'arrêtent. En cas d'erreur, la scène devient statique.
 
 ## Do's and Don'ts
 

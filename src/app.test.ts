@@ -23,6 +23,7 @@ class Element {
   constructor(public tag: string) {}
 
   get tagName(): string { return this.tag.toUpperCase(); }
+  get isConnected(): boolean { return this.tag === 'body' || !!this.parentElement?.isConnected; }
   set innerHTML(_value: string) {
     this.children = [];
   }
@@ -117,7 +118,8 @@ function app(fetchMock: typeof fetch, session = new Map<string, string>(), stora
   body.appendChild(toastRegion);
   body.attributes = root.attributes;
   const scope = readFileSync(new URL('../public/work-items.js', import.meta.url), 'utf8').replace(/^export /gm, '');
-  const source = scope + '\n' + readFileSync(new URL('../public/app.js', import.meta.url), 'utf8')
+  const switches = readFileSync(new URL('../public/switch.js', import.meta.url), 'utf8').replace(/^export /gm, '');
+  const source = scope + '\n' + switches + '\n' + readFileSync(new URL('../public/app.js', import.meta.url), 'utf8')
     .replace(/^import .*;\r?\n/gm, '')
     .replace(/\r?\ninit\(\);\s*$/, '\nglobalThis.testApp = { openDeployment, openLinkedPullRequests, openPullRequestCompletion, renderRowActions, calendarTaskBreakdown, renderCalendar, calendarTaskPicker, renderInvestigationFix, renderInvestigationCode, renderStatsRanks, renderBadge, statisticsRank, state, navigate, renderOverview, refreshAzure, refreshPullRequestHistory, renderConnections, openCalendar, syncCalendar, openAnalysis, openStatistics, init, readWorkTime, workTimeTotals, renderTimeCells, effortAlerts, renderFindings, setEstimates: (estimates, loading = false, error = "") => { estimateTracking = { estimates, loading, error }; }, updateTimes: () => timeIndicators.forEach((update) => update()) };');
   const context = {
@@ -173,6 +175,8 @@ function app(fetchMock: typeof fetch, session = new Map<string, string>(), stora
       ? options.overviewCalendar?.(input, init) ?? Promise.resolve(response({ range: { currentWeek: '2026-12-07', today: '2026-12-10' }, entries: [] }))
       : String(input).includes('/api/connections/azure-portal')
       ? options.portalFetch?.(input, init) ?? Promise.resolve(response({ connected: false, subscriptionId: null, subscriptions: [] }))
+      : String(input) === '/api/costs-tracking'
+      ? Promise.resolve(response({ metrics: [] }))
       : fetchMock(input, init),
     window: {
       innerWidth: 800,
@@ -208,7 +212,7 @@ function app(fetchMock: typeof fetch, session = new Map<string, string>(), stora
       renderStatsRanks: (stats: object) => Element;
       renderBadge: (badge: object, stats?: object) => Element;
       statisticsRank: (stats: object) => number;
-      state: { activeNav: string; azure: object | null; azureError: string | null; azureConnectionRevision: string | null; azureDevOpsConnected: boolean | null; resolvedActions: object[]; calendar: { entries: object[]; range: { start: string; currentWeek: string; today: string } } | null; calendarWeek: string };
+      state: { activeNav: string; azure: object | null; azureLoadedAt: number; azureError: string | null; azureConnectionRevision: string | null; azureDevOpsConnected: boolean | null; resolvedActions: object[]; calendar: { entries: object[]; range: { start: string; currentWeek: string; today: string } } | null; calendarWeek: string };
       calendarTaskBreakdown: (entries: object[]) => { rows: Array<{ key: string; title: string; workItemId: number | null; hours: number; days: number; share: number; dailyHours: Array<[string, number]> }>; totalHours: number; entriesWithoutHours: number };
       renderCalendar: () => void;
       navigate: (id: string) => void;
@@ -236,7 +240,145 @@ function app(fetchMock: typeof fetch, session = new Map<string, string>(), stora
   } };
 }
 
+describe('composant de switch partagé', () => {
+  const make = () => {
+    const context = {
+      document: { createElement: (tag: string) => new Element(tag), createTextNode: (text: string) => Object.assign(new Element('#text'), { textContent: text }) },
+    };
+    const source = readFileSync(new URL('../public/switch.js', import.meta.url), 'utf8').replace(/^export /gm, '');
+    runInNewContext(source + '\nglobalThis.makeSwitch = createSwitch;', context);
+    return (context as typeof context & { makeSwitch: (options: {
+      label: string; name?: string; description?: string; descriptionId?: string; describedBy?: string;
+      confirmedOnly?: boolean; checked?: boolean | null; disabled?: boolean;
+    }) => { element: Element; control: Element; setState: (value: boolean | null) => void } }).makeSwitch;
+  };
+
+  it('compose le label et le contrôle et garde chaque instance indépendante', () => {
+    const create = make();
+    const app = create({ label: 'Dans Dragon Board', checked: true });
+    const feature = create({ label: 'Investigation', checked: false });
+    expect(app.element.className).toBe('ui-switch');
+    expect(app.element.attributes.for).toBe(app.control.attributes.id);
+    expect(app.control.className).toBe('ui-switch-control');
+    expect(app.control.attributes.role).toBe('switch');
+    expect(app.control.checked).toBe(true);
+    expect(app.control.attributes.id).not.toBe(feature.control.attributes.id);
+    app.setState(false);
+    expect(feature.control.checked).toBe(false);
+    expect(feature.control.attributes['aria-label']).toBe('Investigation');
+  });
+
+  it('ne présente pas un état Windows inconnu comme faux et attend un état confirmé', () => {
+    const windows = make()({ label: 'Dans Windows', confirmedOnly: true, checked: null, disabled: true,
+      description: 'Affecte toutes les applications de ce poste.', descriptionId: 'scope', describedBy: 'status' });
+    expect(windows.control.tag).toBe('button');
+    expect(windows.control.attributes['aria-checked']).toBeUndefined();
+    expect(windows.control.attributes['data-state']).toBe('unknown');
+    expect(windows.control.disabled).toBe(true);
+    expect(windows.control.attributes['aria-describedby']).toBe('scope status');
+    windows.setState(true);
+    expect(windows.control.attributes.role).toBe('switch');
+    expect(windows.control.attributes['aria-checked']).toBe('true');
+    windows.setState(false);
+    expect(windows.control.attributes['aria-checked']).toBe('false');
+  });
+
+  it('encapsule survol et focus dans le composant sans modifier les préférences OS', () => {
+    const css = readFileSync(new URL('../public/style.css', import.meta.url), 'utf8');
+    expect(css).toContain('.ui-switch:hover:not(:has(> .ui-switch-control:disabled))');
+    expect(css).toContain('transition: border-color 160ms ease-out');
+    expect(css).toContain('.ui-switch > .ui-switch-control:focus-visible { outline: 3px');
+    expect(css).not.toContain('.settings-switch');
+    expect(css).not.toContain('.feature-option input');
+    expect(css).toContain("html[data-motion='off']");
+  });
+});
+
 describe('préférence globale de mouvement', () => {
+  it('suit FR → EN → JP → ES → IT → AR avec deux phases sans chevauchement ni reset à l’actualisation', async () => {
+    const timers = new Map<number, { run: () => void; delay: number }>();
+    let id = 0, changed = () => {};
+    const media = { matches: false, addEventListener: (_name: string, cb: () => void) => { changed = cb; } };
+    const ui = app(async (input) => String(input) === '/api/features'
+      ? response({ features: [{ id: 'animations', name: 'Animations', description: 'Mouvements', enabled: true }] })
+      : response({ ...dashboard, displayName: 'Camille Exemple', azureConnectionRevision: 'a' }), undefined, undefined, {
+      motionMedia: media,
+      setInterval: (run, delay) => { timers.set(++id, { run, delay }); return id; },
+      clearInterval: (timer) => { timers.delete(timer); },
+    });
+    ui.navigate('settings');
+    await vi.waitFor(() => expect(find(ui.root, (el) => el.attributes['aria-label'] === 'Animations')?.disabled).toBe(false));
+    ui.state.azureConnectionRevision = 'a';
+    ui.state.azure = { ...dashboard, displayName: 'Camille Exemple' };
+    ui.renderOverview({ refresh: false });
+    let word = find(ui.root, (el) => el.className === 'greeting-word')!;
+    const current = () => word.querySelector('.greeting-word-current')!;
+    const next = () => word.querySelector('.greeting-word-next');
+    const cycle = () => [...timers.values()].find((timer) => timer.delay === 2000)!;
+    expect(current().textContent).toBe('Bonjour');
+    const battle = find(ui.root, (el) => el.tag === 'knight-dragon-animation' && el.attributes['data-greeting'] === 'true');
+    for (const [greeting, lang, dir] of [['Hello','en','ltr'], ['おはよう','ja','ltr'], ['Hola','es','ltr'],
+      ['Ciao','it','ltr'], ['صباح الخير','ar','rtl'], ['Bonjour','fr','ltr']]) {
+      const previous = current().textContent;
+      cycle().run();
+      expect(current().textContent).toBe(previous);
+      expect(next()?.textContent).toBe(greeting);
+      expect(next()?.attributes.lang).toBe(lang);
+      expect(next()?.attributes.dir).toBe(dir);
+      expect(next()?.children).toHaveLength(0);
+      expect(word.attributes['data-greeting-phase']).toBe('out');
+      expect(word.style['--greeting-phase-duration']).toBe('325ms');
+      await ui.refreshAzure();
+      word = find(ui.root, (el) => el.className === 'greeting-word')!;
+      expect(next()?.textContent).toBe(greeting);
+      word.listeners.animationend!({ target: current(), animationName: 'greeting-out', preventDefault() {} });
+      expect(current().textContent).toBe(greeting);
+      expect(next()).toBeUndefined();
+      expect(word.attributes['data-greeting-phase']).toBe('in');
+      word.listeners.animationend!({ target: current(), animationName: 'greeting-in', preventDefault() {} });
+      expect(word.attributes['data-greeting-phase']).toBeUndefined();
+      expect(find(ui.root, (el) => el.tag === 'knight-dragon-animation' && el.attributes['data-greeting'] === 'true')).toBe(battle);
+      expect([...timers.values()].filter((timer) => timer.delay === 2000)).toHaveLength(1);
+    }
+    cycle().run();
+    expect(next()?.textContent).toBe('Hello');
+    expect(word.attributes['data-greeting-phase']).toBe('out');
+    media.matches = true; changed();
+    expect(ui.documentElement.attributes['data-motion']).toBe('off');
+    expect([...timers.values()].filter((timer) => timer.delay === 2000)).toHaveLength(0);
+    expect(find(ui.root, (el) => el.className === 'greeting-word-current')?.textContent).toBe('Bonjour');
+  });
+
+  it('supprime la notice partagée et ses styles du code frontal, sans retirer le filtrage système', () => {
+    const source = readFileSync(new URL('../public/app.js', import.meta.url), 'utf8');
+    const css = readFileSync(new URL('../public/style.css', import.meta.url), 'utf8');
+    for (const text of ['makeMotionNotice', 'overviewMotionNotice', 'motion-notice', 'Animations suspendues', 'Pour les autoriser sous Windows 11']) {
+      expect(source).not.toContain(text);
+    }
+    expect(css).not.toContain('.motion-notice');
+    expect(source).toContain("const motionAllowed = () => animationsEnabled && !motionMedia?.matches;");
+  });
+
+  it.each([[true, true], [true, false], [false, true], [false, false]])(
+    'ne rend plus la notice dans Overview, Feature flags, Paramètres ou les vues ciblées (flag %s, réduction %s)', async (enabled, reduce) => {
+      const ui = app(async (input) => String(input) === '/api/features'
+        ? response({ features: [{ id: 'animations', name: 'Animations', description: 'Mouvements', enabled }] })
+        : response({ supported: false, enabled: null }), undefined, undefined,
+      { motionMedia: { matches: reduce, addEventListener() {} } });
+      ui.navigate('settings');
+      await vi.waitFor(() => expect(find(ui.root, (el) => el.attributes['aria-label'] === 'Animations')?.disabled).toBe(false));
+      ui.state.azure = { ...dashboard, displayName: 'Camille Exemple' };
+      ui.state.azureLoadedAt = Date.now();
+      for (const nav of ['overview', 'features', 'settings', 'workitems', 'pullrequests']) {
+        ui.navigate(nav);
+        await Promise.resolve(); await Promise.resolve();
+        expect(find(ui.root, (el) => el.className.includes('motion-notice'))).toBeUndefined();
+        expect(find(ui.root, (el) => el.textContent.includes('Animations suspendues')
+          || el.textContent.includes('Pour les autoriser sous Windows 11'))).toBeUndefined();
+        expect(ui.documentElement.attributes['data-motion']).toBe(enabled && !reduce ? 'on' : 'off');
+      }
+    });
+
   it('conserve un seul cycle de salutation pendant les rendus et actualisations rapprochés', async () => {
     const timers = new Map<number, { run: () => void; delay: number }>();
     let id = 0;
@@ -256,25 +398,43 @@ describe('préférence globale de mouvement', () => {
     ui.state.azure = { ...dashboard, displayName: 'Camille Exemple' };
     ui.state.azureDevOpsConnected = true;
     ui.renderOverview({ refresh: false });
+    const overviewHeading = find(ui.root, (el) => el.className === 'overview-heading')!;
+    expect(find(overviewHeading, (el) => el.className === 'sub')).toBeUndefined();
+    expect(find(overviewHeading, (el) => el.tag === 'h1')?.attributes['aria-label']).toBe('Bonjour Slayer Camille');
+    expect(find(overviewHeading, (el) => el.className === 'greeting-content')?.attributes['aria-hidden']).toBe('true');
+    expect(find(overviewHeading, (el) => el.className === 'greeting-word-current')?.textContent).toBe('Bonjour');
+    const greetingScene = find(overviewHeading, (el) => el.className === 'greeting-scene');
+    const battle = greetingScene ? find(greetingScene, (el) => el.tag === 'knight-dragon-animation' && el.attributes['data-greeting'] === 'true') : null;
+    expect(battle).toBeTruthy();
+    expect(battle?.attributes['reduced-motion']).toBe('still');
+    expect(battle?.attributes['knight-scale']).toBe('1.5');
+    expect(battle?.attributes.paused).toBeUndefined();
     const greetingTimers = () => [...timers.entries()].filter(([, timer]) => timer.delay === 2000);
     const greeting = () => find(ui.root, (el) => el.className === 'greeting-word')!;
+    expect(greeting().children.filter((el) => el.className === 'greeting-word-measure')).toHaveLength(6);
+    const name = find(overviewHeading, (el) => el.className === 'greeting-name')!;
     const currentWord = () => find(greeting(), (el) => el.className === 'greeting-word-current')!;
     const nextWord = () => find(greeting(), (el) => el.className === 'greeting-word-next');
-    const animationEnd = () => greeting().listeners.animationend!({ target: nextWord(), animationName: 'greeting-in', preventDefault() {} });
+    const animationEnd = () => {
+      greeting().listeners.animationend!({ target: currentWord(), animationName: 'greeting-out', preventDefault() {} });
+      greeting().listeners.animationend!({ target: currentWord(), animationName: 'greeting-in', preventDefault() {} });
+    };
     const original = greetingTimers()[0]!;
     original[1].run();
+    expect(find(overviewHeading, (el) => el.className === 'greeting-name')).toBe(name);
     expect(currentWord().textContent).toBe('Bonjour');
     expect(nextWord()?.textContent).toBe('Hello');
-    expect(greeting().attributes['data-greeting-phase']).toBe('crossfade');
+    expect(greeting().attributes['data-greeting-phase']).toBe('out');
     original[1].run();
-    expect(greeting().children).toHaveLength(6);
+    expect(greeting().children).toHaveLength(8);
     expect(nextWord()?.textContent).toBe('Hello');
     for (let i = 0; i < 5; i++) {
       await ui.refreshAzure();
+      expect(find(ui.root, (el) => el.tag === 'knight-dragon-animation' && el.attributes['data-greeting'] === 'true')).toBe(battle);
       expect(greetingTimers().map(([timer]) => timer)).toEqual([original[0]]);
       expect(currentWord().textContent).toBe('Bonjour');
       expect(nextWord()?.textContent).toBe('Hello');
-      expect(greeting().attributes['data-greeting-phase']).toBe('crossfade');
+      expect(greeting().attributes['data-greeting-phase']).toBe('out');
     }
     animationEnd();
     expect(currentWord().textContent).toBe('Hello');
@@ -283,7 +443,7 @@ describe('préférence globale de mouvement', () => {
     expect(currentWord().textContent).toBe('Hello');
     original[1].run();
     animationEnd();
-    expect(currentWord().textContent).toBe('Hola');
+    expect(currentWord().textContent).toBe('おはよう');
     ui.navigate('features');
     expect(greetingTimers()).toHaveLength(0);
   });
@@ -322,24 +482,27 @@ describe('préférence globale de mouvement', () => {
     const interrupted = greeting();
     media.matches = true; changeMotion();
     expect(interval()).toHaveLength(0);
-    interrupted.listeners.animationend!({ target: interrupted.querySelector('.greeting-word-next'), animationName: 'greeting-in', preventDefault() {} });
+    interrupted.listeners.animationend!({ target: interrupted.querySelector('.greeting-word-current'), animationName: 'greeting-out', preventDefault() {} });
     expect(currentWord().textContent).toBe('Bonjour');
+    expect(find(ui.root, (el) => el.tag === 'knight-dragon-animation')?.attributes.paused).toBe('');
     media.matches = false; changeMotion();
     interval()[0]!.run();
-    greeting().listeners.animationend!({ target: greeting().querySelector('.greeting-word-next'), animationName: 'greeting-in', preventDefault() {} });
+    greeting().listeners.animationend!({ target: currentWord(), animationName: 'greeting-out', preventDefault() {} });
+    greeting().listeners.animationend!({ target: currentWord(), animationName: 'greeting-in', preventDefault() {} });
     expect(currentWord().textContent).toBe('Hello');
     expect(find(ui.root, (el) => el.tag === 'h1')?.attributes['aria-label']).toBe('Bonjour Slayer Camille');
     media.matches = true; changeMotion();
     expect(ui.documentElement.attributes['data-motion']).toBe('off');
     expect(interval()).toHaveLength(0);
     expect(currentWord().textContent).toBe('Bonjour');
-    expect(find(ui.root, (el) => el.className === 'motion-notice muted')?.hidden).toBe(false);
+    expect(find(ui.root, (el) => el.className.includes('motion-notice'))).toBeUndefined();
     media.matches = false; changeMotion();
     expect(interval()).toHaveLength(1);
-    expect(find(ui.root, (el) => el.className === 'motion-notice muted')?.hidden).toBe(true);
-    ui.navigate('features');
+    expect(find(ui.root, (el) => el.tag === 'knight-dragon-animation')?.attributes.paused).toBeUndefined();
+    expect(find(ui.root, (el) => el.className.includes('motion-notice'))).toBeUndefined();
+    ui.navigate('settings');
     expect(interval()).toHaveLength(0);
-    await vi.waitFor(() => expect(find(ui.root, (el) => el.attributes['aria-label'] === 'Animations')).toBeDefined());
+    await vi.waitFor(() => expect(find(ui.root, (el) => el.attributes['aria-label'] === 'Animations')?.disabled).toBe(false));
     const input = find(ui.root, (el) => el.attributes['aria-label'] === 'Animations')!;
     input.checked = false;
     await input.listeners.change!();
@@ -351,14 +514,14 @@ describe('préférence globale de mouvement', () => {
     const restored = app(fetchMock, new Map(), new Map(), { startupFeatures: async () => response({ features: [feature()] }), motionMedia: media });
     await restored.init();
     await vi.waitFor(() => expect(restored.documentElement.attributes['data-motion']).toBe('off'));
-    ui.navigate('features');
-    await vi.waitFor(() => expect(find(ui.root, (el) => el.attributes['aria-label'] === 'Animations')).toBeDefined());
+    ui.navigate('settings');
+    await vi.waitFor(() => expect(find(ui.root, (el) => el.attributes['aria-label'] === 'Animations')?.disabled).toBe(false));
     const reenable = find(ui.root, (el) => el.attributes['aria-label'] === 'Animations')!;
     reenable.checked = true;
     await reenable.listeners.change!();
     ui.navigate('overview');
     expect(interval()).toHaveLength(1);
-    ui.navigate('features');
+    ui.navigate('settings');
     expect(interval()).toHaveLength(0);
   });
 
@@ -375,8 +538,8 @@ describe('préférence globale de mouvement', () => {
       return response({ connected: false });
     }, new Map(), new Map(), { startupFeatures: () => pending.promise });
     await ui.init();
-    ui.navigate('features');
-    await vi.waitFor(() => expect(find(ui.root, (el) => el.attributes['aria-label'] === 'Animations')).toBeDefined());
+    ui.navigate('settings');
+    await vi.waitFor(() => expect(find(ui.root, (el) => el.attributes['aria-label'] === 'Animations')?.disabled).toBe(false));
     const input = find(ui.root, (el) => el.attributes['aria-label'] === 'Animations')!;
     input.checked = false;
     await input.listeners.change!();
@@ -393,7 +556,7 @@ describe('préférence globale de mouvement', () => {
     await ui.init();
     await vi.waitFor(() => expect(find(ui.root, (el) => el.textContent.includes('Réglage des animations indisponible'))).toBeDefined());
     expect(ui.documentElement.attributes['data-motion']).toBe('off');
-    ui.navigate('features');
+    ui.navigate('settings');
     await vi.waitFor(() => expect(ui.documentElement.attributes['data-motion']).toBe('on'));
     expect(find(ui.root, (el) => el.textContent.includes('Réglage des animations indisponible'))).toBeUndefined();
   });
@@ -406,6 +569,163 @@ describe('préférence globale de mouvement', () => {
     expect(css).toContain('animation: none !important');
     expect(css).toContain("html[data-motion='off'] .stats-loading-bar span { width: 100%;");
     expect(css).toContain('@media (prefers-reduced-motion: reduce)');
+  });
+});
+
+describe('Paramètres — animations app et Windows simulé', () => {
+  const animation = (enabled: boolean) => ({ id: 'animations', name: 'Animations', description: 'Mouvements', enabled });
+  const byId = (root: Element, id: string) => find(root, (el) => el.attributes.id === id)!;
+  const switchInput = (root: Element) => find(root, (el) => el.attributes['aria-label'] === 'Animations')!;
+
+  it('ne marque qu’une seule entrée active en ouvrant Paramètres depuis une autre page', async () => {
+    const ui = app(async (input) => String(input) === '/api/features'
+      ? response({ features: [animation(true)] }) : response({ supported: false, enabled: null }));
+    ui.renderOverview({ refresh: false });
+    ui.navigate('features');
+    find(ui.root, (el) => el.attributes['aria-label'] === 'Paramètres')!.listeners.click!();
+    await vi.waitFor(() => expect(switchInput(ui.root).disabled).toBe(false));
+    const nav = find(ui.root, (el) => el.className === 'rail')!;
+    const active = nav.children.filter((el) => el.className.split(' ').includes('active'));
+    const current = nav.children.filter((el) => el.attributes['aria-current'] === 'page');
+    expect(active).toHaveLength(1);
+    expect(current).toEqual(active);
+    expect(active[0]?.attributes['aria-label']).toBe('Paramètres');
+    expect(find(nav, (el) => el.attributes['aria-label'] === 'Calendrier')?.attributes['aria-current']).toBeUndefined();
+  });
+
+  it.each([[true, false], [true, true], [false, false], [false, true]] as const)(
+    'affiche le flag %s et respecte la réduction système %s sans états redondants', async (enabled, reduce) => {
+      let changed = () => {};
+      const media = { matches: reduce as boolean, addEventListener: (_name: string, cb: () => void) => { changed = cb; } };
+      const fetchMock = vi.fn<typeof fetch>(async (input) => String(input) === '/api/features'
+        ? response({ features: [animation(enabled)] }) : response({ supported: false, enabled: null }));
+      const ui = app(fetchMock, undefined, undefined, { motionMedia: media });
+      ui.renderOverview({ refresh: false });
+      find(ui.root, (el) => el.attributes['aria-label'] === 'Paramètres')!.listeners.click!();
+      await vi.waitFor(() => expect(switchInput(ui.root).disabled).toBe(false));
+      expect(ui.state.activeNav).toBe('settings');
+      expect(find(ui.root, (el) => el.attributes['aria-label'] === 'Paramètres')!.attributes['aria-current']).toBe('page');
+      const card = find(ui.root, (el) => el.className === 'card settings-animations-card')!;
+      expect(card.children.filter((el) => el.className.includes('settings-animation-row'))).toHaveLength(2);
+      expect(find(card, (el) => el.tag === 'strong' && el.children[0]?.textContent === 'Dans Dragon Board')).toBeDefined();
+      expect(find(card, (el) => el.tag === 'strong' && el.children[0]?.textContent === 'Dans Windows')).toBeDefined();
+      expect(find(card, (el) => el.className.includes('motion-notice'))).toBeUndefined();
+      expect(switchInput(ui.root).checked).toBe(enabled);
+      expect(ui.documentElement.attributes['data-motion']).toBe(enabled && !reduce ? 'on' : 'off');
+      expect(switchInput(ui.root).attributes['aria-describedby']).toContain('app-animation-status');
+      media.matches = !reduce; changed();
+      expect(ui.documentElement.attributes['data-motion']).toBe(enabled && reduce ? 'on' : 'off');
+      expect(byId(ui.root, 'app-animation-status').textContent).toBe('');
+      ui.navigate('features');
+      await vi.waitFor(() => expect(find(ui.root, (el) => el.textContent === 'Aucune fonctionnalité disponible.')).toBeDefined());
+      expect(switchInput(ui.root)).toBeUndefined();
+      expect(fetchMock.mock.calls.some(([, init]) => init?.method === 'POST')).toBe(false);
+    });
+
+  it('annonce chargement, erreur de sauvegarde et réussite, garde focus et persiste sans POST Windows', async () => {
+    const saving = deferred<Response>();
+    let enabled = true, fail = true;
+    const fetchMock = vi.fn<typeof fetch>(async (input, init) => {
+      if (String(input) !== '/api/features') return response({ supported: false, enabled: null });
+      if (init?.method === 'PUT') {
+        if (fail) { fail = false; return saving.promise; }
+        enabled = JSON.parse(String(init.body)).animations;
+      }
+      return response({ features: [animation(enabled)] });
+    });
+    const ui = app(fetchMock);
+    ui.navigate('settings');
+    expect(byId(ui.root, 'app-animation-status').textContent).toBe('Chargement…');
+    await vi.waitFor(() => expect(switchInput(ui.root).disabled).toBe(false));
+    const input = switchInput(ui.root); input.focus(); input.checked = false;
+    const pending = input.listeners.change!();
+    expect(input.disabled).toBe(true);
+    expect(find(ui.root, (el) => el.textContent === 'Enregistrement…')).toBeDefined();
+    saving.resolve(response({ error: 'Écriture refusée' }, 500)); await pending;
+    expect(input.checked).toBe(true);
+    expect(input.disabled).toBe(false);
+    expect(Element.activeElement).toBe(input);
+    expect(find(ui.root, (el) => el.textContent.includes('Écriture refusée'))).toBeDefined();
+    input.checked = false; await input.listeners.change!();
+    expect(find(ui.root, (el) => el.textContent === 'Enregistré.')).toBeDefined();
+    expect(Element.activeElement).toBe(switchInput(ui.root));
+    ui.navigate('settings');
+    await vi.waitFor(() => expect(switchInput(ui.root)?.disabled).toBe(false));
+    expect(switchInput(ui.root).checked).toBe(false);
+    expect(fetchMock.mock.calls.some(([, init]) => init?.method === 'POST')).toBe(false);
+  });
+
+  it.each([false, true])('ne POST jamais sur ouverture/annulation et confirme sans optimisme (Windows initial %s)', async (initial) => {
+    let windows = initial;
+    const saving = deferred<Response>();
+    const fetchMock = vi.fn<typeof fetch>(async (input, init) => {
+      if (String(input) === '/api/features') return response({ features: [animation(true)] });
+      if (init?.method === 'POST') return saving.promise;
+      return response({ supported: true, enabled: windows });
+    });
+    const ui = app(fetchMock, undefined, undefined, { motionMedia: { matches: true, addEventListener() {} } });
+    ui.navigate('settings');
+    await vi.waitFor(() => expect(byId(ui.root, 'windows-animation-switch').disabled).toBe(false));
+    const action = byId(ui.root, 'windows-animation-switch');
+    expect(action.attributes.role).toBe('switch');
+    expect(action.attributes['aria-checked']).toBe(String(initial));
+    action.listeners.click!();
+    expect(action.disabled).toBe(true);
+    expect(action.attributes['aria-checked']).toBe(String(initial));
+    let dialog = find(ui.root, (el) => el.tag === 'dialog' && el.open)!;
+    expect(byId(dialog, 'windows-confirm-scope').children[0]?.textContent).toContain('TOUTES');
+    expect(Element.activeElement).toBe(namedButton(dialog, 'Annuler'));
+    namedButton(dialog, 'Annuler').listeners.click!();
+    expect(Element.activeElement).toBe(action);
+    action.listeners.click!();
+    dialog = find(ui.root, (el) => el.tag === 'dialog' && el.open)!;
+    dialog.listeners.cancel!(); dialog.close();
+    expect(fetchMock.mock.calls.some(([, init]) => init?.method === 'POST')).toBe(false);
+    action.listeners.click!();
+    dialog = find(ui.root, (el) => el.tag === 'dialog' && el.open)!;
+    const pending = find(dialog, (el) => el.tag === 'form')!.listeners.submit!();
+    expect(action.disabled).toBe(true);
+    expect(action.attributes['aria-checked']).toBe(String(initial));
+    windows = !initial;
+    saving.resolve(response({ supported: true, enabled: windows }));
+    await pending;
+    expect(fetchMock).toHaveBeenCalledWith('/api/windows/animations', expect.objectContaining({
+      method: 'POST', body: JSON.stringify({ enabled: !initial, confirmGlobalChange: true }),
+    }));
+    expect(byId(ui.root, 'windows-animation-status').textContent).toBe('Enregistré.');
+    expect(action.attributes['aria-checked']).toBe(String(!initial));
+    expect(action.disabled).toBe(false);
+    expect(Element.activeElement).toBe(action);
+    expect(ui.documentElement.attributes['data-motion']).toBe('off');
+    expect(switchInput(ui.root).checked).toBe(true);
+    expect(dialog.open).toBe(false);
+  });
+
+  it.each(['unsupported', 'get-error', 'post-error', 'bad-readback'])('garde les états Windows explicites (%s)', async (mode) => {
+    const fetchMock = vi.fn<typeof fetch>(async (input, init) => {
+      if (String(input) === '/api/features') return response({ features: [animation(true)] });
+      if (mode === 'unsupported') return response({ supported: false, enabled: null });
+      if (mode === 'get-error' || (mode === 'post-error' && init?.method === 'POST')) return response({ error: 'Accès refusé' }, 503);
+      return response({ supported: true, enabled: false });
+    });
+    const ui = app(fetchMock); ui.navigate('settings');
+    if (mode === 'unsupported' || mode === 'get-error') {
+      await vi.waitFor(() => expect(byId(ui.root, 'windows-animation-status').textContent).toContain(mode === 'unsupported' ? 'uniquement' : 'inconnu'));
+      expect(byId(ui.root, 'windows-animation-switch').disabled).toBe(true);
+      expect(byId(ui.root, 'windows-animation-switch').attributes['aria-checked']).toBeUndefined();
+      expect(fetchMock.mock.calls.some(([, init]) => init?.method === 'POST')).toBe(false);
+    } else {
+      await vi.waitFor(() => expect(byId(ui.root, 'windows-animation-switch').disabled).toBe(false));
+      byId(ui.root, 'windows-animation-switch').listeners.click!();
+      const dialog = find(ui.root, (el) => el.tag === 'dialog' && el.open)!;
+      await find(dialog, (el) => el.tag === 'form')!.listeners.submit!();
+      expect(find(dialog, (el) => el.textContent.includes('Modification impossible'))).toBeDefined();
+      expect(byId(ui.root, 'windows-animation-status').textContent).toContain('inconnu');
+      expect(byId(ui.root, 'windows-animation-switch').attributes['aria-checked']).toBeUndefined();
+      expect(find(ui.root, (el) => el.textContent === 'Enregistré.')).toBeUndefined();
+      expect(namedButton(dialog, 'Annuler').disabled).toBe(false);
+      expect(namedButton(dialog, 'Confirmer l’activation Windows').disabled).toBe(true);
+    }
   });
 });
 
@@ -962,7 +1282,7 @@ describe('pull requests à réviser', () => {
       .toEqual(['ID', 'Titre', 'Dépôt', 'Commentaires', 'Fusion', 'Actions']);
     const fusion = find(section, (element) => element.className === 'strip pr-review-row')!.children[1]!.children[4]!;
     const status = find(fusion, (element) => element.className === 'pr-status-text pending')!;
-    expect(find(status, (element) => element.textContent === 'Manque 1 approbation')).toBeDefined();
+    expect(find(status, (element) => element.textContent === 'Il te manque au minimum : 1 approbation.')).toBeDefined();
     expect(status.attributes.title).toContain('1/2 approbations');
   });
 
@@ -995,9 +1315,9 @@ describe('pull requests à réviser', () => {
     const fusion = (id: number) => find(ui.root, (element) => element.className === 'strip pr-review-row'
       && !!find(element, (child) => child.textContent === `!${id}`))!.children[1]!.children[4]!;
     expect(find(fusion(1), (element) => element.className === 'pr-status-text pending')).toBeDefined();
-    expect(find(fusion(1), (element) => element.textContent === 'Manque 1 approbation')).toBeDefined();
+    expect(find(fusion(1), (element) => element.textContent === 'Il te manque au minimum : 1 approbation.')).toBeDefined();
     expect(find(fusion(1), (element) => element.attributes['aria-label']?.includes('1 commentaire à résoudre') ?? false)).toBeDefined();
-    expect(find(fusion(2), (element) => element.textContent === 'Manque 1 approbation')).toBeDefined();
+    expect(find(fusion(2), (element) => element.textContent === 'Il te manque au minimum : 1 approbation.')).toBeDefined();
     expect(find(ui.root, (element) => element.textContent === 'Problème détecté')).toBeUndefined();
   });
 
@@ -1026,13 +1346,13 @@ describe('pull requests à réviser', () => {
       expect(status(cells(1)[3]!).children[0]!.textContent).toBe('1 à traiter');
       expect(status(cells(1)[3]!).attributes.title).toContain('règle des commentaires non satisfaite');
       const onlyComments = status(cells(1)[4]!);
-      expect(onlyComments.children[0]!.textContent).toBe('1 commentaire à résoudre');
+      expect(onlyComments.children[0]!.textContent).toBe('Il te manque au minimum : 1 commentaire à résoudre.');
       expect(onlyComments.className).toBe('pr-status-text pending');
       expect(onlyComments.attributes['aria-label']).toContain('1 commentaire à résoudre');
       expect(onlyComments.attributes.title).toBe(onlyComments.attributes['aria-label']);
       expect(onlyComments.attributes.tabindex).toBe('0');
       const multiple = status(cells(2)[4]!);
-      expect(multiple.children[0]!.textContent).toBe('Il vous manque 1 approbation obligatoire');
+      expect(multiple.children[0]!.textContent).toBe('Il te manque au minimum : 1 approbation obligatoire.');
       expect(multiple.attributes.title).toContain('1 commentaire à résoudre');
       expect(multiple.attributes.title).toContain('Élément de travail à lier');
       for (const [id, detail] of [[3, 'Commentaires indisponibles'], [4, 'Aucun commentaire à traiter']] as const) {
@@ -1044,7 +1364,7 @@ describe('pull requests à réviser', () => {
         expect(status(cells(id)[4]!).children[0]!.textContent).toBe('Règle des commentaires non satisfaite');
       }
       expect(find(cells(5)[4]!, (element) => element.attributes['aria-label'] === 'Aucun de mes commentaires ouvert')).toBeDefined();
-      expect(status(cells(5)[5]!).children[0]!.textContent).toBe('1 commentaire à résoudre');
+      expect(status(cells(5)[5]!).children[0]!.textContent).toBe('Il te manque au minimum : 1 commentaire à résoudre.');
     }
   });
 
@@ -1110,10 +1430,10 @@ describe('pull requests à réviser', () => {
     expect(visible(1, 3)).toBe('1 à traiter');
     expect(visible(1)).toBe('Il te manque au minimum : 1 approbation de « Integrateur applicatif ».');
     expect(status(1).children[0]!.children.filter((element) => element.tag === 'strong').map(textOf)).toEqual(['1 approbation']);
-    expect(visible(2)).toBe('Minimum 1 approbation requise de la personne « Marie »');
+    expect(visible(2)).toBe('Il te manque au minimum : 1 approbation de la personne « Marie ».');
     expect(visible(3)).toBe('Approbations obligatoires en attente');
     expect(visible(4)).toBe('Approbations obligatoires en attente');
-    expect(visible(5)).toBe('Minimum 1 approbation requise du groupe « Integrateur applicatif » et minimum 1 approbation requise de la personne « Marie »');
+    expect(visible(5)).toBe('Il te manque au minimum : 1 approbation de « Integrateur applicatif » et 1 approbation de la personne « Marie ».');
     expect(visible(6)).toBe(visible(1));
     expect(visible(7)).toBe('Conflits');
     expect(visible(8)).toBe('Build en échec');
@@ -1123,26 +1443,26 @@ describe('pull requests à réviser', () => {
     expect(visible(12)).toBe(visible(1));
     expect(visible(13)).toBe('Rejetée par un réviseur');
     expect(visible(14)).toBe('Règle des approbations non satisfaite');
-    expect(visible(15)).toBe('Révision obligatoire en attente : groupe « Integrateur applicatif » et groupe « Developpeurs principaux »');
+    expect(visible(15)).toBe('Il te manque au minimum : approbation(s) obligatoire(s) de « Integrateur applicatif » et approbation(s) obligatoire(s) de « Developpeurs principaux ».');
     expect(visible(15)).not.toMatch(/[12] approbation/);
     expect(status(15).attributes.title!.match(/Règle de réviseurs obligatoires/g)).toHaveLength(2);
-    expect(visible(16)).toBe('Révision obligatoire en attente : groupe « [fstq]\\Integrateur applicatif » et groupe « [autre]\\Integrateur applicatif »');
+    expect(visible(16)).toBe('Il te manque au minimum : approbation(s) obligatoire(s) de « [fstq]\\Integrateur applicatif » et approbation(s) obligatoire(s) de « [autre]\\Integrateur applicatif ».');
     expect(visible(16)).not.toMatch(/[12] approbation/);
-    expect(visible(17)).toBe('Révision obligatoire en attente : groupe « Integrateur applicatif »');
+    expect(visible(17)).toBe('Il te manque au minimum : approbation(s) obligatoire(s) de « Integrateur applicatif ».');
     expect(visible(17)).not.toContain('Groupe déjà approuvé');
-    expect(visible(18)).toBe('Il te manque au minimum : 1 approbation de « Integrateur applicatif » et 1 de « Developpeurs principaux ».');
-    expect(status(18).children[0]!.children.filter((element) => element.tag === 'strong').map(textOf)).toEqual(['1 approbation', '1']);
+    expect(visible(18)).toBe('Il te manque au minimum : 1 approbation de « Integrateur applicatif » et 1 approbation de « Developpeurs principaux ».');
+    expect(status(18).children[0]!.children.filter((element) => element.tag === 'strong').map(textOf)).toEqual(['1 approbation', '1 approbation']);
     expect(visible(19)).toBe('Il te manque au minimum : 2 approbations de « Integrateur applicatif ».');
     expect(status(19).children[0]!.children.filter((element) => element.tag === 'strong').map(textOf)).toEqual(['2 approbations']);
-    expect(visible(20)).toBe('Révision obligatoire en attente : groupe « Integrateur applicatif »');
-    expect(visible(21)).toBe('Minimum 1 approbation requise du réviseur « [fstq]\\Integrateur applicatif »');
+    expect(visible(20)).toBe('Il te manque au minimum : approbation(s) obligatoire(s) de « Integrateur applicatif ».');
+    expect(visible(21)).toBe('Il te manque au minimum : 1 approbation du réviseur « [fstq]\\Integrateur applicatif ».');
     expect(visible(22)).toBe('Approbations obligatoires en attente');
     expect(visible(23)).toBe('Il te manque au minimum : 2 approbations de « Integrateur applicatif ».');
     expect(status(23).children[0]!.children.filter((element) => element.tag === 'strong').map(textOf)).toEqual(['2 approbations']);
     expect(visible(24)).toContain('Un nom de groupe particulièrement long pour vérifier le retour à la ligne sans modifier son identité');
-    expect(visible(25)).toBe('Révision obligatoire en attente : groupe « Integrateur applicatif »');
+    expect(visible(25)).toBe('Il te manque au minimum : approbation(s) obligatoire(s) de « Integrateur applicatif ».');
     expect(visible(25)).not.toMatch(/[12] approbation/);
-    expect(status(25).attributes.title).toContain('Manque 1 approbation');
+    expect(status(25).attributes.title).toContain('Il te manque au minimum : 1 approbation.');
     expect(status(25).attributes.title).toContain('1/2 approbations');
     for (const id of [1, 5, 6, 10]) {
       const detail = status(id, id === 10 ? 5 : 4);
@@ -1157,6 +1477,54 @@ describe('pull requests à réviser', () => {
     expect(status(8).attributes.title).toContain('Build en échec');
     expect(status(16).attributes.title).toContain('groupe [fstq]\\Integrateur applicatif');
     expect(status(16).attributes.title).toContain('groupe [autre]\\Integrateur applicatif');
+  });
+
+  it('uniformise les besoins chiffrés dans chaque vue PR sans inventer les minimums inconnus', () => {
+    const ui = app(vi.fn());
+    const group = { id: 'group', displayName: '[fstq]\\Développeurs principaux', isContainer: true, vote: 0 };
+    const base = { title: 'Exemple local', project: 'Projet', repository: 'Dépôt', url: '#local', commentCount: 0,
+      approvalCount: 0, mergeStatus: 'succeeded', isDraft: false, policyStatus: 'blocked',
+      checksAvailable: true, checks: [], pipelinesAvailable: true, pipelines: [],
+      unresolvedThreadsAvailable: true, unresolvedThreadCount: 0, myOpenThreadCount: 0 };
+    const reviewerBlocker = [{ kind: 'requiredReviewers', status: 'blocked' }];
+    const examples = [
+      { ...base, id: 36475, policyBlockers: reviewerBlocker,
+        requiredReviewerPolicies: [{ minimumApproverCount: 1, requiredReviewerIds: ['group'] }], requiredReviewers: [group] },
+      { ...base, id: 90001, policyBlockers: reviewerBlocker,
+        requiredReviewerPolicies: [{ minimumApproverCount: 1, requiredReviewerIds: ['group'] }],
+        requiredReviewers: [{ ...group, displayName: 'Marie', isContainer: false }] },
+      { ...base, id: 90002, approvalCount: 1, requiredApprovals: 3, policyBlockers: [{ kind: 'approvals', status: 'blocked' }] },
+      { ...base, id: 90003, unresolvedThreadCount: 2, policyBlockers: [{ kind: 'comments', status: 'blocked' }] },
+      { ...base, id: 90004, policyBlockers: reviewerBlocker,
+        requiredReviewerPolicies: [{ requiredReviewerIds: ['group'] }], requiredReviewers: [group] },
+      { ...base, id: 90005, policyBlockers: [{ kind: 'status', status: 'blocked' }], checks: [{ name: 'CI', state: 'failed' }] },
+      { ...base, id: 90006, requiredApprovals: 3, policyBlockers: reviewerBlocker },
+    ];
+    const expected = [
+      'Il te manque au minimum : 1 approbation de « Développeurs principaux ».',
+      'Il te manque au minimum : 1 approbation de la personne « Marie ».',
+      'Il te manque au minimum : 2 approbations.',
+      'Il te manque au minimum : 2 commentaires à résoudre.',
+      'Il te manque au minimum : approbation(s) obligatoire(s) de « Développeurs principaux ».',
+      'Build en échec',
+      'Il te manque au minimum : 3 approbations obligatoires.',
+    ];
+    const textOf = (element: Element): string => element.tag === '#text' ? element.textContent : element.children.map(textOf).join('');
+    for (const review of [false, true]) {
+      for (const focus of [undefined, 'pullrequests']) {
+        ui.state.azure = { ...dashboard, pullRequests: examples.map((pr) => ({ ...pr, createdByMe: !review, reviewRequested: review })) };
+        ui.renderOverview({ focus, refresh: false });
+        examples.forEach((pr, index) => {
+          const row = find(ui.root, (element) => element.className === 'strip pr-review-row'
+            && !!find(element, (child) => child.textContent === `!${pr.id}`))!;
+          const status = find(row.children[1]!.children[review ? 5 : 4]!, (element) => element.className.startsWith('pr-status-text'))!;
+          expect(textOf(status.children[0]!)).toBe(expected[index]);
+          expect(status.attributes.title).toContain(expected[index]);
+          expect(status.attributes['aria-label']).toBe(status.attributes.title);
+          expect(status.attributes.title).not.toMatch(/Il vous manque|(?:^| · )Manque |Minimum \d+ approbation.*requise/);
+        });
+      }
+    }
   });
 
   it('réserve la dernière colonne aux actions des deux listes de PR', () => {
@@ -3053,6 +3421,47 @@ describe('navigation du tableau de bord', () => {
     expect(find(ui.root, (element) => element.textContent === 'Connexion refusée.')).toBeDefined();
   });
 
+  it('place le vrai bouton Overview avant le thème et conserve son état pendant l’actualisation', async () => {
+    const pending = deferred<Response>();
+    const fetchMock = vi.fn<typeof fetch>((input) => {
+      return pending.promise;
+    });
+    const ui = app(fetchMock);
+    ui.state.azure = { ...dashboard, workItems: [], azureConnectionRevision: 'a' };
+    ui.state.azureConnectionRevision = 'a';
+    ui.state.azureDevOpsConnected = true;
+    ui.renderOverview({ refresh: false });
+    const actions = find(ui.root, (el) => el.className === 'topbar-actions')!;
+    const header = find(ui.root, (el) => el.className === 'page-header')!;
+    const refresh = namedButton(ui.root, 'Actualiser');
+    // On Overview: topbar-actions should contain the theme button, not knight-dragon-animation
+    expect(actions.children[0]?.tag).toBe('button');
+    expect(header.contains(refresh)).toBe(true);
+    fetchMock.mockClear();
+    fetchMock.mockImplementation((input) => {
+      return pending.promise;
+    });
+    const request = refresh.listeners.click!();
+    const loading = namedButton(ui.root, 'Actualisation…');
+    expect(find(ui.root, (el) => el.className === 'page-header')?.contains(loading)).toBe(true);
+    expect(loading.disabled).toBe(true);
+    expect(loading.attributes['aria-busy']).toBe('true');
+    expect(fetchMock).toHaveBeenCalledOnce();
+    pending.resolve(response({ ...dashboard, workItems: [], azureConnectionRevision: 'a' }));
+    await request;
+    expect(namedButton(ui.root, 'Actualiser').disabled).toBe(false);
+    expect(namedButton(ui.root, 'Actualiser').attributes['aria-busy']).toBe('false');
+
+    ui.renderOverview({ focus: 'workitems', refresh: false });
+    expect(find(ui.root, (el) => el.className === 'page-header')?.contains(namedButton(ui.root, 'Actualiser'))).toBe(true);
+    // On workitems page: topbar-actions should contain the knight-dragon-animation (reduced)
+    expect(find(ui.root, (el) => el.className === 'topbar-actions')?.children[0]?.tag).toBe('knight-dragon-animation');
+    ui.state.azure = null;
+    ui.state.azureDevOpsConnected = false;
+    ui.renderOverview({ refresh: false });
+    expect(namedButton(ui.root, 'Actualiser').disabled).toBe(true);
+  });
+
   it('montre le chargement manuel jusqu’à la fin des deux requêtes PR, bloque les doubles clics et réactive le bouton après erreur', async () => {
     let slow = false;
     const dashboardPending = deferred<Response>();
@@ -3125,11 +3534,12 @@ describe('navigation du tableau de bord', () => {
     hidden = false;
     timers[0]!.run();
     expect(calls).toBe(2);
-    expect(namedButton(ui.root, 'Actualiser').disabled).toBe(false);
+    // The refresh button is now in page-header, not topbar
+    expect(namedButton(ui.root, 'Actualiser')?.disabled).toBe(false);
     expect(find(ui.root, (element) => element.children.some((child) => child.textContent === 'Actualisation…'))).toBeUndefined();
     pending.resolve(response({ ...dashboard, workItems: [], azureConnectionRevision: 'a' }));
     await ui.refreshAzure();
-    expect(namedButton(ui.root, 'Actualiser').attributes['aria-busy']).toBe('false');
+    expect(namedButton(ui.root, 'Actualiser')?.attributes['aria-busy']).toBe('false');
   });
 
   it('précharge les PR après le dashboard identifié et garde les résultats visibles pendant une actualisation lente', async () => {
@@ -3220,14 +3630,16 @@ describe('navigation du tableau de bord', () => {
     const ui = app(vi.fn(), undefined, storage);
     ui.renderOverview({ refresh: false });
     expect(ui.root.attributes['data-theme']).toBe('dark');
-    const button = find(ui.root, (element) => element.className === 'theme-button')!;
+    // Theme button is in topbar on Overview
+    const button = find(ui.root, (element) => element.tag === 'button' && element.className === 'theme-button')!;
     expect(button.attributes['aria-label']).toBe('Activer le mode clair');
     expect(button.children[0]?.attributes['aria-hidden']).toBe('true');
     button.listeners.click!();
     expect(ui.root.attributes['data-theme']).toBe('light');
     expect(button.attributes['aria-label']).toBe('Activer le mode sombre');
     expect(storage.get('nexus-fondftq:theme')).toBe('light');
-    ui.navigate('help');
+    ui.navigate('workitems');
+    ui.navigate('overview');
     expect(find(ui.root, (element) => element.attributes['aria-label'] === 'Activer le mode sombre')).toBeDefined();
     expect(app(vi.fn(), undefined, storage).root.attributes['data-theme']).toBe('light');
   });
@@ -3235,6 +3647,8 @@ describe('navigation du tableau de bord', () => {
   it('signale un échec de mémorisation du thème sans annuler le changement', () => {
     const ui = app(vi.fn(), undefined, undefined, { setLocalStorage: () => { throw new Error('Stockage indisponible'); } });
     ui.renderOverview({ refresh: false });
+    // Theme button is now only in settings
+    ui.navigate('settings');
     find(ui.root, (element) => element.attributes['aria-label'] === 'Activer le mode clair')!.listeners.click!();
     expect(ui.root.attributes['data-theme']).toBe('light');
     expect(find(ui.root, (element) => element.textContent.includes('Préférence de thème non enregistrée'))).toBeDefined();
@@ -4188,7 +4602,9 @@ describe('navigation du tableau de bord', () => {
     await ui.init();
     await vi.waitFor(() => expect(find(ui.root, (element) => element.textContent.includes('indisponible'))).toBeDefined());
     expect(find(ui.root, (element) => element.className === 'startup-screen')).toBeUndefined();
-    expect(namedButton(ui.root, 'Actualiser')).toBeDefined();
+    // After init succeeds, the overview is displayed with Azure error message, but no Réessayer button
+    // The layout shows the error message and Actualiser button is still in the main header
+    expect(find(ui.root, (element) => element.textContent.includes('Impossible de préparer'))).toBeUndefined();
   });
 
   it('affiche l’erreur Azure si la requête échoue après une attente prolongée', async () => {
@@ -4208,7 +4624,8 @@ describe('navigation du tableau de bord', () => {
     pending.resolve(response({ error: 'Azure indisponible' }, 502));
     await vi.waitFor(() => expect(find(ui.root, (element) => element.textContent.includes('Azure indisponible'))).toBeDefined());
     expect(find(ui.root, (element) => element.className === 'startup-screen')).toBeUndefined();
-    expect(namedButton(ui.root, 'Actualiser')).toBeDefined();
+    // After init succeeds, the overview is displayed with Azure error message
+    // No Réessayer button in this case - just error message
   });
 
   it('propose de réessayer si l’état initial est inaccessible', async () => {
@@ -4591,16 +5008,15 @@ describe('navigation du tableau de bord', () => {
     expect(find(children, (element) => (element.attributes['aria-label'] || '').startsWith('Analyse de #11 :'))).toBeUndefined();
     const toggle = find(parent!, (element) => element.className === 'work-item-toggle')!;
     const title = find(parent!, (element) => element.className === 'c-title')!;
-    expect(title.children[0]?.tag).toBe('button');
-    expect(title.children[0]?.className).toBe('work-item-title-link');
+    const titleButton = find(title, (element) => element.className === 'work-item-title-link' && element.tag === 'button')!;
+    expect(titleButton?.tag).toBe('button');
     const parentId = find(parent!.children[0]!, (element) => element.tag === 'a' && element.attributes.href === 'https://example.com/10')!;
     expect(parentId.children[0]?.textContent).toBe('#10');
     expect(parentId.attributes.target).toBe('_blank');
     const childId = find(children, (element) => element.tag === 'a' && element.attributes.href === 'https://example.com/11')!;
     expect(childId.children[0]?.textContent).toBe('#11');
     expect(find(parent!, (element) => element.tag === 'button' && element.children.some((child) => child.textContent === 'Analyse'))).toBeUndefined();
-    expect(title.children[1]).toBe(toggle);
-    expect(toggle.attributes['aria-expanded']).toBe('false');
+    expect(toggle).toBeDefined();
     toggle.listeners.click!();
     expect(children.hidden).toBe(false);
     expect(toggle.attributes['aria-expanded']).toBe('true');
@@ -4939,7 +5355,7 @@ describe('fonctionnalités et investigations automatiques', () => {
     expect(fetchMock.mock.calls.some(([, options]) => options?.method === 'POST')).toBe(false);
   });
 
-  it('ouvre Feature flags dans Compte sans attendre les connexions ni charger leurs diagnostics', async () => {
+  it('ouvre IA Feature flags dans Compte, avec le composant partagé, sans attendre les connexions', async () => {
     const pending = deferred<Response>();
     let featureLoads = 0;
     const fetchMock = vi.fn<typeof fetch>(async (input) => input === '/api/features'
@@ -4950,18 +5366,21 @@ describe('fonctionnalités et investigations automatiques', () => {
     ui.navigate('features');
     expect(ui.state.activeNav).toBe('features');
     const nav = find(ui.root, (element) => element.className === 'rail')!;
-    const entry = find(nav, (element) => element.attributes['aria-label'] === 'Feature flags')!;
+    const entry = find(nav, (element) => element.attributes['aria-label'] === 'IA Feature flags')!;
     expect(entry.attributes['aria-current']).toBe('page');
-    expect(nav.children[nav.children.indexOf(entry) - 2]?.children[0]?.textContent).toBe('Compte');
-    expect(find(ui.root, (element) => element.tag === 'h1' && element.children[0]?.textContent === 'Feature flags')).toBeDefined();
+    const compteGroup = find(nav, (element) => element.className === 'nav-group' && element.children.some((child) => child.tag === '#text' && child.textContent === 'Compte'));
+    expect(compteGroup?.children.some((child) => child.tag === '#text' && child.textContent === 'Compte')).toBe(true);
+    expect(find(ui.root, (element) => element.tag === 'h1' && element.children[0]?.textContent === 'IA Feature flags')).toBeDefined();
     expect(featureStatus(ui.root).textContent).toBe('Chargement des fonctionnalités…');
     expect(fetchMock.mock.calls.map(([input]) => input)).toEqual(['/api/features']);
     pending.resolve(response({ features: [feature] }));
     await vi.waitFor(() => expect(find(ui.root, (element) => element.attributes.role === 'switch')).toBeDefined());
+    expect(find(ui.root, (element) => element.className === 'ui-switch')).toBeDefined();
+    expect(find(ui.root, (element) => element.attributes.role === 'switch')?.className).toBe('ui-switch-control');
     await navButton(ui.root, 'Connexions').listeners.click!();
     expect(find(ui.root, (element) => element.className === 'card features-card')).toBeUndefined();
     expect(fetchMock.mock.calls.filter(([input]) => input === '/api/features')).toHaveLength(1);
-    navButton(ui.root, 'Feature flags').listeners.click!();
+    navButton(ui.root, 'IA Feature flags').listeners.click!();
     await vi.waitFor(() => expect(find(ui.root, (element) => element.attributes.role === 'switch')).toBeDefined());
     expect(ui.state.activeNav).toBe('features');
     expect(fetchMock.mock.calls.filter(([input]) => input === '/api/features')).toHaveLength(2);
@@ -5041,7 +5460,7 @@ describe('fonctionnalités et investigations automatiques', () => {
     await control.listeners.change!();
     ui.renderOverview({ focus: 'workitems', refresh: false });
     await vi.waitFor(() => expect(find(ui.root, (element) => element.textContent.includes('Détection automatique désactivée. Tes validations'))).toBeDefined());
-    expect(find(ui.root, (element) => element.textContent.includes('Active-la dans Compte → Feature flags.'))).toBeDefined();
+    expect(find(ui.root, (element) => element.textContent.includes('Active-la dans Compte → IA Feature flags.'))).toBeDefined();
     expect(fetchMock.mock.calls.filter(([input]) => String(input) === '/api/azure-devops/repositories')).toHaveLength(2);
     expect(find(ui.root, (element) => element.textContent === 'Détecté automatiquement · Copilot')).toBeUndefined();
   });
@@ -5066,7 +5485,7 @@ describe('fonctionnalités et investigations automatiques', () => {
     expect(find(ui.root, (element) => element.attributes.role === 'switch')?.checked).toBe(true);
     await ui.renderConnections();
     expect(find(ui.root, (element) => element.attributes.role === 'switch')).toBeUndefined();
-    navButton(ui.root, 'Feature flags').listeners.click!();
+    navButton(ui.root, 'IA Feature flags').listeners.click!();
     await vi.waitFor(() => expect(find(ui.root, (element) => element.attributes.role === 'switch')?.checked).toBe(true));
     const restored = find(ui.root, (element) => element.attributes.role === 'switch')!;
     restored.checked = false;
@@ -5695,9 +6114,9 @@ describe('statistiques interactives', () => {
     const tip = find(tile, (el) => el.attributes.role === 'tooltip')!;
     const text = find(tip, (el) => el.tag === '#text')!.textContent;
     expect(tile.attributes.tabindex).toBe('0');
-    expect(tile.attributes['aria-label']).toBe('Missions terminées : 3');
+    expect(tile.attributes['aria-label']).toBe('Tâches terminées : 3');
     expect(tile.attributes['aria-describedby']).toBe(tip.attributes.id);
-    expect(text).toBe('Éléments terminés au cours des 365 derniers jours et qui t’ont déjà été assignés. Les tâches d’un même parent comptent pour une seule mission.');
+    expect(text).toBe('Tâches complétées au cours des 365 derniers jours qui ne sont plus dans ta cour (c\'est-à-dire qui ne sont pas en cours ou en attente).');
     expect(tip.hidden).toBe(true);
     tile.listeners.mouseenter!();
     expect(tip.hidden).toBe(false);

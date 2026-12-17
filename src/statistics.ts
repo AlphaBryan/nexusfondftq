@@ -73,6 +73,7 @@ const isBug = (type: string) => /^(?:bug|bogue|issue|probl[eè]me)$/i.test(type.
 const isTask = (type: string) => type.trim().toLowerCase() === 'task' || type.trim().toLowerCase() === 'tâche';
 const isDone = (item: StatWorkItem) => !/^removed|supprim/i.test(item.state.trim())
   && (!!item.closedDate || /^(?:closed|done|resolved|completed|fermée?|terminée?|résolue?)$/i.test(item.state.trim()));
+const isInCourt = (state: string) => /^(?:active|actif|revue de code|prêt au sprint|new)$/i.test(state.trim());
 
 export function repositoryWorkload(name: string): StatWorkload | null {
   if (/(?:^|[-_.])la(?:[-_.]|$)|logic-?app/i.test(name)) return 'logic-app';
@@ -135,17 +136,26 @@ export function computeStatistics(store: StatisticsStore, now = new Date()) {
     detectWorkload(title) ?? (parentTitle ? detectWorkload(parentTitle) : null) ?? 'other';
 
   const missions = new Map<number, { workload: StatWorkload; date: string; bug: boolean }>();
+  const completedTasks: Array<{ workload: StatWorkload; date: string; bug: boolean }> = [];
   const hoursByItem: Array<{ workload: StatWorkload; date: string; hours: number }> = [];
   for (const item of Object.values(store.workItems)) {
     if (!isDone(item)) continue;
     const date = item.closedDate ?? item.changedDate;
     if (!inWindow(date)) continue;
     const parent = item.parentId ? store.parents[item.parentId] ?? store.workItems[item.parentId] : undefined;
-    const rootId = isTask(item.type) && item.parentId ? item.parentId : item.id;
     const workload = workloadOf(isTask(item.type) && parent ? parent.title : item.title, parent?.title);
     const bug = isBug(isTask(item.type) && parent ? parent.type : item.type);
+    
+    // Pour les missions : compte les parents (ancien comportement)
+    const rootId = isTask(item.type) && item.parentId ? item.parentId : item.id;
     const existing = missions.get(rootId);
     if (!existing || date > existing.date) missions.set(rootId, { workload, date, bug: bug || !!existing?.bug });
+    
+    // Pour les tâches terminées : compte toutes les tâches qui ne sont plus dans "ma cour"
+    if (!isInCourt(item.state)) {
+      completedTasks.push({ workload, date, bug });
+    }
+    
     if (item.completedWork) hoursByItem.push({ workload, date, hours: item.completedWork });
   }
   const prs = Object.values(store.pullRequests)
@@ -157,7 +167,7 @@ export function computeStatistics(store: StatisticsStore, now = new Date()) {
 
   const totals = Object.fromEntries(WORKLOADS.map((workload) => [workload, { missions: 0, hours: 0, pullRequests: 0, reviews: 0 }])) as
     Record<StatWorkload, { missions: number; hours: number; pullRequests: number; reviews: number }>;
-  for (const mission of missions.values()) totals[mission.workload].missions++;
+  for (const task of completedTasks) totals[task.workload].missions++;
   for (const entry of hoursByItem) totals[entry.workload].hours += entry.hours;
   for (const pr of prs) totals[pr.workload].pullRequests++;
   for (const review of reviews) totals[review.workload].reviews++;
@@ -218,8 +228,8 @@ export function computeStatistics(store: StatisticsStore, now = new Date()) {
 
   return {
     period: { start: start.toISOString(), end: now.toISOString() },
-    totals: { missions: missions.size, bugs, hours, pullRequests: prs.length, reviews: reviews.length },
-    rank: computeRank({ missions: missions.size, bugs, hours, pullRequests: prs.length, reviews: reviews.length }),
+    totals: { missions: completedTasks.length, bugs, hours, pullRequests: prs.length, reviews: reviews.length },
+    rank: computeRank({ missions: completedTasks.length, bugs, hours, pullRequests: prs.length, reviews: reviews.length }),
     workloads: totals,
     strengths: ranked(overall),
     recentFocus: ranked(recent),

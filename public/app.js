@@ -1,14 +1,16 @@
 import { Terminal } from '/vendor/xterm/xterm.mjs';
 import { FitAddon } from '/vendor/xterm-addon-fit/addon-fit.mjs';
 import { detectWorkload, groupWorkItems, isInMyCourt, isInvestigableType, isTestableByAnalyst } from '/work-items.js';
+import '/knight-dragon/element.js';
+import { createSwitch } from '/switch.js';
 
 const WORKLOAD_LABELS = { 'logic-app': 'Logic App', 'azure-function': 'Azure Function', microservice: 'Microservice' };
 
 const appEl = document.getElementById('app');
 const MY_COURT_FILTER = '__my_court__';
 const ANALYST_FILTER = '__analyst__';
-const GREETINGS = ['Bonjour', 'Hello', 'Hola', 'Ciao'];
-const GREETING_LANGUAGES = ['fr', 'en', 'es', 'it'];
+const GREETINGS = ['Bonjour', 'Hello', 'おはよう', 'Hola', 'Ciao', 'صباح الخير'];
+const GREETING_LANGUAGES = ['fr', 'en', 'ja', 'es', 'it', 'ar'];
 const GREETING_FADE_MS = 650;
 
 const state = {
@@ -62,16 +64,17 @@ let startupChecks = null;
 const effortDrafts = new Map();
 let greetingEl = null;
 let greetingWordEl = null;
+let greetingAnimation = null;
+let greetingAnimationError = null;
 let greetingRenderedEl = null;
 let greetingRenderedName = null;
 let greetingRenderedMotion = null;
 let greetingTimer = null;
 let greetingIndex = 0;
-let greetingStartedAt = 0;
 let greetingPhase = '';
 let greetingPhaseStartedAt = 0;
-let overviewMotionNotice = null;
-let featureMotionNotice = null;
+let topbarAnimation = null;
+let topbarAnimationError = null;
 let animationsEnabled = false;
 let motionRequestVersion = 0;
 let motionErrorToast = null;
@@ -81,10 +84,11 @@ const motionAllowed = () => animationsEnabled && !motionMedia?.matches;
 
 function applyMotion() {
   document.documentElement.setAttribute?.('data-motion', motionAllowed() ? 'on' : 'off');
-  for (const notice of [overviewMotionNotice, featureMotionNotice]) {
-    if (notice) notice.hidden = !(animationsEnabled && motionMedia?.matches);
-  }
   updateGreeting();
+  if (topbarAnimation) {
+    if (motionAllowed()) topbarAnimation.removeAttribute('paused');
+    else topbarAnimation.setAttribute('paused', '');
+  }
   for (const listener of motionListeners) listener();
 }
 
@@ -112,7 +116,7 @@ async function loadMotionPreference() {
     if (version !== motionRequestVersion) return;
     animationsEnabled = false;
     console.warn('Impossible de lire le réglage des animations; les mouvements restent désactivés.', error);
-    if (!motionErrorToast?.isConnected) motionErrorToast = showToast('Réglage des animations indisponible : les mouvements restent désactivés. Ouvre Feature flags pour réessayer.', 'error');
+    if (!motionErrorToast?.isConnected) motionErrorToast = showToast('Réglage des animations indisponible : les mouvements restent désactivés. Ouvre Paramètres pour réessayer.', 'error');
   }
   applyMotion();
 }
@@ -133,6 +137,7 @@ let notificationBadges = {};
 let notificationIndicators = [];
 let noteIndicators = [];
 const noteCountsVersions = new Map();
+const lastNoteCache = new Map(); // Cache des dernières notes par workitem id
 let closeOpenActions = null;
 let actionsSequence = 0;
 let calendarSync = null;
@@ -201,6 +206,7 @@ const ICONS = {
   help: '<circle cx="10" cy="10" r="7.5"/><path d="M7.5 7.3a2.5 2.5 0 1 1 3.7 2.2c-.8.5-1.2.9-1.2 1.8M10 14.3v.2"/>',
   star: '<path d="m10 2.5 2.25 4.65 5.1.74-3.68 3.58.87 5.08L10 14.15l-4.54 2.4.87-5.08-3.68-3.58 5.1-.74Z"/>',
   chart: '<path d="M3 17h14M5.5 14V9.5M10 14V4.5M14.5 14v-6"/>',
+  shield: '<path d="M10 1.5L3.5 4.5v5a6.5 6.5 0 0 0 6.5 6.5 6.5 6.5 0 0 0 6.5-6.5v-5L10 1.5Z"/>',
 };
 
 function icon(name, { filled = false, size = 18 } = {}) {
@@ -209,6 +215,18 @@ function icon(name, { filled = false, size = 18 } = {}) {
   const fill = filled ? 'currentColor' : 'none';
   wrap.innerHTML = `<svg width="${size}" height="${size}" viewBox="0 0 20 20" fill="${fill}" stroke="${stroke}" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">${ICONS[name] ?? ''}</svg>`;
   return wrap.firstElementChild;
+}
+
+function updateThemeButtonUI(button) {
+  if (!button) return;
+  const label = currentTheme === 'dark' ? 'Mode clair' : 'Mode sombre';
+  const accessibleLabel = `Activer le ${label.toLowerCase()}`;
+  const themeIcon = icon(currentTheme === 'dark' ? 'sun' : 'moon');
+  themeIcon.setAttribute('aria-hidden', 'true');
+  button.innerHTML = '';
+  button.appendChild(themeIcon);
+  button.setAttribute('aria-label', accessibleLabel);
+  button.setAttribute('title', accessibleLabel);
 }
 
 // ---------- api ----------
@@ -297,7 +315,10 @@ const NAV_SECTIONS = [
     group: 'Compte',
     items: [
       { id: 'connexions', label: 'Connexions', icon: 'person' },
-      { id: 'features', label: 'Feature flags', icon: 'flag' },
+      { id: 'ia-permissions', label: 'IA Permissions', icon: 'shield' },
+      { id: 'costs', label: 'Suivi des coûts', icon: 'chart' },
+      { id: 'features', label: 'IA Feature flags', icon: 'flag' },
+      { id: 'settings', label: 'Paramètres', icon: 'wrench' },
     ],
   },
   {
@@ -306,7 +327,7 @@ const NAV_SECTIONS = [
   },
 ];
 
-function renderShell(activeNavId, contentEl, dashboardVisible = false) {
+function renderShell(activeNavId, contentEl, dashboardVisible = false, topbarAction = null) {
   for (const tracker of inlineDeployments.values()) {
     if (!tracker.current()) tracker.dispose();
   }
@@ -317,10 +338,9 @@ function renderShell(activeNavId, contentEl, dashboardVisible = false) {
   state.dashboardVisible = dashboardVisible;
   if (activeNavId !== 'overview' || !dashboardVisible) {
     greetingEl = null;
-    overviewMotionNotice = null;
+    greetingAnimation = null;
     stopGreeting();
   }
-  if (activeNavId !== 'features') featureMotionNotice = null;
   const rail = h('nav', { class: 'rail', 'aria-label': 'Navigation principale' });
   notificationBadges = {};
   rail.appendChild(
@@ -366,10 +386,10 @@ function renderShell(activeNavId, contentEl, dashboardVisible = false) {
   }
 
   const themeMessage = h('span', { class: 'theme-message error', role: 'status' });
-  const themeButton = h('button', { type: 'button', class: 'theme-button', onclick: () => {
+  const themeButton = activeNavId === 'overview' ? h('button', { type: 'button', class: 'theme-button', onclick: () => {
     currentTheme = currentTheme === 'dark' ? 'light' : 'dark';
     appEl.setAttribute('data-theme', currentTheme);
-    updateThemeButton();
+    updateThemeButtonUI(themeButton);
     try {
       localStorage.setItem(THEME_KEY, currentTheme);
       themeMessage.textContent = '';
@@ -377,23 +397,37 @@ function renderShell(activeNavId, contentEl, dashboardVisible = false) {
       console.warn('Impossible de mémoriser le thème.', error);
       themeMessage.textContent = 'Préférence de thème non enregistrée sur ce navigateur.';
     }
-  } });
-  function updateThemeButton() {
-    const label = currentTheme === 'dark' ? 'Mode clair' : 'Mode sombre';
-    const accessibleLabel = `Activer le ${label.toLowerCase()}`;
-    const themeIcon = icon(currentTheme === 'dark' ? 'sun' : 'moon');
-    themeIcon.setAttribute('aria-hidden', 'true');
-    themeButton.innerHTML = '';
-    themeButton.appendChild(themeIcon);
-    themeButton.setAttribute('aria-label', accessibleLabel);
-    themeButton.setAttribute('title', accessibleLabel);
+  } }) : null;
+  if (themeButton) updateThemeButtonUI(themeButton);
+  
+  // Initialiser l'animation knight-dragon pour la topbar (créée une seule fois, de manière lazy)
+  if (!topbarAnimation) {
+    topbarAnimation = h('knight-dragon-animation', { 'reduced-motion': 'still', 'knight-scale': '1.5', label: 'Un chevalier combat un dragon', class: 'topbar-animation' });
+    const animation = topbarAnimation;
+    topbarAnimation.addEventListener('ready', () => {
+      if (!animation.isConnected) return;
+      topbarAnimationError?.remove();
+      topbarAnimationError = null;
+    });
+    topbarAnimation.addEventListener('error', (event) => {
+      if (!animation.isConnected) return;
+      console.error("Impossible de charger les images de l'animation de la topbar.", event.detail);
+      if (!topbarAnimationError?.isConnected) {
+        topbarAnimationError = showToast("Animation indisponible : images introuvables ou illisibles. Actualise la page pour réessayer.", 'error');
+      }
+    });
   }
-  updateThemeButton();
+  if (topbarAnimation) {
+    if (motionAllowed()) topbarAnimation.removeAttribute('paused');
+    else topbarAnimation.setAttribute('paused', '');
+  }
+  
+  const topbarActionsContent = activeNavId === 'overview' ? [topbarAction, themeButton].filter(Boolean) : (activeNavId === 'settings' ? [] : (topbarAnimation ? [topbarAnimation] : []).filter(Boolean));
   const topbar = h('header', { class: 'topbar' }, [
     h('span', { class: 'topbar-title' }, 'Ton espace de travail'),
-    themeMessage, themeButton,
+    themeMessage, h('div', { class: 'topbar-actions' }, topbarActionsContent),
   ]);
-  const main = h('main', { class: 'main', id: 'main-content' }, contentEl);
+  const main = h('main', { class: activeNavId === 'overview' && dashboardVisible ? 'main overview-main' : 'main', id: 'main-content' }, contentEl);
   renderScreen(h('div', { class: 'shell' }, [rail, h('div', { class: 'workspace' }, [topbar, main])]));
   updateNotificationBadges();
 }
@@ -402,29 +436,39 @@ function stopGreeting() {
   if (greetingTimer !== null) window.clearInterval(greetingTimer);
   greetingTimer = null;
   greetingIndex = 0;
-  greetingStartedAt = 0;
   greetingPhase = '';
   greetingPhaseStartedAt = 0;
   greetingWordEl = null;
   greetingRenderedEl = null;
 }
 
-function finishGreetingFade() {
+function finishGreetingFade(phaseEndedAt = Date.now()) {
   if (!greetingPhase || !greetingWordEl) return;
   const current = greetingWordEl.querySelector('.greeting-word-current');
   const next = greetingWordEl.querySelector('.greeting-word-next');
-  if (!current || !next) return;
-  current.remove();
-  next.className = 'greeting-word-current';
-  greetingIndex = (greetingIndex + 1) % GREETINGS.length;
-  greetingPhase = '';
-  greetingWordEl.removeAttribute('data-greeting-phase');
+  if (!current) return;
+  if (greetingPhase === 'out' && next) {
+    current.remove();
+    next.className = 'greeting-word-current';
+    greetingIndex = (greetingIndex + 1) % GREETINGS.length;
+    greetingPhase = 'in';
+    greetingPhaseStartedAt = phaseEndedAt;
+    greetingWordEl.style.setProperty('--greeting-word-delay', `${-Math.max(0, Date.now() - phaseEndedAt)}ms`);
+    greetingWordEl.setAttribute('data-greeting-phase', 'in');
+  } else if (greetingPhase === 'in') {
+    greetingPhase = '';
+    greetingWordEl.removeAttribute('data-greeting-phase');
+  }
 }
 
-function makeMotionNotice() {
-  const notice = h('p', { class: 'motion-notice muted' }, 'Animations suspendues : réduction des mouvements activée dans le système. Pour les autoriser sous Windows 11 : Paramètres → Accessibilité → Effets visuels → active « Effets d’animation ».');
-  notice.hidden = !(animationsEnabled && motionMedia?.matches);
-  return notice;
+function syncGreetingFade() {
+  while (greetingPhase && Date.now() - greetingPhaseStartedAt >= GREETING_FADE_MS / 2) {
+    finishGreetingFade(greetingPhaseStartedAt + GREETING_FADE_MS / 2);
+  }
+}
+
+function greetingWordAttributes(index, className) {
+  return { class: className, lang: GREETING_LANGUAGES[index], dir: GREETING_LANGUAGES[index] === 'ar' ? 'rtl' : 'ltr' };
 }
 
 function updateGreeting() {
@@ -432,6 +476,7 @@ function updateGreeting() {
   const name = state.azure?.displayName?.trim();
   if (!name) {
     stopGreeting();
+    greetingAnimation = null;
     greetingEl.innerHTML = '';
     greetingEl.removeAttribute('aria-label');
     greetingEl.textContent = 'Overview';
@@ -442,52 +487,69 @@ function updateGreeting() {
   if (!moving) stopGreeting();
   else if (greetingTimer === null) {
     greetingIndex = 0;
-    greetingStartedAt = Date.now();
     greetingTimer = window.setInterval(() => {
       if (!greetingWordEl || !motionAllowed()) return;
-      if (greetingPhase && Date.now() - greetingPhaseStartedAt >= GREETING_FADE_MS) finishGreetingFade();
+      syncGreetingFade();
       if (greetingPhase) return;
-      const next = h('span', { class: 'greeting-word-next', lang: GREETING_LANGUAGES[(greetingIndex + 1) % GREETINGS.length] });
-      next.textContent = GREETINGS[(greetingIndex + 1) % GREETINGS.length];
+      const nextIndex = (greetingIndex + 1) % GREETINGS.length;
+      // Le prochain mot reste masqué jusqu'à la fin du fondu sortant, à opacité zéro.
+      const next = h('span', greetingWordAttributes(nextIndex, 'greeting-word-next'));
+      next.textContent = GREETINGS[nextIndex];
       greetingWordEl.appendChild(next);
       greetingPhaseStartedAt = Date.now();
-      greetingPhase = 'crossfade';
+      greetingPhase = 'out';
+      greetingWordEl.style.setProperty('--greeting-phase-duration', `${GREETING_FADE_MS / 2}ms`);
       greetingWordEl.style.setProperty('--greeting-word-delay', '0ms');
       greetingWordEl.setAttribute('data-greeting-phase', greetingPhase);
     }, 2000);
   }
-  if (greetingPhase && Date.now() - greetingPhaseStartedAt >= GREETING_FADE_MS) finishGreetingFade();
+  syncGreetingFade();
   if (greetingRenderedEl === greetingEl && greetingRenderedName === firstName && greetingRenderedMotion === moving) return;
   greetingEl.innerHTML = '';
   greetingEl.textContent = '';
   greetingEl.setAttribute('aria-label', `Bonjour Slayer ${firstName}`);
   const word = h('span', { class: 'greeting-word', 'aria-hidden': 'true' });
-  GREETINGS.forEach((greeting) => word.appendChild(h('span', { class: 'greeting-word-measure' }, greeting)));
-  const current = h('span', { class: 'greeting-word-current', lang: GREETING_LANGUAGES[greetingIndex] });
+  word.style.setProperty('--greeting-phase-duration', `${GREETING_FADE_MS / 2}ms`);
+  GREETINGS.forEach((greeting, index) => word.appendChild(h('span', greetingWordAttributes(index, 'greeting-word-measure'), greeting)));
+  const current = h('span', greetingWordAttributes(greetingIndex, 'greeting-word-current'));
   current.textContent = GREETINGS[greetingIndex];
   word.appendChild(current);
   if (greetingPhase) {
-    const next = h('span', { class: 'greeting-word-next', lang: GREETING_LANGUAGES[(greetingIndex + 1) % GREETINGS.length] });
-    next.textContent = GREETINGS[(greetingIndex + 1) % GREETINGS.length];
-    word.appendChild(next);
+    if (greetingPhase === 'out') {
+      const next = h('span', greetingWordAttributes((greetingIndex + 1) % GREETINGS.length, 'greeting-word-next'));
+      next.textContent = GREETINGS[(greetingIndex + 1) % GREETINGS.length];
+      word.appendChild(next);
+    }
     word.style.setProperty('--greeting-word-delay', `${-Math.max(0, Date.now() - greetingPhaseStartedAt)}ms`);
     word.setAttribute('data-greeting-phase', greetingPhase);
   }
   word.addEventListener('animationend', (event) => {
     if (word !== greetingWordEl || !motionAllowed()) return;
-    if (event.target === word.querySelector('.greeting-word-next') && event.animationName === 'greeting-in') finishGreetingFade();
+    if (event.target !== word.querySelector('.greeting-word-current')) return;
+    if (greetingPhase === 'out' && event.animationName === 'greeting-out'
+      || greetingPhase === 'in' && event.animationName === 'greeting-in') finishGreetingFade();
   });
-  const scene = h('span', { class: 'greeting-scene', 'aria-hidden': 'true' });
-  scene.innerHTML = `<svg viewBox="0 0 64 32" width="64" height="32" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-    <path d="M5 27h17M42 27h17" opacity=".5"/>
-    <path d="M8 25v-8l5-3 5 3v8M10 14V9l3-3 4 3v5zM10 11h7M12 19h4M10 25l-2 2m9-2 2 2"/>
-    <g class="greeting-sword"><path d="M18 19l7-7m-2-2 4 4m-2-2 5-6-2 7-1 1"/></g>
-    <path d="M43 25c-4-3-3-9 1-12l-1-5 5 3 4-2 3 4 5 2-1 4h-5c0 3-2 5-4 6m-7 0-2 2m9-2 3 2M52 14h.1"/>
-    <path class="greeting-flame" d="M43 18c-5-3-6 3-11 0 2 4 6 5 11 2" stroke="var(--brand-orange)"/>
-  </svg>`;
-  const delay = moving ? -(Date.now() - greetingStartedAt) : 0;
-  greetingEl.appendChild(h('span', { class: 'greeting-content', 'aria-hidden': 'true', style: `--greeting-delay:${delay}ms` }, [
-    word, h('span', { class: 'greeting-name' }, `Slayer ${firstName}`), scene,
+  if (!greetingAnimation) {
+    greetingAnimation = h('knight-dragon-animation', { 'reduced-motion': 'still', 'knight-scale': '1.5', label: 'Un chevalier combat un dragon', 'data-role': 'greeting-animation', 'data-greeting': 'true' });
+    const animation = greetingAnimation;
+    greetingAnimation.addEventListener('ready', () => {
+      if (!animation.isConnected) return;
+      greetingAnimationError?.remove();
+      greetingAnimationError = null;
+    });
+    greetingAnimation.addEventListener('error', (event) => {
+      if (!animation.isConnected) return;
+      console.error('Impossible de charger les images de l’animation.', event.detail);
+      if (!greetingAnimationError?.isConnected) {
+        greetingAnimationError = showToast('Animation indisponible : images introuvables ou illisibles. Actualise la page pour réessayer.', 'error');
+      }
+    });
+  }
+  if (moving) greetingAnimation.removeAttribute('paused');
+  else greetingAnimation.setAttribute('paused', '');
+  const scene = h('span', { class: 'greeting-scene', 'aria-hidden': 'true' }, greetingAnimation);
+  greetingEl.appendChild(h('span', { class: 'greeting-content', 'aria-hidden': 'true' }, [
+    h('span', { class: 'greeting-text' }, [word, h('span', { class: 'greeting-name' }, `Slayer ${firstName}`)]), scene,
   ]));
   greetingWordEl = word;
   greetingRenderedEl = greetingEl;
@@ -529,7 +591,10 @@ function renderScreen(screenEl) {
 function navigate(navId) {
   if (state.azureDevOpsConnected === true && navId !== 'statistics') void loadStatisticsCache();
   if (navId === 'connexions' || navId === 'configuration') return renderConnections();
+  if (navId === 'ia-permissions') return renderIAPermissions();
+  if (navId === 'costs') return renderCosts();
   if (navId === 'features') return renderFeatures();
+  if (navId === 'settings') return renderSettings();
   if (navId === 'help') return renderHelp();
   if (navId === 'calendar') return openCalendar();
   if (navId === 'statistics') return openStatistics();
@@ -1014,7 +1079,7 @@ function renderStrengths(stats) {
 
 function renderMissionTile(value) {
   const tip = h('div', { class: 'stats-week-tooltip stats-mission-tooltip', id: 'stats-mission-tip', role: 'tooltip' },
-    'Éléments terminés au cours des 365 derniers jours et qui t’ont déjà été assignés. Les tâches d’un même parent comptent pour une seule mission.');
+    'Tâches complétées au cours des 365 derniers jours qui ne sont plus dans ta cour (c\'est-à-dire qui ne sont pas en cours ou en attente).');
   tip.hidden = true;
   let hovered = false;
   let focused = false;
@@ -1045,12 +1110,12 @@ function renderMissionTile(value) {
   const info = icon('info', { size: 15 });
   info.setAttribute('aria-hidden', 'true');
   const tile = h('div', {
-    class: 'tile stats-mission-tile', tabindex: '0', role: 'group', 'aria-label': `Missions terminées : ${formatStatNumber(value)}`,
+    class: 'tile stats-mission-tile', tabindex: '0', role: 'group', 'aria-label': `Tâches terminées : ${formatStatNumber(value)}`,
     'aria-describedby': 'stats-mission-tip',
     onmouseenter: () => { hovered = true; show(); }, onmouseleave: () => { hovered = false; if (!focused) hide(); },
     onfocus: () => { focused = true; show(); }, onblur: () => { focused = false; if (!hovered) hide(); },
     onkeydown: (event) => { if (event.key === 'Escape') { hide(); event.stopPropagation(); } },
-  }, [h('div', { class: 'n' }, formatStatNumber(value)), h('div', { class: 'l stats-mission-label' }, ['Missions terminées', info]), tip]);
+  }, [h('div', { class: 'n' }, formatStatNumber(value)), h('div', { class: 'l stats-mission-label' }, ['Tâches terminées', info]), tip]);
   return tile;
 }
 
@@ -1227,7 +1292,6 @@ function renderStatistics(focusRefresh = false) {
     renderMissionTile(stats.totals.missions),
     ...[
       ['Bugs et issues résolus', stats.totals.bugs],
-      ['Heures déclarées', stats.totals.hours],
       ['PR fusionnées', stats.totals.pullRequests],
       ['PR révisées', stats.totals.reviews],
     ].map(([label, value]) => h('div', { class: 'tile' }, [h('div', { class: 'n' }, formatStatNumber(value)), h('div', { class: 'l' }, label)])),
@@ -4272,12 +4336,41 @@ function renderRackRow(item, contextOnly = false, toggle = null, group = { item,
   }, 'PR liées');
   const creator = showRepositories && !isSubtask && item.type ? renderSubtaskCreator(item) : null;
   const titleContent = [titleLink, ...(toggle ? [toggle] : []), effortIndicator];
+  
+  // Créer l'élément de la dernière note (sera rempli asynchronement)
+  const lastNoteSpan = h('span', { class: 'work-item-last-note' });
+  
+  // Charger la note de façon asynchrone (retardée via Promise pour après le rendu et le chargement des comptages)
+  Promise.resolve().then(async () => {
+    const note = await loadLastNoteForWorkItem(item.id);
+    if (note && note.text) {
+      lastNoteSpan.textContent = note.text;
+      lastNoteSpan.hidden = false;
+    } else {
+      lastNoteSpan.hidden = true;
+    }
+  });
+  
+  // Ajouter un indicateur de mise à jour quand les notes changent
+  noteIndicators.push(() => {
+    lastNoteCache.delete(item.id); // Invalider le cache
+    Promise.resolve().then(async () => {
+      const note = await loadLastNoteForWorkItem(item.id);
+      if (note && note.text) {
+        lastNoteSpan.textContent = note.text;
+        lastNoteSpan.hidden = false;
+      } else {
+        lastNoteSpan.hidden = true;
+      }
+    });
+  });
+  
   const row = strip({
     clipFlag: flag === 'quiet' ? null : flag,
     href: null,
     cells: [
       h('span', { class: 'c-id' }, [idLink, indicator]),
-      h('span', { class: 'c-title' }, titleContent),
+      h('span', { class: 'c-title' }, [h('div', { class: 'work-item-title-wrapper' }, [...titleContent, lastNoteSpan])]),
       ...(showRepositories ? [renderRepositoryCell(item)] : []),
       ...(showRepositories ? [h('span', { class: 'c-analyst', title: 'Créateur de l’élément dans Azure DevOps' }, item.createdBy || 'Indisponible')] : []),
       ...(showRepositories ? [h('span', { class: 'c-workload', ...(!isSubtask ? { title: 'Suggestion basée uniquement sur le titre' } : {}) },
@@ -5366,22 +5459,19 @@ function renderOverview({ focus, refresh = true } = {}) {
   const title = h('h1', {}, focus === 'pullrequests' ? 'Pull requests' : focus === 'workitems' ? 'Éléments de travail' : 'Overview');
   greetingEl = focus ? null : title;
   updateGreeting();
-  overviewMotionNotice = focus ? null : makeMotionNotice();
   const header = h('div', { class: 'page-header' }, [
     h('div', { class: 'overview-heading' }, [
       title,
-      h('div', { class: 'sub' }, new URL(state.azureOrganization ?? 'https://fstq.visualstudio.com').host
-        + new URL(state.azureOrganization ?? 'https://fstq.visualstudio.com').pathname.replace(/\/$/, '')),
-      overviewMotionNotice,
     ]),
-    refreshButton,
+    focus ? refreshButton : null,
   ]);
+  const topbarRefresh = focus ? null : refreshButton;
 
   const content = h('div', {}, [header]);
 
   if (disconnected && !d) {
     content.appendChild(renderConnectFirst('Dragon Board pourra alors charger tes tâches et tes pull requests.'));
-    renderShell(focus ?? 'overview', content, true);
+    renderShell(focus ?? 'overview', content, true, topbarRefresh);
     return;
   }
 
@@ -5401,7 +5491,7 @@ function renderOverview({ focus, refresh = true } = {}) {
   if (azureRequest && !d) content.appendChild(h('p', { class: 'muted', 'aria-live': 'polite' }, 'Chargement Azure DevOps en cours…'));
   if (state.azureError) content.appendChild(h('p', { class: 'error', role: 'alert' }, state.azureError));
   if (!d) {
-    renderShell(focus ?? 'overview', content, true);
+    renderShell(focus ?? 'overview', content, true, topbarRefresh);
     return;
   }
   if (focus === 'pullrequests') refreshPullRequestHistory();
@@ -5524,6 +5614,7 @@ function renderOverview({ focus, refresh = true } = {}) {
       const pipelineUnknown = (pr.pipelines ?? []).some((pipeline) => pipeline.freshness === 'unknown'
         || (pipeline.freshness === 'current' && (pipeline.status === 'unknown' || !knownPipelineStatuses.has(pipeline.status))));
       const plural = (n, word) => `${n} ${word}${n > 1 ? 's' : ''}`;
+      const missingRequirementCopy = (items) => `Il te manque au minimum : ${items}.`;
       const blockerOf = (kind) => (pr.policyBlockers ?? []).find((blocker) => blocker.kind === kind);
       const openThreads = pr.unresolvedThreadsAvailable === true && Number.isSafeInteger(pr.unresolvedThreadCount) && pr.unresolvedThreadCount >= 0 ? pr.unresolvedThreadCount : null;
       const missingApprovals = approvals !== null && required !== null ? Math.max(required - approvals, 0) : null;
@@ -5567,30 +5658,40 @@ function renderOverview({ focus, refresh = true } = {}) {
       const joinSources = (items) => items.length === 1 ? items[0] : `${items.slice(0, -1).join(', ')} et ${items[items.length - 1]}`;
       // Sans approbation comptée, les minimums connus peuvent être affichés comme demandes.
       // Dès qu'il existe déjà des approbations globales, leur répartition par groupe est inconnue.
-      const showGroupMinimums = approvals === 0 && requiredNames.length
-        && requiredNames.every(({ minimum, isGroup }) => minimum !== null && isGroup);
-      const groupApprovalCopy = showGroupMinimums
-        ? `Il te manque au minimum : ${joinSources(requiredNames.map(({ name, minimum }, index) => `${index ? minimum : plural(minimum, 'approbation')} de « ${name} »`))}.`
+      const showReviewerMinimums = approvals === 0 && requiredNames.length
+        && requiredNames.every(({ minimum }) => minimum !== null);
+      const approvalSource = ({ name, source, isGroup }) => isGroup ? `de « ${name} »`
+        : `${source.startsWith('personne ') ? 'de la' : 'du'} ${source}`;
+      const reviewerApprovalCopy = requiredNames.length
+        ? showReviewerMinimums
+          ? missingRequirementCopy(joinSources(requiredNames.map((reviewer) => `${plural(reviewer.minimum, 'approbation')} ${approvalSource(reviewer)}`)))
+          : missingRequirementCopy(joinSources(requiredNames.map((reviewer) => `approbation(s) obligatoire(s) ${approvalSource(reviewer)}`)))
         : null;
-      const groupApprovalDisplay = showGroupMinimums
-        ? h('span', {}, [
-          'Il te manque au minimum : ',
-          ...requiredNames.flatMap(({ name, minimum }, index) => [
-            ...(index ? [index === requiredNames.length - 1 ? ' et ' : ', '] : []),
-            h('strong', {}, index ? String(minimum) : plural(minimum, 'approbation')),
-            ` de « ${name} »`,
-          ]),
-          '.',
-        ])
+      const reviewerApprovalDisplay = requiredNames.length
+        ? showReviewerMinimums
+          ? h('span', {}, [
+            'Il te manque au minimum : ',
+            ...requiredNames.flatMap((reviewer, index) => [
+              ...(index ? [index === requiredNames.length - 1 ? ' et ' : ', '] : []),
+              h('strong', {}, plural(reviewer.minimum, 'approbation')),
+              ` ${approvalSource(reviewer)}`,
+            ]),
+            '.',
+          ])
+          : h('span', {}, [
+            'Il te manque au minimum : ',
+            ...requiredNames.flatMap((reviewer, index) => [
+              ...(index ? [index === requiredNames.length - 1 ? ' et ' : ', '] : []),
+              'approbation(s) obligatoire(s)',
+              ` ${approvalSource(reviewer)}`,
+            ]),
+            '.',
+          ])
         : null;
-      const requiredText = requiredNames.length && requiredNames.every(({ isGroup }) => isGroup)
-        ? groupApprovalCopy ?? `Révision obligatoire en attente : ${joinSources(requiredNames.map(({ source }) => source))}`
-        : requiredNames.length
-          ? requiredNames.every(({ minimum }) => minimum !== null)
-            ? joinSources(requiredNames.map(({ source, minimum }, index) => `${index ? 'minimum' : 'Minimum'} ${plural(minimum, 'approbation')} requise${minimum > 1 ? 's' : ''} ${source.startsWith('personne ') ? 'de la' : 'du'} ${source}`))
-            : `Révision obligatoire en attente : ${joinSources(requiredNames.map(({ source }) => source))}`
+      const requiredText = requiredNames.length
+        ? reviewerApprovalCopy
           : requiredPolicies.length ? 'Approbations obligatoires en attente'
-            : missingApprovals === 1 ? 'Il vous manque 1 approbation obligatoire' : 'Réviseur obligatoire en attente';
+            : missingApprovals ? missingRequirementCopy(`${plural(missingApprovals, 'approbation')} obligatoire${missingApprovals > 1 ? 's' : ''}`) : 'Réviseur obligatoire en attente';
       const mergeBlockers = [
         ...(pr.mergeStatus === 'conflicts' ? [{ text: 'Conflits', className: 'failed' }] : []),
         ...(pr.mergeStatus === 'rejected' || pr.mergeStatus === 'failure' ? [{ text: 'Fusion refusée par Azure', className: 'failed' }] : []),
@@ -5598,11 +5699,11 @@ function renderOverview({ focus, refresh = true } = {}) {
         ...(failedChecks.length || pipelineFailed || buildBlocker?.status === 'blocked' ? [{ text: 'Build en échec', className: 'failed' }] : []),
         ...(statusBlocker?.status === 'blocked' && !failedChecks.length ? [{ text: 'Statut requis en échec', className: 'failed' }] : []),
         ...(pr.isDraft ? [{ text: 'MR en brouillon', className: 'pending' }] : []),
-        ...(blockerOf('requiredReviewers') ? [{ text: requiredText, displayText: groupApprovalDisplay, className: 'pending' }] : []),
-        ...(missingApprovals && (pr.policyBlockers === undefined || blockerOf('approvals')) ? [{ text: `Manque ${plural(missingApprovals, 'approbation')}`, className: 'pending' }]
+        ...(blockerOf('requiredReviewers') ? [{ text: requiredText, displayText: reviewerApprovalDisplay, className: 'pending' }] : []),
+        ...(missingApprovals && (pr.policyBlockers === undefined || blockerOf('approvals')) ? [{ text: missingRequirementCopy(plural(missingApprovals, 'approbation')), className: 'pending' }]
           : blockerOf('approvals') ? [{ text: 'Règle des approbations non satisfaite', className: 'pending' }] : []),
         ...(voteCounts?.waitingForAuthor ? [{ text: 'Changements demandés', className: 'pending' }] : []),
-        ...(openThreads && (blockerOf('comments') || pr.policyBlockers === undefined) ? [{ kind: 'comments', text: `${plural(openThreads, 'commentaire')} à résoudre`, className: 'pending' }]
+        ...(openThreads && (blockerOf('comments') || pr.policyBlockers === undefined) ? [{ kind: 'comments', text: missingRequirementCopy(`${plural(openThreads, 'commentaire')} à résoudre`), className: 'pending' }]
           : blockerOf('comments') ? [{ kind: 'comments', text: 'Règle des commentaires non satisfaite', className: 'pending' }] : []),
         ...(blockerOf('workItems') ? [{ text: 'Élément de travail à lier', className: 'pending' }] : []),
         ...(!failedChecks.length && !pipelineFailed && buildBlocker?.status !== 'blocked' && (pendingChecks.length || pipelinePending || buildBlocker?.status === 'pending') ? [{ text: 'Build en cours', className: 'pending' }] : []),
@@ -5863,7 +5964,7 @@ function renderOverview({ focus, refresh = true } = {}) {
     prColumn.appendChild(tools);
   }
   for (const update of effortIndicators) update();
-  renderShell(focus ?? 'overview', content, true);
+  renderShell(focus ?? 'overview', content, true, topbarRefresh);
   void loadNoteCounts(noteIndicators, noteStatus);
   void refreshDeploymentIndicators(deploymentAutoError);
   void refreshInvestigationIndicators();
@@ -6153,6 +6254,31 @@ function renderWorkItemsSection(groups, focus) {
   wrap.appendChild(buildRackBody(grouped(predicate).map((group) => renderWorkItemGroup(group, showRepositories)), { projectLabel: showRepositories ? 'Dépôts concernés' : null, dateLabel: 'Modifié', showTimes: showRepositories, showActions: true }));
   if (showRepositories) for (const update of timeIndicators) update();
   return wrap;
+}
+
+// ---------- charger la dernière note pour affichage dans le tableau ----------
+async function loadLastNoteForWorkItem(itemId) {
+  try {
+    const cached = lastNoteCache.get(itemId);
+    if (cached !== undefined) return cached; // null ou { day, text }
+    
+    const result = await api(`/api/notes/workitem/${itemId}`);
+    if (!Array.isArray(result.notes)) throw new Error('Format de réponse invalide');
+    
+    // Trouver la note la plus récente (triée par jour DESC, puis createdAt DESC)
+    const sorted = [...result.notes].sort((a, b) => {
+      const dayDiff = b.day.localeCompare(a.day);
+      if (dayDiff !== 0) return dayDiff;
+      return b.createdAt.localeCompare(a.createdAt);
+    });
+    
+    const lastNote = sorted[0] ? { day: sorted[0].day, text: sorted[0].text } : null;
+    lastNoteCache.set(itemId, lastNote);
+    return lastNote;
+  } catch (error) {
+    lastNoteCache.set(itemId, null);
+    return null;
+  }
 }
 
 // ---------- notes personnelles locales ----------
@@ -6535,7 +6661,7 @@ function renderRepositoryProgress() {
     const loading = !!tracking && (!!tracking.request || !data || data.status === 'running' || data.status === 'idle');
     progress.className = error ? 'error' : 'muted';
     progress.textContent = error || (data?.autoRepositoryDetection === false
-      ? 'Détection automatique désactivée. Tes validations manuelles sont conservées. Active-la dans Compte → Feature flags.'
+      ? 'Détection automatique désactivée. Tes validations manuelles sont conservées. Active-la dans Compte → IA Feature flags.'
       : data ? `Recherche des dépôts · ${data.processed}/${data.total}` : 'Recherche des dépôts…');
     progress.hidden = !error && !loading && data?.autoRepositoryDetection !== false;
     retry.hidden = !error;
@@ -6616,7 +6742,7 @@ function renderRepositoryCell(item) {
 function renderFeatures() {
   const content = h('div', {}, [
     h('div', { class: 'page-header' }, h('div', {}, [
-      h('h1', {}, 'Feature flags'),
+      h('h1', {}, 'IA Feature flags'),
       h('div', { class: 'sub' }, 'Active ou désactive les fonctionnalités de Dragon Board.'),
     ])),
     renderFeaturesCard(),
@@ -6624,7 +6750,580 @@ function renderFeatures() {
   renderShell('features', content);
 }
 
+function renderSettings() {
+  renderShell('settings', h('div', {}, [
+    h('div', { class: 'page-header' }, h('div', {}, [
+      h('h1', {}, 'Paramètres'),
+      h('div', { class: 'sub' }, 'La préférence système de réduction des mouvements reste prioritaire.'),
+    ])),
+    h('section', { class: 'card settings-preferences-card', 'aria-labelledby': 'settings-preferences-heading' }, [
+      h('h2', { id: 'settings-preferences-heading' }, 'Préférences'),
+      renderPreferencesRow(),
+    ]),
+    h('section', { class: 'card settings-animations-card', 'aria-labelledby': 'settings-animation-heading' }, [
+      h('h2', { id: 'settings-animation-heading' }, 'Animations'),
+      renderAppAnimationsRow(), renderWindowsAnimationsRow(),
+    ]),
+  ]));
+}
+
+function renderPreferencesRow() {
+  const themeMessage = h('span', { class: 'theme-message error', role: 'status' });
+  const themeButton = h('button', { type: 'button', class: 'theme-button settings-theme-button', onclick: () => {
+    currentTheme = currentTheme === 'dark' ? 'light' : 'dark';
+    appEl.setAttribute('data-theme', currentTheme);
+    updateThemeButtonUI(themeButton);
+    try {
+      localStorage.setItem(THEME_KEY, currentTheme);
+      themeMessage.textContent = '';
+    } catch (error) {
+      console.warn('Impossible de mémoriser le thème.', error);
+      themeMessage.textContent = 'Préférence de thème non enregistrée sur ce navigateur.';
+    }
+  } });
+  updateThemeButtonUI(themeButton);
+
+  const row = h('div', { class: 'settings-preferences-row' }, [
+    h('div', { class: 'preference-item' }, [
+      h('label', { for: 'theme-toggle' }, 'Thème'),
+      h('div', { class: 'preference-control' }, themeButton),
+    ]),
+    themeMessage,
+  ]);
+  return row;
+}
+
+function renderAppAnimationsRow() {
+  const appSwitch = createSwitch({ label: 'Dans Dragon Board', name: 'Animations', id: 'app-animation-switch', disabled: true, describedBy: 'app-animation-status' });
+  const input = appSwitch.control;
+  const status = h('p', { class: 'muted settings-status', role: 'status', 'aria-live': 'polite', id: 'app-animation-status' }, 'Chargement…');
+  const retry = h('button', { type: 'button', onclick: () => load() }, 'Réessayer');
+  retry.hidden = true;
+  const row = h('div', { class: 'settings-animation-row' }, [
+    appSwitch.element,
+    status, retry,
+  ]);
+  let busy = false;
+  const current = () => state.activeNav === 'settings' && row.isConnected;
+  function read(data) {
+    const flag = data?.features?.find((feature) => feature.id === 'animations');
+    if (typeof flag?.enabled !== 'boolean') throw new Error('Réglage des animations absent ou invalide');
+    applyFeatureMotion(data);
+    appSwitch.setState(flag.enabled);
+  }
+  async function load() {
+    if (busy) return;
+    busy = true; input.disabled = true; retry.hidden = true;
+    status.className = 'muted settings-status'; status.textContent = 'Chargement…';
+    try {
+      const data = await api('/api/features');
+      if (!current()) return;
+      read(data); status.textContent = '';
+    } catch (error) {
+      if (current()) {
+        status.className = 'error settings-status'; status.textContent = `Réglage indisponible : ${error.message}. Réessaie.`;
+        retry.hidden = false;
+      }
+    } finally { busy = false; input.disabled = !retry.hidden; }
+  }
+  input.addEventListener('change', async () => {
+    if (busy) return;
+    const target = input.checked, restoreFocus = document.activeElement === input;
+    busy = true; input.disabled = true; retry.hidden = true;
+    status.className = 'muted settings-status'; status.textContent = 'Enregistrement…';
+    try {
+      const data = await api('/api/features', { method: 'PUT', body: { animations: target } });
+      if (!current()) { applyFeatureMotion(data); return; }
+      read(data); status.textContent = 'Enregistré.';
+    } catch (error) {
+      if (current()) {
+        appSwitch.setState(animationsEnabled);
+        status.className = 'error settings-status'; status.textContent = `Enregistrement impossible : ${error.message}. Réessaie.`;
+      }
+    } finally { busy = false; input.disabled = false; if (restoreFocus && current()) input.focus(); }
+  });
+  void load();
+  return row;
+}
+
+function renderWindowsAnimationsRow() {
+  const status = h('p', { class: 'muted settings-status', role: 'status', 'aria-live': 'polite', id: 'windows-animation-status' }, 'Chargement…');
+  const windowsSwitch = createSwitch({ label: 'Dans Windows', name: 'Animations dans Windows', id: 'windows-animation-switch',
+    description: 'Affecte toutes les applications de ce poste.', descriptionId: 'windows-animation-scope',
+    describedBy: 'windows-animation-status', confirmedOnly: true, checked: null, disabled: true });
+  const action = windowsSwitch.control;
+  action.addEventListener('click', () => confirmChange());
+  const refresh = h('button', { type: 'button', onclick: () => load() }, 'Réessayer');
+  refresh.hidden = true;
+  const row = h('div', { class: 'settings-animation-row windows-animations-row' }, [
+    windowsSwitch.element,
+    status, refresh,
+  ]);
+  let enabled = null, busy = false;
+  const current = () => state.activeNav === 'settings' && row.isConnected;
+  function unknown() {
+    enabled = null; action.disabled = true;
+    windowsSwitch.setState(null);
+  }
+  function read(data) {
+    if (typeof data?.supported !== 'boolean' || (data.supported ? typeof data.enabled !== 'boolean' : data.enabled !== null)) throw new Error('Réponse du réglage Windows invalide');
+    status.className = 'muted settings-status';
+    if (!data.supported) {
+      unknown(); status.textContent = 'Disponible uniquement sur un serveur local Windows.';
+      return;
+    }
+    enabled = data.enabled; action.disabled = false;
+    windowsSwitch.setState(enabled);
+    status.textContent = '';
+  }
+  async function load() {
+    if (busy) return;
+    busy = true; action.disabled = true; refresh.disabled = true;
+    refresh.hidden = true;
+    status.className = 'muted settings-status'; status.textContent = 'Chargement…';
+    try {
+      const data = await api('/api/windows/animations');
+      if (current()) read(data);
+    } catch (error) {
+      if (current()) {
+        unknown(); status.className = 'error settings-status';
+        status.textContent = `État Windows inconnu : ${error.message}. Réessaie.`;
+        refresh.hidden = false;
+      }
+    } finally { busy = false; refresh.disabled = false; }
+  }
+  function confirmChange() {
+    if (busy || typeof enabled !== 'boolean') return;
+    const target = !enabled;
+    const dialog = h('dialog', { class: 'implementation-dialog windows-animation-dialog', 'aria-labelledby': 'windows-confirm-heading', 'aria-describedby': 'windows-confirm-scope' });
+    action.disabled = true;
+    const error = h('p', { class: 'error', role: 'alert' });
+    const cancel = h('button', { type: 'button', onclick: () => dialog.close() }, 'Annuler');
+    const confirm = h('button', { type: 'submit', class: 'primary' }, target ? 'Confirmer l’activation Windows' : 'Confirmer la désactivation Windows');
+    const form = h('form', { onsubmit: async (event) => {
+      event.preventDefault();
+      if (busy || !current() || !dialog.open) return;
+      busy = true; confirm.disabled = true; cancel.disabled = true; refresh.disabled = true; action.disabled = true;
+      dialog.focus();
+      error.textContent = ''; status.className = 'muted settings-status'; status.textContent = 'Enregistrement…';
+      try {
+        const data = await api('/api/windows/animations', { method: 'POST', body: { enabled: target, confirmGlobalChange: true } });
+        if (!current()) { dialog.close(); return; }
+        if (data?.supported !== true || data.enabled !== target) throw new Error('Le système n’a pas confirmé le réglage demandé');
+        read(data);
+        status.textContent = 'Enregistré.';
+        applyMotion();
+        dialog.close();
+      } catch (err) {
+        if (current()) {
+          unknown(); refresh.hidden = false;
+          status.className = 'error settings-status'; status.textContent = 'État Windows inconnu après la tentative. Réessaie.';
+          error.textContent = `Modification impossible : ${err.message}. Annule, puis réessaie la lecture du réglage.`;
+        }
+      } finally {
+        busy = false; cancel.disabled = false; refresh.disabled = false;
+        action.disabled = typeof enabled !== 'boolean';
+        if (dialog.open && current()) cancel.focus();
+      }
+    } }, [error, h('div', { class: 'settings-actions' }, [cancel, confirm])]);
+    dialog.appendChild(h('h2', { id: 'windows-confirm-heading' }, target ? 'Activer les animations Windows?' : 'Désactiver les animations Windows?'));
+    dialog.appendChild(h('p', { id: 'windows-confirm-scope' }, 'Cette modification affecte TOUTES les applications de l’utilisateur Windows du serveur local, pas une machine distante. Le choix Animations dans Dragon Board ne sera pas modifié. Confirme uniquement si ce serveur Windows est bien ton poste local.'));
+    dialog.appendChild(form);
+    dialog.addEventListener('keydown', (event) => {
+      if (event.key !== 'Tab') return;
+      if (cancel.disabled && confirm.disabled) { event.preventDefault(); return; }
+      if (event.shiftKey && document.activeElement === cancel) { event.preventDefault(); (confirm.disabled ? cancel : confirm).focus(); }
+      else if (!event.shiftKey && document.activeElement === (confirm.disabled ? cancel : confirm)) { event.preventDefault(); cancel.focus(); }
+    });
+    dialog.addEventListener('cancel', (event) => { if (busy) event.preventDefault(); });
+    dialog.addEventListener('close', () => {
+      dialog.remove();
+      action.disabled = typeof enabled !== 'boolean';
+      if (current()) (action.disabled ? refresh : action).focus();
+    });
+    row.appendChild(dialog); dialog.showModal(); cancel.focus();
+  }
+  void load();
+  return row;
+}
+
+function renderIAPermissions() {
+  const permissions = [
+    { name: "Lire les fichiers du projet", status: "granted", date: "15 déc 2024", description: "Accès en lecture aux fichiers et répertoires du projet pour l'analyse." },
+    { name: "Accès à Git (commits, branches)", status: "granted", date: "15 déc 2024", description: "Consulter l'historique, les branches et effectuer des opérations Git." },
+    { name: "Accès API Copilot", status: "granted", date: "16 déc 2024", description: "Faire des appels à l'API de Copilot pour les suggestions de code." },
+    { name: "Exécuter des commandes shell", status: "granted", date: "16 déc 2024", description: "Lancer des scripts et commandes dans l'environnement système." },
+    { name: "Accès aux secrets (.env, tokens)", status: "denied", date: "15 déc 2024", description: "Accès aux fichiers d'environnement et tokens sensibles." },
+    { name: "Modifier les fichiers de config CI/CD", status: "requested", date: "16 déc 2024, 23:45", description: "Éditer les fichiers de configuration pipelines (GitHub Actions, Azure DevOps)." },
+    { name: "Accès base de données", status: "denied", date: "12 déc 2024", description: "Se connecter et interroger les bases de données du projet." },
+    { name: "Créer des branches et pull requests", status: "granted", date: "16 déc 2024", description: "Créer et pousser des branches, ouvrir des pull requests." },
+  ];
+
+  let currentFilter = 'all';
+  let openDialog = null;
+
+  function updatePermissionsTable() {
+    const permissionsTable = document.querySelector('.permissions-table-body');
+    if (!permissionsTable) return;
+
+    // Réinitialiser la table
+    const rows = permissionsTable.querySelectorAll('.table-row');
+    rows.forEach(row => row.remove());
+
+    // Filtrer les permissions
+    const filtered = currentFilter === 'all' 
+      ? permissions 
+      : permissions.filter(p => p.status === currentFilter);
+
+    // Ajouter les lignes filtrées
+    for (const perm of filtered) {
+      const statusLabel = perm.status === "granted" ? "Accordé" : perm.status === "denied" ? "Refusé" : perm.status === "requested" ? "Demandée" : "Révoqué";
+      const statusIcon = perm.status === "granted" ? "check" : perm.status === "denied" ? "cross" : perm.status === "requested" ? "clock" : "info";
+      
+      const statusButton = h('button', {
+        type: 'button',
+        class: `permission-status-button status-${perm.status}`,
+        'aria-label': `Permission ${perm.name} : ${statusLabel}, cliquer pour changer`,
+        title: statusLabel,
+        onclick: (e) => {
+          e.stopPropagation();
+          showPermissionModal(perm, statusButton);
+        }
+      }, [
+        icon(statusIcon, { size: 16 }),
+      ]);
+      
+      const permNameEl = h('div', { class: 'permission-name' }, [
+        h('div', { class: 'permission-label' }, perm.name),
+        h('div', { class: 'permission-description' }, perm.description),
+      ]);
+      
+      const row = h('div', { class: 'table-row' }, [
+        permNameEl,
+        statusButton,
+        h('div', { class: 'permission-date' }, perm.date),
+      ]);
+      permissionsTable.appendChild(row);
+    }
+  }
+
+  function showPermissionModal(perm, triggerButton) {
+    // Fermer le dialog précédent si existe
+    openDialog?.close();
+    openDialog?.remove();
+
+    const statuses = [
+      { value: "granted", label: "Accordé", icon: "check", desc: "Permission active et autorisée." },
+      { value: "denied", label: "Refusé", icon: "cross", desc: "Permission refusée ou révoquée." },
+      { value: "requested", label: "Demandée", icon: "clock", desc: "Permission en attente de réponse." },
+    ];
+
+    const modal = h('dialog', { class: 'permission-modal', 'aria-labelledby': 'permission-modal-title' });
+    modal.appendChild(h('h2', { id: 'permission-modal-title' }, perm.name));
+    modal.appendChild(h('p', { class: 'muted' }, perm.description));
+
+    const statusGroup = h('div', { class: 'permission-status-group' });
+    for (const s of statuses) {
+      const isActive = s.value === perm.status;
+      const button = h('button', {
+        type: 'button',
+        class: `permission-status-option ${isActive ? 'active' : ''}`,
+        'aria-pressed': String(isActive),
+        'aria-label': `${s.label} : ${s.desc}`,
+        title: s.desc,
+        onclick: () => {
+          perm.status = s.value;
+          // Mettre à jour le bouton déclencheur
+          triggerButton.className = `permission-status-button status-${perm.status}`;
+          triggerButton.setAttribute('aria-label', `Permission ${perm.name} : ${s.label}, cliquer pour changer`);
+          triggerButton.setAttribute('title', s.label);
+          triggerButton.innerHTML = '';
+          triggerButton.appendChild(icon(s.icon, { size: 16 }));
+          // Fermer la modal
+          modal.close();
+          setTimeout(() => triggerButton.focus(), 100);
+        }
+      }, [
+        icon(s.icon, { size: 20 }),
+        h('div', {}, [
+          h('div', { class: 'option-label' }, s.label),
+          h('div', { class: 'option-desc muted' }, s.desc),
+        ]),
+      ]);
+      statusGroup.appendChild(button);
+    }
+
+    modal.appendChild(statusGroup);
+    const closeButton = h('button', { type: 'button', class: 'button-close', 'aria-label': 'Fermer', onclick: () => modal.close() }, '×');
+    modal.appendChild(closeButton);
+
+    appEl.appendChild(modal);
+    openDialog = modal;
+    modal.showModal();
+    modal.querySelector('button')?.focus();
+  }
+
+  function chip(value, label, count) {
+    const active = currentFilter === value;
+    return h('button', {
+      type: 'button',
+      class: `filter-chip ${active ? 'active' : ''}`,
+      'aria-pressed': String(active),
+      onclick: () => {
+        currentFilter = value;
+        updateChips();
+        updatePermissionsTable();
+      }
+    }, `${label} (${count})`);
+  }
+
+  function updateChips() {
+    const chips = document.querySelectorAll('.permissions-filter-row .filter-chip');
+    const filterValues = ['all', 'granted', 'denied', 'requested'];
+    chips.forEach((chip, idx) => {
+      const isActive = currentFilter === filterValues[idx];
+      chip.classList.toggle('active', isActive);
+      chip.setAttribute('aria-pressed', String(isActive));
+    });
+  }
+
+  const grantedCount = permissions.filter(p => p.status === 'granted').length;
+  const deniedCount = permissions.filter(p => p.status === 'denied').length;
+  const requestedCount = permissions.filter(p => p.status === 'requested').length;
+
+  const filterRow = h('div', { class: 'permissions-filter-row filter-row' }, [
+    chip('all', 'Tous', permissions.length),
+    chip('granted', 'Accordé', grantedCount),
+    chip('denied', 'Refusé', deniedCount),
+    chip('requested', 'Demandée', requestedCount),
+  ]);
+
+  const tableWrapper = h('div', { class: 'permissions-table-wrapper', role: 'region', 'aria-label': 'Tableau des permissions' });
+  
+  const headerRow = h('div', { class: 'table-header' }, [
+    h('div', { class: 'header-permission' }, 'Permission'),
+    h('div', { class: 'header-status' }, 'Statut'),
+    h('div', { class: 'header-date' }, 'Date'),
+  ]);
+  tableWrapper.appendChild(headerRow);
+
+  const permissionsTable = h('div', { class: 'permissions-table-body' });
+  
+  for (const perm of permissions) {
+    const statusLabel = perm.status === "granted" ? "Accordé" : perm.status === "denied" ? "Refusé" : perm.status === "requested" ? "Demandée" : "Révoqué";
+    const statusIcon = perm.status === "granted" ? "check" : perm.status === "denied" ? "cross" : perm.status === "requested" ? "clock" : "info";
+    
+    const statusButton = h('button', {
+      type: 'button',
+      class: `permission-status-button status-${perm.status}`,
+      'aria-label': `Permission ${perm.name} : ${statusLabel}, cliquer pour changer`,
+      title: statusLabel,
+      onclick: (e) => {
+        e.stopPropagation();
+        showPermissionModal(perm, statusButton);
+      }
+    }, [
+      icon(statusIcon, { size: 16 }),
+    ]);
+    
+    const permNameEl = h('div', { class: 'permission-name' }, [
+      h('div', { class: 'permission-label' }, perm.name),
+      h('div', { class: 'permission-description' }, perm.description),
+    ]);
+    
+    const row = h('div', { class: 'table-row' }, [
+      permNameEl,
+      statusButton,
+      h('div', { class: 'permission-date' }, perm.date),
+    ]);
+    permissionsTable.appendChild(row);
+  }
+
+  tableWrapper.appendChild(permissionsTable);
+
+  renderShell('ia-permissions', h('div', {}, [
+    h('div', { class: 'page-header' }, h('div', {}, [
+      h('h1', {}, 'IA Permissions'),
+      h('div', { class: 'sub' }, "Inventaire des permissions accordées à Copilot pour cette application."),
+    ])),
+    filterRow,
+    tableWrapper,
+  ]));
+}
+
+function renderCosts() {
+  // Données par période
+  const periodData = {
+    week: { tokensUsed: 145.2, calls: 342, cost: 2.84, limit: 200, change: '+12%', callsChange: '+8%', costChange: '+15%' },
+    month: { tokensUsed: 612.5, calls: 1456, cost: 12.08, limit: 1000, change: '+8%', callsChange: '+5%', costChange: '+12%' },
+    year: { tokensUsed: 7450.3, calls: 17892, cost: 148.75, limit: 10000, change: '+3%', callsChange: '-2%', costChange: '+5%' },
+  };
+
+  const costsDataByPeriod = {
+    week: [
+      { action: 'Code Completion', calls: 156, tokens: 78.5, cost: 1.24 },
+      { action: 'Code Review', calls: 89, tokens: 42.3, cost: 0.68 },
+      { action: 'Documentation Generation', calls: 67, tokens: 18.9, cost: 0.72 },
+      { action: 'Bug Investigation', calls: 30, tokens: 5.5, cost: 0.20 },
+    ],
+    month: [
+      { action: 'Code Completion', calls: 652, tokens: 325.2, cost: 5.12 },
+      { action: 'Code Review', calls: 378, tokens: 189.4, cost: 2.98 },
+      { action: 'Documentation Generation', calls: 289, tokens: 92.1, cost: 3.22 },
+      { action: 'Bug Investigation', calls: 137, tokens: 29.8, cost: 0.76 },
+    ],
+    year: [
+      { action: 'Code Completion', calls: 7892, tokens: 3892.5, cost: 61.44 },
+      { action: 'Code Review', calls: 4521, tokens: 2234.8, cost: 35.18 },
+      { action: 'Documentation Generation', calls: 3456, tokens: 1125.6, cost: 38.92 },
+      { action: 'Bug Investigation', calls: 2023, tokens: 445.4, cost: 13.21 },
+    ],
+  };
+
+  let currentPeriod = 'week';
+  
+  function updateCosts() {
+    const data = periodData[currentPeriod];
+    const costsData = costsDataByPeriod[currentPeriod];
+    const usagePercent = Math.min(100, Math.round((data.tokensUsed / data.limit) * 100));
+    
+    // Mettre à jour les KPI cards
+    const kpiCards = document.querySelectorAll('.kpi-card');
+    if (kpiCards[0]) kpiCards[0].querySelector('.kpi-value').textContent = data.tokensUsed + 'K';
+    if (kpiCards[0]) kpiCards[0].querySelector('.kpi-change').textContent = `↑ ${data.change} vs période précédente`;
+    if (kpiCards[1]) kpiCards[1].querySelector('.kpi-value').textContent = data.calls.toString();
+    if (kpiCards[1]) kpiCards[1].querySelector('.kpi-change').textContent = `↑ ${data.callsChange} vs période précédente`;
+    if (kpiCards[2]) kpiCards[2].querySelector('.kpi-value').textContent = '$' + data.cost.toFixed(2);
+    if (kpiCards[2]) kpiCards[2].querySelector('.kpi-change').textContent = `↑ ${data.costChange} vs période précédente`;
+
+    // Mettre à jour la jauge
+    const gauge = document.querySelector('.usage-gauge-fill');
+    const gaugePercent = document.querySelector('.usage-percent');
+    if (gauge) gauge.style.width = usagePercent + '%';
+    if (gaugePercent) gaugePercent.textContent = usagePercent + '%';
+
+    // Mettre à jour le texte limite
+    const limitText = document.querySelector('.usage-limit-text');
+    if (limitText) limitText.textContent = `${data.tokensUsed}K / ${data.limit}K tokens`;
+
+    // Mettre à jour le tableau - vider et recréer les lignes
+    const costsTable = document.querySelector('.costs-table');
+    if (costsTable) {
+      // Garder l'en-tête et supprimer uniquement les lignes
+      const rows = costsTable.querySelectorAll('.costs-row');
+      rows.forEach(row => row.remove());
+      
+      // Ajouter les nouvelles lignes
+      for (const item of costsData) {
+        const row = h('div', { class: 'costs-row' }, [
+          h('div', { class: 'action-name' }, item.action),
+          h('div', { class: 'action-count' }, item.calls.toString()),
+          h('div', { class: 'action-tokens' }, item.tokens.toFixed(1) + 'K'),
+          h('div', { class: 'action-cost' }, '$' + item.cost.toFixed(2)),
+        ]);
+        costsTable.appendChild(row);
+      }
+    }
+
+    // Mettre à jour les chips
+    const chips = document.querySelectorAll('.costs-filter-row .filter-chip');
+    chips.forEach((chip, index) => {
+      const periods = ['week', 'month', 'year'];
+      const labels = ['Cette semaine', 'Ce mois', 'Cette année'];
+      chip.classList.toggle('active', periods[index] === currentPeriod);
+      chip.textContent = `${labels[index]} (${Object.keys(costsDataByPeriod[periods[index]]).length} actions)`;
+    });
+  }
+
+  const data = periodData[currentPeriod];
+  const costsData = costsDataByPeriod[currentPeriod];
+  const usagePercent = Math.min(100, Math.round((data.tokensUsed / data.limit) * 100));
+
+  // Chips pour les périodes (style standard)
+  const periodChip = (value, label) => {
+    const active = currentPeriod === value;
+    return h('button', {
+      type: 'button',
+      class: active ? 'filter-chip active' : 'filter-chip',
+      onclick: () => {
+        currentPeriod = value;
+        updateCosts();
+      }
+    }, `${label} (${Object.keys(costsDataByPeriod[value]).length} actions)`);
+  };
+
+  const periodSelector = h('div', { class: 'costs-filter-row filter-row' }, [
+    periodChip('week', 'Cette semaine'),
+    periodChip('month', 'Ce mois'),
+    periodChip('year', 'Cette année'),
+  ]);
+
+  const usageGauge = h('div', { class: 'usage-gauge-container' }, [
+    h('div', { class: 'usage-gauge-label' }, 'Utilisation du crédit'),
+    h('div', { class: 'usage-gauge' }, [
+      h('div', { class: 'usage-gauge-fill', style: `width: ${usagePercent}%` }),
+    ]),
+    h('div', { class: 'usage-gauge-info' }, [
+      h('span', { class: 'usage-percent' }, usagePercent + '%'),
+      h('span', { class: 'usage-limit-text' }, `${data.tokensUsed}K / ${data.limit}K tokens`),
+    ]),
+  ]);
+
+  const kpiGrid = h('div', { class: 'kpi-grid' }, [
+    h('div', { class: 'kpi-card' }, [
+      h('div', { class: 'kpi-label' }, 'Tokens utilisés'),
+      h('div', { class: 'kpi-value' }, data.tokensUsed + 'K'),
+      h('div', { class: 'kpi-change positive' }, `↑ ${data.change} vs période précédente`),
+    ]),
+    h('div', { class: 'kpi-card' }, [
+      h('div', { class: 'kpi-label' }, 'Appels API'),
+      h('div', { class: 'kpi-value' }, data.calls.toString()),
+      h('div', { class: 'kpi-change positive' }, `↑ ${data.callsChange} vs période précédente`),
+    ]),
+    h('div', { class: 'kpi-card' }, [
+      h('div', { class: 'kpi-label' }, 'Coût estimé'),
+      h('div', { class: 'kpi-value' }, '$' + data.cost.toFixed(2)),
+      h('div', { class: 'kpi-change negative' }, `↑ ${data.costChange} vs période précédente`),
+    ]),
+  ]);
+
+  const costsTable = h('div', { class: 'costs-table' });
+  
+  const costsHeaderRow = h('div', { class: 'costs-header' }, [
+    h('div', {}, 'Action'),
+    h('div', {}, 'Appels'),
+    h('div', {}, 'Tokens'),
+    h('div', {}, 'Coût'),
+  ]);
+  costsTable.appendChild(costsHeaderRow);
+
+  for (const item of costsData) {
+    const row = h('div', { class: 'costs-row' }, [
+      h('div', { class: 'action-name' }, item.action),
+      h('div', { class: 'action-count' }, item.calls.toString()),
+      h('div', { class: 'action-tokens' }, item.tokens.toFixed(1) + 'K'),
+      h('div', { class: 'action-cost' }, '$' + item.cost.toFixed(2)),
+    ]);
+    costsTable.appendChild(row);
+  }
+
+  renderShell('costs', h('div', {}, [
+    h('div', { class: 'page-header' }, h('div', {}, [
+      h('h1', {}, 'Suivi des coûts'),
+      h('div', { class: 'sub' }, "Suivi de l'utilisation des tokens Copilot."),
+    ])),
+    h('section', { class: 'costs-container', 'aria-labelledby': 'costs-heading' }, [
+      h('h2', { id: 'costs-heading', style: 'display: none' }, 'Suivi des coûts'),
+      periodSelector,
+      usageGauge,
+      kpiGrid,
+      costsTable,
+    ]),
+  ]));
+}
+
 function renderFeaturesCard() {
+  const navId = 'features';
   const list = h('div', { class: 'features-list' });
   const status = h('p', { class: 'muted', role: 'status', 'aria-live': 'polite' }, 'Chargement des fonctionnalités…');
   const retry = h('button', { type: 'button', onclick: () => load() }, 'Réessayer'); retry.hidden = true;
@@ -6703,9 +7402,11 @@ function renderFeaturesCard() {
   const render = (data) => {
     if (!Array.isArray(data.features) || !data.features.every((f) => typeof f.id === 'string' && typeof f.name === 'string' && typeof f.description === 'string' && typeof f.enabled === 'boolean')) throw new Error('Réponse de fonctionnalités invalide.');
     applyFeatureMotion(data);
-    list.innerHTML = ''; controls = []; featureMotionNotice = null;
-    for (const feature of data.features) {
-      const input = h('input', { type: 'checkbox', role: 'switch', 'aria-label': feature.name }); input.checked = feature.enabled; controls.push(input);
+    list.innerHTML = ''; controls = [];
+    const visibleFeatures = data.features.filter((feature) => feature.id !== 'animations');
+    for (const feature of visibleFeatures) {
+      const featureSwitch = createSwitch({ label: feature.name, description: feature.description, id: `feature-${feature.id}`, checked: feature.enabled });
+      const input = featureSwitch.control; controls.push(input);
       input.addEventListener('change', async () => {
         if (busy) return;
         if (feature.id === 'autoRecentDeployment' && input.checked) {
@@ -6719,6 +7420,7 @@ function renderFeaturesCard() {
         status.className = 'muted'; status.textContent = 'Enregistrement…'; retry.hidden = true;
         try {
           const result = await api('/api/features', { method: 'PUT', body: { [feature.id]: input.checked } });
+          if (state.activeNav !== navId || !card.isConnected) { applyFeatureMotion(result); return; }
           render(result);
           if (feature.id === 'autoRepositoryDetection') clearRepositoryTracking();
           status.textContent = 'Enregistré.';
@@ -6726,14 +7428,9 @@ function renderFeaturesCard() {
         catch (error) { input.checked = feature.enabled; status.className = 'error'; status.textContent = 'Enregistrement impossible : ' + error.message + '. Réessaie.'; }
         finally { busy = false; controls.forEach((c) => { c.disabled = false; }); if (restoreFocus) controls[controlIndex]?.focus(); }
       });
-      const option = h('div', { class: 'card feature-entry' }, [
-        h('label', { class: 'feature-option' }, [h('span', {}, [h('strong', {}, feature.name), h('span', { class: 'muted feature-description' }, feature.description)]), input]),
+      const option = h('div', { class: 'feature-entry card' }, [
+        featureSwitch.element,
       ]);
-      if (feature.id === 'animations') {
-        option.appendChild(h('p', { class: 'muted' }, 'La préférence système de réduction des mouvements a priorité.'));
-        featureMotionNotice = makeMotionNotice();
-        option.appendChild(featureMotionNotice);
-      }
       if (feature.id === 'autoRecentDeployment') {
         const environment = ['TI', 'TI MIG'].includes(data.autoDeploymentEnvironment) ? data.autoDeploymentEnvironment : null;
         option.appendChild(h('div', { class: 'feature-configuration' }, [
@@ -6743,15 +7440,16 @@ function renderFeaturesCard() {
       }
       list.appendChild(option);
     }
-    if (!data.features.length) status.textContent = 'Aucune fonctionnalité disponible.';
+    if (!visibleFeatures.length) status.textContent = 'Aucune fonctionnalité disponible.';
   };
   async function load() {
     const revision = state.azureConnectionRevision, account = state.azure?.accountKey, generation = azureGeneration;
     retry.hidden = true; status.className = 'muted'; status.textContent = 'Chargement des fonctionnalités…';
     try {
       const data = await api('/api/features');
+      if (state.activeNav !== navId || !card.isConnected) return;
       if (revision !== state.azureConnectionRevision || account !== state.azure?.accountKey || generation !== azureGeneration) throw new Error('La connexion Azure DevOps a changé. Réessaie');
-      render(data); if (data.features.length) status.textContent = '';
+      render(data); if (data.features.some((feature) => feature.id !== 'animations')) status.textContent = '';
     }
     catch (error) { status.className = 'error'; status.textContent = 'Fonctionnalités indisponibles : ' + error.message + '.'; retry.hidden = false; }
   }
@@ -7277,8 +7975,7 @@ function chooseStartupMessage() {
 
 function renderStartup(message, error = false, canContinue = false) {
   greetingEl = null;
-  overviewMotionNotice = null;
-  featureMotionNotice = null;
+  greetingAnimation = null;
   stopGreeting();
   if (startupVisible && !error && startupStatusEl) {
     startupStatusEl.textContent = message;

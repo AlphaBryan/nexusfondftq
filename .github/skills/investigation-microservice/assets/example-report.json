@@ -1,0 +1,108 @@
+{
+  "summary": "Exemple de rapport d'investigation microservice - Le champ 'email' est manquant de la réponse GET /api/users/{id} en production suite au commit abc1234 qui a retiré le mappage.",
+  "context": {
+    "microservice": "UserService API",
+    "endpoint": "GET /api/v1/users/{id}",
+    "affectedEnvironment": "PRODUCTION",
+    "workingEnvironment": "DEVELOPMENT",
+    "expectedBehavior": "Retourner 200 OK avec objet utilisateur contenant email, name, phone_number",
+    "observedBehavior": "Retourner 200 OK avec objet utilisateur mais email est null",
+    "exampleIDs": ["user-5678", "user-9012"],
+    "observationTimestamp": "2026-12-16T14:30:00Z"
+  },
+  "deploymentInfo": {
+    "affectedBranch": "main",
+    "affectedCommit": "abc1234d5e6f7g8h9i0j",
+    "commitMessage": "Refactor UserResponse model - remove email field",
+    "commitAuthor": "developer@company.com",
+    "commitDate": "2026-12-15T09:45:00Z",
+    "pipelineUsed": "continuous-integration-prod",
+    "lastDeploymentDate": "2026-12-16T12:00:00Z",
+    "baseURL": "https://api.company.com"
+  },
+  "failures": [
+    {
+      "symptom": "Champ 'email' absent de la réponse JSON",
+      "occurrences": "toutes les requêtes observées",
+      "firstObserved": "2026-12-16T13:00:00Z",
+      "affectedEndpoints": ["GET /api/v1/users/{id}"],
+      "expectedValue": "user@company.com",
+      "actualValue": "null"
+    }
+  ],
+  "rootCauses": [
+    {
+      "id": "cause-1",
+      "description": "Mappage du champ email retiré du service UserService",
+      "status": "confirmed",
+      "evidence": {
+        "codeChange": {
+          "file": "src/services/UserService.cs",
+          "lines": "45-50",
+          "commit": "abc1234d5e6f7g8h9i0j",
+          "diff": "- response.Email = user.EmailAddress; // Retiré dans ce commit"
+        },
+        "affectedLayers": ["service", "serialization"],
+        "linkedWorkItem": "BUG-12345"
+      },
+      "fix": "Restaurer la ligne : response.Email = user.EmailAddress;"
+    }
+  ],
+  "codeReview": [
+    {
+      "file": "src/controllers/UserController.cs",
+      "lines": "15-30",
+      "status": "read",
+      "findings": "Contrôleur appelle UserService.GetUserResponse(userId). Authentification par JWT Bearer token."
+    },
+    {
+      "file": "src/services/UserService.cs",
+      "lines": "40-60",
+      "status": "read",
+      "findings": "Mappage de User vers UserResponse. Email était mappé à la ligne 48, maintenant absent."
+    },
+    {
+      "file": "src/models/UserResponse.cs",
+      "lines": "1-20",
+      "status": "read",
+      "findings": "Propriété Email [JsonProperty('email')] existe toujours dans le modèle, donc le champ réapparaîtra après restauration du mappage."
+    }
+  ],
+  "proposedFix": {
+    "baseBranch": "main",
+    "changes": [
+      {
+        "file": "src/services/UserService.cs",
+        "lineNumber": 48,
+        "change": "Restaurer: response.Email = user.EmailAddress;",
+        "justification": "Le contrat d'API requiert le champ email. Cette ligne a été retirée accidentellement."
+      }
+    ],
+    "tests": [
+      "Exécuter test unitaire UserServiceTests.MapUserResponse_ShouldIncludeEmail",
+      "Appeler GET /api/v1/users/5678 en DEV et PROD, vérifier 'email' présent dans JSON",
+      "Vérifier la définition OpenAPI/Swagger inclut email comme champ requis"
+    ],
+    "confidence": "high"
+  },
+  "decisions": [
+    "L'équipe API doit valider que les autres services clients s'attendent au champ email"
+  ],
+  "unverified": [
+    "Impact sur les autres endpoints qui utilisent UserResponse (pagination, recherche)",
+    "Timing exact de la détection en production (Application Insights entrées sécurisées)"
+  ],
+  "nextSteps": [
+    "Créer branche: git checkout -b bug/12345-restore-email-field",
+    "Appliquer le correctif",
+    "Exécuter tests unitaires",
+    "Pousser et créer PR pour révision",
+    "Merger après approbation",
+    "Vérifier déploiement en PROD"
+  ],
+  "limitations": [
+    "Les détails des appels en PROD (payloads, identifiants personnels) ne sont pas visibles (entrées sécurisées en Application Insights)",
+    "Service ne se lance pas localement sans dépendances externes (database, cache)",
+    "Accès à Azure Artifacts peut nécessiter authentification supplémentaire"
+  ]
+}

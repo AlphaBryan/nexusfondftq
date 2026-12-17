@@ -99,9 +99,16 @@ describe.skipIf(!browserPath)('actions de PR dans un navigateur local', () => {
       '/app.js': [app, 'text/javascript'],
       '/style.css': [readFileSync(join(root, 'public/style.css')), 'text/css'],
       '/work-items.js': [readFileSync(join(root, 'public/work-items.js')), 'text/javascript'],
+      '/switch.js': [readFileSync(join(root, 'public/switch.js')), 'text/javascript'],
       '/assets/fonts/ibm-plex-sans-latin.woff2': [readFileSync(join(root, 'public/assets/fonts/ibm-plex-sans-latin.woff2')), 'font/woff2'],
       '/assets/fonts/ibm-plex-mono-700-latin.woff2': [readFileSync(join(root, 'public/assets/fonts/ibm-plex-mono-700-latin.woff2')), 'font/woff2'],
     };
+    for (const name of ['element.js', 'engine.js', 'sprites.js', 'battle.js']) {
+      files[`/knight-dragon/${name}`] = [readFileSync(join(root, 'public/knight-dragon', name)), 'text/javascript'];
+    }
+    for (const name of ['knight.png', 'dragon.png', 'fx-fire.png', 'fx-slash.png', 'fx-impact.png', 'fx-dust.png', 'fx-ember.png']) {
+      files[`/knight-dragon/assets/${name}`] = [readFileSync(join(root, 'public/knight-dragon/assets', name)), 'image/png'];
+    }
     const server: Server = createServer((req, res) => {
       const file = files[req.url ?? ''];
       if (!file) { res.writeHead(404); res.end(); return; }
@@ -150,6 +157,83 @@ describe.skipIf(!browserPath)('actions de PR dans un navigateur local', () => {
       };
       await viWait(async () => !!(await evaluate('window.fixture')));
       await evaluate('document.fonts.ready');
+      // Messages signalés, reproduits avec des données locales : aucune lecture Azure.
+      const copyBefore = [
+        'Il te manque au minimum : 1 approbation de « Développeurs principaux ».',
+        'Minimum 1 approbation requise de la personne « Marie »',
+        'Manque 2 approbations',
+      ];
+      const copyAfter = [
+        copyBefore[0],
+        'Il te manque au minimum : 1 approbation de la personne « Marie ».',
+        'Il te manque au minimum : 2 approbations.',
+      ];
+      await evaluate('window.copyPreviousMotion=document.documentElement.getAttribute("data-motion");document.documentElement.dataset.motion="off"');
+      for (const width of [1325,390]) {
+        await send('Emulation.setDeviceMetricsOverride', {width,height:844,deviceScaleFactor:1,mobile:false});
+        for (const theme of ['dark','light']) {
+          await evaluate(`(() => {
+            document.querySelector('#app').dataset.theme=${JSON.stringify(theme)};
+            const base={title:'Exemple local',project:'Projet local',repository:'Dépôt local',url:'#local',
+              createdByMe:true,commentCount:0,approvalCount:0,mergeStatus:'succeeded',isDraft:false,policyStatus:'blocked',
+              checksAvailable:true,checks:[],pipelinesAvailable:true,pipelines:[],
+              unresolvedThreadsAvailable:true,unresolvedThreadCount:0};
+            const policy={minimumApproverCount:1,requiredReviewerIds:['group']};
+            const blocker=[{kind:'requiredReviewers',status:'blocked'}];
+            fixture.state.setupNoticeDismissed=true;
+            fixture.state.azure={workItems:[],errors:[],pullRequests:[
+              {...base,id:36475,title:'Message fourni pour PR 36475',policyBlockers:blocker,requiredReviewerPolicies:[policy],
+                requiredReviewers:[{id:'group',displayName:'[fstq]\\\\Développeurs principaux',isContainer:true,vote:0}]},
+              {...base,id:90001,title:'Exemple simulé — personne',policyBlockers:blocker,requiredReviewerPolicies:[policy],
+                requiredReviewers:[{id:'group',displayName:'Marie',isContainer:false,vote:0}]},
+              {...base,id:90002,title:'Exemple simulé — approbations',approvalCount:1,requiredApprovals:3,
+                policyBlockers:[{kind:'approvals',status:'blocked'}]}
+            ]};
+            fixture.renderOverview({refresh:false});
+            window.copyStatuses=[...document.querySelectorAll('.pr-active .pr-review-row')]
+              .map(row=>row.querySelector('.pr-status-text'));
+            window.copyAfterMarkup=copyStatuses.map(status=>status.innerHTML);
+            window.copyTitles=copyStatuses.map(status=>status.title);
+            const label=document.createElement('p');label.className='sub';label.id='copy-comparison-caption';
+            label.textContent='Après — exemples locaux; PR 36475 selon le message fourni, autres PR simulées.';
+            document.querySelector('.main').prepend(label);
+          })()`);
+          expect(await evaluate('copyStatuses.map(status=>status.textContent)')).toEqual(copyAfter);
+          expect(await evaluate('copyStatuses.every(status=>status.getAttribute("aria-label")===status.title && status.tabIndex===0)')).toBe(true);
+          await send('Input.dispatchKeyEvent', {type:'keyDown',key:'Tab',code:'Tab',windowsVirtualKeyCode:9});
+          await send('Input.dispatchKeyEvent', {type:'keyUp',key:'Tab',code:'Tab',windowsVirtualKeyCode:9});
+          await evaluate('copyStatuses[0].focus()');
+          expect(await evaluate('getComputedStyle(document.activeElement).outlineStyle')).toBe('solid');
+          expect(await evaluate('document.documentElement.scrollWidth<=innerWidth')).toBe(true);
+          await evaluate('document.activeElement.blur();window.scrollTo(0,0)');
+          await send('Input.dispatchMouseEvent', {type:'mouseMoved',x:1,y:1});
+          for (const stage of ['before','after']) {
+            await evaluate(`(() => {
+              const before=${stage === 'before'};
+              copyStatuses.forEach((status,index)=>{
+                if(before && index!==0) status.textContent=${JSON.stringify(copyBefore)}[index];
+                else status.innerHTML=copyAfterMarkup[index];
+                const text=before ? ${JSON.stringify(copyBefore)}[index] : copyTitles[index];
+                status.title=text;status.setAttribute('aria-label',text);
+              });
+              document.querySelector('#copy-comparison-caption').textContent=before
+                ? 'Avant — textes antérieurs reconstitués sur des exemples locaux.'
+                : 'Après — exemples locaux; PR 36475 selon le message fourni, autres PR simulées.';
+            })()`);
+            expect(await evaluate('copyStatuses.map(status=>status.textContent)')).toEqual(stage === 'before' ? copyBefore : copyAfter);
+            if (process.env.DRAGON_PR_COPY_SHOTS) {
+              const metrics=await send('Page.getLayoutMetrics') as {cssContentSize:{height:number}};
+              const image=await send('Page.captureScreenshot',{format:'png',captureBeyondViewport:true,
+                clip:{x:0,y:0,width,height:Math.ceil(metrics.cssContentSize.height),scale:1}}) as {data:string};
+              writeFileSync(join(process.env.DRAGON_PR_COPY_SHOTS,`pr-missing-${stage}-${width}-${theme}.png`),Buffer.from(image.data,'base64'));
+            }
+          }
+        }
+      }
+      await evaluate(`(() => {
+        if(copyPreviousMotion===null) document.documentElement.removeAttribute('data-motion');
+        else document.documentElement.setAttribute('data-motion',copyPreviousMotion);
+      })()`);
       // Même tuile et même grille que Stats, avec données locales et sans connexion Azure.
       for (const width of [1920, 1325, 1000, 390]) {
         await send('Emulation.setDeviceMetricsOverride', { width, height: 844, deviceScaleFactor: 1, mobile: false });
@@ -172,7 +256,7 @@ describe.skipIf(!browserPath)('actions de PR dans un navigateur local', () => {
               outline: getComputedStyle(tile).outlineStyle, text: tip.textContent };
           })()`);
           expect(state).toMatchObject({ focused: true, visible: true, inside: true, outline: 'solid' });
-          expect(state.text).toContain('Les tâches d’un même parent comptent pour une seule mission.');
+          expect(state.text).toContain('qui ne sont plus dans ta cour');
           await send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
           expect(await evaluate('document.querySelector("#stats-mission-tip").hidden')).toBe(true);
           await evaluate('document.activeElement.blur()');
@@ -733,14 +817,14 @@ describe.skipIf(!browserPath)('actions de PR dans un navigateur local', () => {
       }>(`(() => {
         const cards=[...document.querySelectorAll('.feature-entry')], boxes=cards.map(c=>c.getBoundingClientRect());
         const contained=cards.every((card,i) => {
-          const r=boxes[i], description=card.querySelector('.feature-description');
+          const r=boxes[i], description=card.querySelector('.ui-switch-description');
           const range=document.createRange(); range.selectNodeContents(description);
           const text=range.getBoundingClientRect(), style=getComputedStyle(description);
           return card.scrollWidth<=card.clientWidth && card.scrollHeight<=card.clientHeight
             && description.scrollWidth<=description.clientWidth && description.scrollHeight<=description.clientHeight
             && style.textOverflow!=='ellipsis' && style.webkitLineClamp==='none'
             && text.left>=r.left-1 && text.right<=r.right+1 && text.bottom<=r.bottom+1
-            && [...card.querySelectorAll('.feature-option, .feature-configuration, .feature-configuration button')].every(child=>{
+            && [...card.querySelectorAll('.ui-switch, .feature-configuration, .feature-configuration button')].every(child=>{
               const b=child.getBoundingClientRect();
               return b.left>=r.left-1 && b.right<=r.right+1 && b.bottom<=r.bottom+1;
             });
@@ -1018,21 +1102,20 @@ describe.skipIf(!browserPath)('actions de PR dans un navigateur local', () => {
         await send('Emulation.setDeviceMetricsOverride', { width, height: 900, deviceScaleFactor: 1, mobile: false });
         for (const theme of ['dark', 'light']) {
           await evaluate(`document.getElementById('app').setAttribute('data-theme', '${theme}')`);
-          await evaluate(`document.querySelector('.nav-item[aria-label="Feature flags"]').focus()`);
+          await evaluate(`document.querySelector('.nav-item[aria-label="IA Feature flags"]').focus()`);
           await key('Enter', 13);
           await viWait(() => evaluate('!!document.querySelector(".features-card [role=switch]")'));
           await evaluate('window.scrollTo(0, 0)');
-          expect(await evaluate('document.querySelector("h1").textContent')).toBe('Feature flags');
+          expect(await evaluate('document.querySelector("h1").textContent')).toBe('IA Feature flags');
           expect(await evaluate('document.querySelector(".features-card strong").textContent')).toBe('Détection automatique des dépôts');
-          expect((await evaluate<string[]>(`[...document.querySelectorAll('.feature-option strong')].map(el => el.textContent).sort()`)))
-            .toEqual(FEATURES.map((feature) => feature.name).sort());
+          expect((await evaluate<string[]>(`[...document.querySelectorAll('.ui-switch strong')].map(el => el.textContent).sort()`)))
+            .toEqual(FEATURES.filter(feature => feature.id !== 'animations').map((feature) => feature.name).sort());
           expect(await evaluate(`(() => {
-            const input = document.querySelector('[aria-label="Animations"]');
-            return input.checked && input.closest('.feature-entry').textContent.includes('préférence système');
+            return !document.querySelector('[aria-label="Animations"]') && [...document.querySelectorAll('.ui-switch-control')].every(input => input.closest('.ui-switch'));
           })()`)).toBe(true);
-          expect(await evaluate('document.querySelector(".nav-item[aria-current=page]").getAttribute("aria-label")')).toBe('Feature flags');
+          expect(await evaluate('document.querySelector(".nav-item[aria-current=page]").getAttribute("aria-label")')).toBe('IA Feature flags');
           expect(await evaluate(`(() => {
-            const nav=document.querySelector('.nav-item[aria-label="Feature flags"]');
+            const nav=document.querySelector('.nav-item[aria-label="IA Feature flags"]');
             return nav.querySelector('svg') !== null && getComputedStyle(nav.querySelector('.label')).display === ${JSON.stringify(width < 700 ? 'none' : 'block')};
           })()`)).toBe(true);
           expect(await evaluate(`(() => {
@@ -1043,8 +1126,8 @@ describe.skipIf(!browserPath)('actions de PR dans un navigateur local', () => {
             });
           })()`)).toBe(true);
           expect(await evaluate(`(() => {
-            const options=[...document.querySelectorAll('.feature-option')];
-            return options.length === ${FEATURES.length} && options.every(option => {
+            const options=[...document.querySelectorAll('.ui-switch')];
+            return options.length === ${FEATURES.filter(feature => feature.id !== 'animations').length} && options.every(option => {
               const label=option.querySelector('strong').getBoundingClientRect(), control=option.querySelector('input').getBoundingClientRect();
               return label.right <= control.left && Math.abs(label.top-control.top) < 8 && option.scrollWidth <= option.clientWidth;
             });
@@ -1056,7 +1139,7 @@ describe.skipIf(!browserPath)('actions de PR dans un navigateur local', () => {
             for (const card of cards) {
               const r=card.getBoundingClientRect();
               if (!card.matches('.card') || card.scrollWidth>card.clientWidth) throw new Error('Case absente ou débordante');
-              for (const child of card.querySelectorAll('.feature-option, .feature-configuration')) {
+              for (const child of card.querySelectorAll('.ui-switch, .feature-configuration')) {
                 const c=child.getBoundingClientRect();
                 if (c.left<r.left || c.right>r.right || c.bottom>r.bottom) throw new Error('Contrôle hors de sa case');
               }
@@ -1126,7 +1209,7 @@ describe.skipIf(!browserPath)('actions de PR dans un navigateur local', () => {
           // Une longue description reste entière ; seule une grille multicolonne étire ses pairs.
           const otherHeight = await evaluate<number>('document.querySelectorAll(".feature-entry")[0].getBoundingClientRect().height');
           await evaluate(`(() => {
-            const description=[...document.querySelectorAll('.feature-entry')].find(c=>c.textContent.includes('Investigation automatique des bugs')).querySelector('.feature-description');
+            const description=[...document.querySelectorAll('.feature-entry')].find(c=>c.textContent.includes('Investigation automatique des bugs')).querySelector('.ui-switch-description');
             description.dataset.original=description.textContent;
             description.textContent=description.textContent.repeat(6)+'motSansEspace'.repeat(60);
           })()`);
@@ -1135,7 +1218,7 @@ describe.skipIf(!browserPath)('actions de PR dans un navigateur local', () => {
           if (longGeometry.columns > 1) expect(longGeometry.equalHeights).toBe(true);
           else expect(await evaluate('document.querySelectorAll(".feature-entry")[0].getBoundingClientRect().height')).toBe(otherHeight);
           await evaluate(`(() => {
-            const description=document.querySelector('.feature-description[data-original]');
+            const description=document.querySelector('.ui-switch-description[data-original]');
             description.textContent=description.dataset.original; delete description.dataset.original;
           })()`);
           await evaluate('document.querySelector(\'.nav-item[aria-label="Connexions"]\').focus()');
@@ -1147,13 +1230,13 @@ describe.skipIf(!browserPath)('actions de PR dans un navigateur local', () => {
             const s=getComputedStyle(document.querySelector('.connections-grid .card'));
             return [s.backgroundColor,s.borderTop,s.borderRadius,s.padding];
           })()`)).toEqual(featureSurface);
-          await click('.nav-item[aria-label="Feature flags"]');
+          await click('.nav-item[aria-label="IA Feature flags"]');
           await viWait(() => evaluate('!!document.querySelector(".features-card [role=switch]")'));
           expect(await evaluate('document.querySelector(".features-card [role=switch]").checked')).toBe(!before);
-          await evaluate('featureFixture.single = true; document.querySelector(\'.nav-item[aria-label="Feature flags"]\').click()');
-          await viWait(() => evaluate('document.querySelectorAll(".feature-option").length === 1'));
+          await evaluate('featureFixture.single = true; document.querySelector(\'.nav-item[aria-label="IA Feature flags"]\').click()');
+          await viWait(() => evaluate('document.querySelectorAll(".ui-switch").length === 1'));
           expect(await evaluate(`(() => {
-            const option=document.querySelector('.feature-option'), card=document.querySelector('.features-card');
+            const option=document.querySelector('.ui-switch'), card=document.querySelector('.features-card');
             return card.getBoundingClientRect().width <= 840 && option.scrollWidth <= option.clientWidth;
           })()`)).toBe(true);
           await shot(`feature-flags-single-${width}-${theme}.png`);

@@ -19,7 +19,8 @@ import { defaultBaseBranch, listBaseBranches } from '../implementation-repositor
 import { RepositoryAssociations, type Repository } from '../repository-associations.js';
 import { LocalClones, type CloneResolution } from '../local-clones.js';
 import { compareWorkflowTool, createEvidenceDirectory, isInvestigableType, loadBugReport, logicAppWorkflows, removeEvidenceDirectory } from '../bug-investigation.js';
-import { isLocalJsonRequest } from './local-origin.js';
+import { isLocalHost, isLocalJsonRequest } from './local-origin.js';
+import { WindowsAnimationError, WindowsAnimationSettings } from '../windows-animation-settings.js';
 import { getSetupStatus } from '../setup.js';
 import { StatisticsService } from '../statistics.js';
 import { FEATURES, FeatureFlags, type FeatureId, type FeatureValues } from '../feature-flags.js';
@@ -53,6 +54,7 @@ export interface RouteDeps {
   statistics?: Pick<StatisticsService, 'get' | 'start' | 'clear'>;
   features?: Pick<FeatureFlags, 'get' | 'enabled' | 'set' | 'deploymentTarget'>;
   notes?: Pick<NotesStore, 'list' | 'counts' | 'add' | 'edit' | 'remove'>;
+  windowsAnimations?: Pick<WindowsAnimationSettings, 'get' | 'set'>;
   autoInvestigationPollMs?: number;
   autoDeploymentPollMs?: number;
 }
@@ -103,6 +105,33 @@ export function createApiRouter(deps: RouteDeps): Router {
   const statistics = deps.statistics ?? new StatisticsService();
   const features = deps.features ?? new FeatureFlags();
   const notes = deps.notes ?? new NotesStore();
+  const windowsAnimations = deps.windowsAnimations ?? new WindowsAnimationSettings();
+  const loopbackRequest = (address: string | undefined) => address === '127.0.0.1'
+    || address === '::1' || address === '::ffff:127.0.0.1';
+  router.get('/windows/animations', async (req, res) => {
+    if (!loopbackRequest(req.socket.remoteAddress) || !isLocalHost(req.get('host'))
+      || (req.get('origin') && req.get('origin') !== `http://${req.get('host')}`)) {
+      res.status(403).json({ error: 'Ce réglage est réservé au poste local.' });
+      return;
+    }
+    res.set('Cache-Control', 'no-store');
+    try { res.json(await windowsAnimations.get()); }
+    catch (error) { res.status(error instanceof WindowsAnimationError ? error.status : 500).json({ error: toMessage(error) }); }
+  });
+  router.post('/windows/animations', async (req, res) => {
+    if (!loopbackRequest(req.socket.remoteAddress) || !isLocalJsonRequest(req)) {
+      res.status(403).json({ error: 'Ce réglage est réservé au poste local.' });
+      return;
+    }
+    const parsed = z.object({ enabled: z.boolean(), confirmGlobalChange: z.literal(true) }).strict().safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Confirme explicitement la modification des effets Windows pour toutes les applications.' });
+      return;
+    }
+    res.set('Cache-Control', 'no-store');
+    try { res.json(await windowsAnimations.set(parsed.data.enabled)); }
+    catch (error) { res.status(error instanceof WindowsAnimationError ? error.status : 500).json({ error: toMessage(error) }); }
+  });
   const AUTO_INVESTIGATION_POLL_MS = deps.autoInvestigationPollMs ?? 15_000;
   const knownRepository = (repositoryId: string): Repository | undefined => {
     for (const association of Object.values(repositories.get().items)) {
@@ -861,11 +890,10 @@ export function createApiRouter(deps: RouteDeps): Router {
     const resolution = await localClones.resolve(repository);
     if (resolution.status !== 'found') throw new InvestigationRefused(resolution.reason, 409, 'clone-required');
     const workflows = await (deps.logicAppWorkflows ?? logicAppWorkflows)(resolution.clone);
-    if (!workflows.length) {
-      throw new InvestigationRefused(`Aucun workflow Logic App (workflow.json) dans ${repository.name}. Pour l’instant, l’investigation couvre uniquement les bugs Logic App.`, 409, 'not-logic-app');
-    }
     if (stale()) throw new InvestigationRefused('La connexion Azure DevOps a changé. Actualise les tâches.');
-    return copilot.start(id, async () => (await loadAnalysis(id)).context, 'investigation',
+    // Choose investigation type based on whether Logic App workflows were found
+    const investigationType: 'investigation-logic-app' | 'investigation-microservice' = workflows.length > 0 ? 'investigation-logic-app' : 'investigation-microservice';
+    return copilot.start(id, async () => (await loadAnalysis(id)).context, investigationType,
       async () => ({ repositories: association, azure: await portal.cliAccess() }), undefined,
       async (azure, signal) => {
         const current = await localClones.resolve(repository);
@@ -1337,6 +1365,50 @@ export function createApiRouter(deps: RouteDeps): Router {
       res.json({ sessionId: session.id, displayCommand: command.displayCommand });
     } catch (error) {
       res.status(400).json({ error: toMessage(error) });
+    }
+  });
+
+  router.get('/costs-tracking', async (_req, res) => {
+    res.set('Cache-Control', 'no-store');
+    try {
+      if (!(await connection.status()).connected) {
+        res.status(409).json({ error: 'Connecte Azure DevOps dans Connexions et outils.', code: 'not-connected' });
+        return;
+      }
+      const dashboard = await deps.getDashboard?.();
+      const workItems = dashboard?.workItems ?? [];
+      
+      // Calculate API calls and usage
+      const completedWorkItems = workItems.filter((w) => w.state === 'Completed').length;
+      const activeWorkItems = workItems.filter((w) => ['Active', 'In Progress'].includes(w.state)).length;
+      
+      const metrics = [
+        {
+          label: 'Tâches actives',
+          description: 'Éléments de travail en cours cette semaine',
+          value: activeWorkItems,
+          displayValue: String(activeWorkItems),
+          limitPercent: Math.min(Math.round((activeWorkItems / Math.max(workItems.length, 1)) * 100), 100),
+        },
+        {
+          label: 'Tâches complétées',
+          description: 'Tâches marquées comme terminées',
+          value: completedWorkItems,
+          displayValue: String(completedWorkItems),
+          limitPercent: Math.min(Math.round((completedWorkItems / Math.max(workItems.length, 1)) * 100), 100),
+        },
+        {
+          label: 'Charge de travail',
+          description: `${workItems.length} tâche${workItems.length > 1 ? 's' : ''} totale${workItems.length > 1 ? 's' : ''}`,
+          value: workItems.length,
+          displayValue: String(workItems.length),
+          limitPercent: null,
+        },
+      ];
+      
+      res.json({ metrics });
+    } catch (error) {
+      res.status(500).json({ error: `Impossible de charger le suivi des coûts : ${toMessage(error)}` });
     }
   });
 

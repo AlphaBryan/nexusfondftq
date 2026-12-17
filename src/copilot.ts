@@ -54,8 +54,9 @@ const VERIFICATION_SKILL_PATH = join(HUB_REPO_ROOT, 'skills', 'verification-acti
 const REPOSITORY_SKILL_PATH = join(HUB_REPO_ROOT, 'skills', 'association-depots', 'SKILL.md');
 const DEPLOYMENT_SKILL_PATH = join(HUB_REPO_ROOT, 'skills', 'verification-deploiement', 'SKILL.md');
 const INVESTIGATION_SKILL_PATH = join(HUB_REPO_ROOT, 'skills', 'investigation-logic-app', 'SKILL.md');
+const INVESTIGATION_MICROSERVICE_SKILL_PATH = join(HUB_REPO_ROOT, 'skills', 'investigation-microservice', 'SKILL.md');
 
-export type CopilotJobKind = 'estimation' | 'validation' | 'verification' | 'deploiement' | 'deploiement-pr' | 'investigation';
+export type CopilotJobKind = 'estimation' | 'validation' | 'verification' | 'deploiement' | 'deploiement-pr' | 'investigation' | 'investigation-logic-app' | 'investigation-microservice';
 export type DeploymentEnvironment = 'TI' | 'TI MIG';
 export interface DeploymentContext {
   environment: DeploymentEnvironment;
@@ -86,34 +87,41 @@ export type InvestigationLoader = (azure: AzurePortalCliAccess, signal: AbortSig
 const SKILL_NAMES: Record<CopilotJobKind, string> = {
   estimation: 'estimation-tache', validation: 'validation-analyse', verification: 'verification-active',
   deploiement: 'verification-deploiement', 'deploiement-pr': 'verification-deploiement', investigation: 'investigation-logic-app',
+  'investigation-logic-app': 'investigation-logic-app', 'investigation-microservice': 'investigation-microservice',
 };
 const SKILL_PATHS: Record<CopilotJobKind, string> = {
   estimation: COPILOT_SKILL_PATH, validation: VALIDATION_SKILL_PATH, verification: VERIFICATION_SKILL_PATH,
   deploiement: DEPLOYMENT_SKILL_PATH, 'deploiement-pr': DEPLOYMENT_SKILL_PATH, investigation: INVESTIGATION_SKILL_PATH,
+  'investigation-logic-app': INVESTIGATION_SKILL_PATH, 'investigation-microservice': INVESTIGATION_MICROSERVICE_SKILL_PATH,
 };
 const ACTION_LABELS: Record<CopilotJobKind, string> = {
   estimation: 'Estimation', validation: 'Relecture', verification: 'Vérification active',
   deploiement: 'Vérification du déploiement', 'deploiement-pr': 'Vérification du déploiement', investigation: 'Investigation',
+  'investigation-logic-app': 'Investigation Logic App', 'investigation-microservice': 'Investigation Microservice',
 };
 const CANCEL_MESSAGES: Record<CopilotJobKind, string> = {
   estimation: 'Estimation annulée.', validation: 'Validation annulée.', verification: 'Vérification active annulée.',
   deploiement: 'Vérification du déploiement annulée.', 'deploiement-pr': 'Vérification du déploiement annulée.',
-  investigation: 'Investigation annulée.',
+  investigation: 'Investigation annulée.', 'investigation-logic-app': 'Investigation Logic App annulée.',
+  'investigation-microservice': 'Investigation Microservice annulée.',
 };
 const PROMPT_ACTIONS: Record<CopilotJobKind, string> = {
-  estimation: 'Estime l’effort en heures de la tâche demandée', validation: 'Relis de manière critique la tâche demandée et son contexte',
+  estimation: "Estime l'effort en heures de la tâche demandée", validation: 'Relis de manière critique la tâche demandée et son contexte',
   verification: 'Teste réellement les accès, secrets et contrats pertinents pour la tâche demandée',
   deploiement: 'Vérifie le déploiement', 'deploiement-pr': 'Vérifie le déploiement',
-  investigation: 'Investigue en lecture seule le bug',
+  investigation: 'Investigue en lecture seule le bug', 'investigation-logic-app': "Investigue en lecture seule le bug Logic App",
+  'investigation-microservice': "Investigue en lecture seule le bug Microservice",
 };
 const EMPTY_OUTPUT_LABELS: Record<CopilotJobKind, string> = {
-  estimation: 'd’estimation', validation: 'de validation', verification: 'de vérification',
+  estimation: "d'estimation", validation: 'de validation', verification: 'de vérification',
   deploiement: 'de vérification du déploiement', 'deploiement-pr': 'de vérification du déploiement',
-  investigation: 'd’investigation',
+  investigation: "d'investigation", 'investigation-logic-app': "d'investigation Logic App",
+  'investigation-microservice': "d'investigation Microservice",
 };
 const TIMEOUT_LABELS: Record<CopilotJobKind, string> = {
   estimation: '24 jours', validation: '24 jours', verification: '24 jours',
   deploiement: '24 jours', 'deploiement-pr': '24 jours', investigation: '24 jours',
+  'investigation-logic-app': '24 jours', 'investigation-microservice': '24 jours',
 };
 
 export interface CopilotJob {

@@ -19,6 +19,7 @@ import type { completeAzurePullRequest, prepareAzurePullRequest } from '../azure
 import { PtySessionManager } from './pty-session-manager.js';
 import { createApiRouter } from './routes.js';
 import { PUBLIC_DIR } from '../paths.js';
+import { WindowsAnimationError } from '../windows-animation-settings.js';
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -174,6 +175,11 @@ const baseRepositories = {
   repositoriesFor: vi.fn<RepositoryAssociations['repositoriesFor']>(() => verificationRepositories),
 };
 
+const windowsAnimations = {
+  get: vi.fn(async () => ({ supported: true, enabled: false })),
+  set: vi.fn(async (enabled: boolean) => ({ supported: true, enabled })),
+};
+
 beforeAll(async () => {
   sessions = new PtySessionManager((file, args, options) => {
     spawned.push({ file, args, options });
@@ -190,7 +196,7 @@ beforeAll(async () => {
   app.use(express.json());
   app.use('/api', createApiRouter({ actionsFile, getRepoContext: () => repoContext, sessions, azureAnalysis: analysis, azureConnection: connection, getPullRequestHistory, copilot, azurePortal: portal, repositoryAssociations: baseRepositories,
     getDashboard: async () => ({ accountKey: 'synthetic', workItems: [], contextParents: [], pullRequests: [], errors: [] }),
-    getSetupStatus: async () => setupStatus, statistics, features: memoryFeatures() }));
+    getSetupStatus: async () => setupStatus, statistics, features: memoryFeatures(), windowsAnimations }));
   app.use(express.static(PUBLIC_DIR));
 
   server = app.listen(0, '127.0.0.1');
@@ -202,6 +208,55 @@ beforeAll(async () => {
 
 afterAll(() => {
   server.close();
+});
+
+describe('Windows animation settings API', () => {
+  it('reads status without caching and writes only after explicit global confirmation', async () => {
+    const status = await fetch(`${baseUrl}/api/windows/animations`);
+    expect(status.headers.get('cache-control')).toBe('no-store');
+    expect(await status.json()).toEqual({ supported: true, enabled: false });
+    const response = await fetch(`${baseUrl}/api/windows/animations`, {
+      method: 'POST', headers: { Origin: baseUrl, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ enabled: true, confirmGlobalChange: true }),
+    });
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({ supported: true, enabled: true });
+    expect(windowsAnimations.set).toHaveBeenLastCalledWith(true);
+  });
+
+  it('rejects foreign origins, missing confirmation and arbitrary extra commands without writing', async () => {
+    windowsAnimations.set.mockClear();
+    const foreign = await fetch(`${baseUrl}/api/windows/animations`, { headers: { Origin: 'https://example.invalid' } });
+    expect(foreign.status).toBe(403);
+    for (const origin of [undefined, 'https://example.invalid']) {
+      const response = await fetch(`${baseUrl}/api/windows/animations`, {
+        method: 'POST', headers: { ...(origin ? { Origin: origin } : {}), 'Content-Type': 'application/json' },
+        body: '{"enabled":true,"confirmGlobalChange":true}',
+      });
+      expect(response.status).toBe(403);
+    }
+    for (const body of [
+      { enabled: true }, { enabled: true, confirmGlobalChange: false },
+      { enabled: 'true', confirmGlobalChange: true },
+      { enabled: true, confirmGlobalChange: true, command: 'not-allowed' },
+    ]) {
+      const response = await fetch(`${baseUrl}/api/windows/animations`, {
+        method: 'POST', headers: { Origin: baseUrl, 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+      });
+      expect(response.status).toBe(400);
+    }
+    expect(windowsAnimations.set).not.toHaveBeenCalled();
+  });
+
+  it('surfaces Windows refusal without a success-shaped response', async () => {
+    windowsAnimations.set.mockRejectedValueOnce(new WindowsAnimationError('Windows n’a pas confirmé le réglage.', 409));
+    const response = await fetch(`${baseUrl}/api/windows/animations`, {
+      method: 'POST', headers: { Origin: baseUrl, 'Content-Type': 'application/json' },
+      body: '{"enabled":true,"confirmGlobalChange":true}',
+    });
+    expect(response.status).toBe(409);
+    expect(await response.json()).toEqual({ error: 'Windows n’a pas confirmé le réglage.' });
+  });
 });
 
 describe('Favicon', () => {
@@ -489,7 +544,7 @@ describe('GET /api/state', () => {
         .toMatchObject({ status: 'found', path: clone.path, head: clone.head });
       expect((await post('/api/copilot/workitems/5/investigation', body)).status).toBe(202);
       const [id, , kind, , , loadInvestigation] = start.mock.calls[0]!;
-      expect([id, kind]).toEqual([5, 'investigation']);
+      expect([id, kind]).toEqual([5, 'investigation-logic-app']);
       const setup = await loadInvestigation!(portalAccess, new AbortController().signal);
       try {
         expect(setup).toMatchObject({ clonePath: clone.path, head: clone.head, readRoots: [clone.path, setup.evidenceDirectory] });
