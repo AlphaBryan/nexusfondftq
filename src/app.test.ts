@@ -1282,7 +1282,7 @@ describe('pull requests à réviser', () => {
       .toEqual(['ID', 'Titre', 'Dépôt', 'Commentaires', 'Fusion', 'Actions']);
     const fusion = find(section, (element) => element.className === 'strip pr-review-row')!.children[1]!.children[4]!;
     const status = find(fusion, (element) => element.className === 'pr-status-text pending')!;
-    expect(find(status, (element) => element.textContent === 'Il te manque au minimum : 1 approbation.')).toBeDefined();
+    expect(find(status, (element) => element.textContent === '1 approbation requise')).toBeDefined();
     expect(status.attributes.title).toContain('1/2 approbations');
   });
 
@@ -1296,7 +1296,7 @@ describe('pull requests à réviser', () => {
     }] };
     ui.renderOverview({ refresh: false });
     const status = find(ui.root, (element) => element.className === 'pr-status-text failed')!;
-    for (const reason of ['Conflits', 'Build en échec', 'MR en brouillon', '1 vérification en échec', '1 vérification en cours']) {
+    for (const reason of ['Conflits', 'Build en échec', 'PR en brouillon', '1 vérification en échec', '1 vérification en cours']) {
       expect(status.attributes.title).toContain(reason);
     }
   });
@@ -1315,9 +1315,9 @@ describe('pull requests à réviser', () => {
     const fusion = (id: number) => find(ui.root, (element) => element.className === 'strip pr-review-row'
       && !!find(element, (child) => child.textContent === `!${id}`))!.children[1]!.children[4]!;
     expect(find(fusion(1), (element) => element.className === 'pr-status-text pending')).toBeDefined();
-    expect(find(fusion(1), (element) => element.textContent === 'Il te manque au minimum : 1 approbation.')).toBeDefined();
+    expect(find(fusion(1), (element) => element.textContent === '1 approbation requise')).toBeDefined();
     expect(find(fusion(1), (element) => element.attributes['aria-label']?.includes('1 commentaire à résoudre') ?? false)).toBeDefined();
-    expect(find(fusion(2), (element) => element.textContent === 'Il te manque au minimum : 1 approbation.')).toBeDefined();
+    expect(find(fusion(2), (element) => element.textContent === '1 approbation requise')).toBeDefined();
     expect(find(ui.root, (element) => element.textContent === 'Problème détecté')).toBeUndefined();
   });
 
@@ -1344,27 +1344,28 @@ describe('pull requests à réviser', () => {
         && !!find(element, (child) => child.textContent === `!${id}`))!.children[1]!.children;
       const status = (cell: Element) => find(cell, (element) => element.className.startsWith('pr-status-text'))!;
       expect(status(cells(1)[3]!).children[0]!.textContent).toBe('1 à traiter');
-      expect(status(cells(1)[3]!).attributes.title).toContain('règle des commentaires non satisfaite');
+      expect(status(cells(1)[3]!).attributes.title).toContain('Règle de commentaires non satisfaite');
       const onlyComments = status(cells(1)[4]!);
-      expect(onlyComments.children[0]!.textContent).toBe('Il te manque au minimum : 1 commentaire à résoudre.');
+      expect(onlyComments.children[0]!.textContent).toBe('1 commentaire à résoudre');
       expect(onlyComments.className).toBe('pr-status-text pending');
       expect(onlyComments.attributes['aria-label']).toContain('1 commentaire à résoudre');
       expect(onlyComments.attributes.title).toBe(onlyComments.attributes['aria-label']);
       expect(onlyComments.attributes.tabindex).toBe('0');
       const multiple = status(cells(2)[4]!);
-      expect(multiple.children[0]!.textContent).toBe('Il te manque au minimum : 1 approbation obligatoire.');
+      expect(multiple.children[0]!.textContent).toBe('Réviseurs obligatoires');
+      expect(multiple.attributes.title).toContain('1 approbation requise');
       expect(multiple.attributes.title).toContain('1 commentaire à résoudre');
       expect(multiple.attributes.title).toContain('Élément de travail à lier');
       for (const [id, detail] of [[3, 'Commentaires indisponibles'], [4, 'Aucun commentaire à traiter']] as const) {
         const comment = status(cells(id)[3]!);
-        expect(comment.children[0]!.textContent).toBe('Règle commentaires à vérifier');
+        expect(comment.children[0]!.textContent).toBe('Règle de commentaires non satisfaite');
         expect(comment.attributes.title).toContain(detail);
-        expect(comment.attributes['aria-label']).toContain('règle des commentaires non satisfaite');
+        expect(comment.attributes['aria-label']).toContain('Règle de commentaires non satisfaite');
         expect(find(cells(id)[3]!, (element) => element.className.includes('passed'))).toBeUndefined();
-        expect(status(cells(id)[4]!).children[0]!.textContent).toBe('Règle des commentaires non satisfaite');
+        expect(status(cells(id)[4]!).children[0]!.textContent).toBe('Règle de commentaires non satisfaite');
       }
       expect(find(cells(5)[4]!, (element) => element.attributes['aria-label'] === 'Aucun de mes commentaires ouvert')).toBeDefined();
-      expect(status(cells(5)[5]!).children[0]!.textContent).toBe('Il te manque au minimum : 1 commentaire à résoudre.');
+      expect(status(cells(5)[5]!).children[0]!.textContent).toBe('1 commentaire à résoudre');
     }
   });
 
@@ -1403,11 +1404,11 @@ describe('pull requests à réviser', () => {
       ], requiredReviewers: [group, { id: 'second', displayName: '[fstq]\\Developpeurs principaux', isContainer: true, vote: 0 }] },
       { ...base, id: 16, policyBlockers: blockers,
         requiredReviewerPolicies: [{ minimumApproverCount: 1, requiredReviewerIds: ['group', 'other-group'] }],
-        requiredReviewers: [group, { id: 'other-group', displayName: '[autre]\\Integrateur applicatif', isContainer: true, vote: 0 }] },
+        requiredReviewers: [group, { id: 'other-group', displayName: '[autre]\\Intégrateur applicatif', isContainer: true, vote: 0 }] },
       { ...base, id: 17, requiredApprovals: 2, policyBlockers: blockers,
         requiredReviewerPolicies: [{ minimumApproverCount: 2, requiredReviewerIds: ['group', 'approved-group'] }],
         requiredReviewers: [group, { id: 'approved-group', displayName: 'Groupe déjà approuvé', isContainer: true, vote: 10 }] },
-      { ...base, id: 18, policyBlockers: blockers, requiredReviewerPolicies: [policy, { minimumApproverCount: 1, requiredReviewerIds: ['second'] }],
+      { ...base, id: 18, policyBlockers: blockers, requiredReviewerPolicies: [{ minimumApproverCount: 1, requiredReviewerIds: ['second'] }, policy],
         requiredReviewers: [group, { id: 'second', displayName: '[fstq]\\Developpeurs principaux', isContainer: true, vote: 0 }] },
       { ...base, id: 19, policyBlockers: blockers, requiredReviewerPolicies: [{ minimumApproverCount: 2, requiredReviewerIds: ['group'] }],
         requiredReviewers: [group] },
@@ -1420,6 +1421,12 @@ describe('pull requests à réviser', () => {
         displayName: '[fstq]\\Un nom de groupe particulièrement long pour vérifier le retour à la ligne sans modifier son identité' }] },
       { ...base, id: 25, approvalCount: 1, requiredApprovals: 2, policyBlockers: blockers,
         requiredReviewerPolicies: [{ minimumApproverCount: 2, requiredReviewerIds: ['group'] }], requiredReviewers: [group] },
+      { ...base, id: 26, policyBlockers: blockers, requiredReviewerPolicies: [policy, { minimumApproverCount: 1, requiredReviewerIds: ['unknown'] }],
+        requiredReviewers: [group] },
+      { ...base, id: 27, approvalCount: undefined, requiredApprovals: 3, policyBlockers: blockers,
+        reviewerVotes: { ...base.reviewerVotes, approved: 1 }, requiredReviewerPolicies: [policy], requiredReviewers: [group] },
+      { ...base, id: 28, policyBlockers: blockers, requiredReviewerPolicies: [policy],
+        reviewerVotes: { ...base.reviewerVotes, approved: 1 }, requiredReviewers: [group] },
     ] };
     ui.renderOverview({ refresh: false });
     const cells = (id: number) => find(ui.root, (element) => element.className === 'strip pr-review-row'
@@ -1428,47 +1435,49 @@ describe('pull requests à réviser', () => {
     const textOf = (element: Element): string => element.tag === '#text' ? element.textContent : element.children.map(textOf).join('');
     const visible = (id: number, index = 4) => textOf(status(id, index).children[0]!);
     expect(visible(1, 3)).toBe('1 à traiter');
-    expect(visible(1)).toBe('Il te manque au minimum : 1 approbation de « Integrateur applicatif ».');
-    expect(status(1).children[0]!.children.filter((element) => element.tag === 'strong').map(textOf)).toEqual(['1 approbation']);
-    expect(visible(2)).toBe('Il te manque au minimum : 1 approbation de la personne « Marie ».');
-    expect(visible(3)).toBe('Approbations obligatoires en attente');
-    expect(visible(4)).toBe('Approbations obligatoires en attente');
-    expect(visible(5)).toBe('Il te manque au minimum : 1 approbation de « Integrateur applicatif » et 1 approbation de la personne « Marie ».');
+    expect(visible(1)).toBe('1 intégrateur applicatif doit approuver');
+    expect(status(1).children[0]!.children.filter((element) => element.tag === 'strong').map(textOf)).toEqual(['1 intégrateur applicatif']);
+    expect(visible(2)).toBe('« Marie » doit approuver');
+    expect(visible(3)).toBe('Réviseurs obligatoires');
+    expect(visible(4)).toBe('Réviseurs obligatoires');
+    expect(visible(5)).toBe('1 intégrateur applicatif et « Marie » doivent approuver');
     expect(visible(6)).toBe(visible(1));
     expect(visible(7)).toBe('Conflits');
     expect(visible(8)).toBe('Build en échec');
     expect(visible(9)).toBe('Élément de travail à lier');
     expect(visible(10, 5)).toBe(visible(1));
-    expect(visible(11)).toBe('Approbations obligatoires en attente');
+    expect(visible(11)).toBe('Réviseurs obligatoires');
     expect(visible(12)).toBe(visible(1));
     expect(visible(13)).toBe('Rejetée par un réviseur');
-    expect(visible(14)).toBe('Règle des approbations non satisfaite');
-    expect(visible(15)).toBe('Il te manque au minimum : approbation(s) obligatoire(s) de « Integrateur applicatif » et approbation(s) obligatoire(s) de « Developpeurs principaux ».');
-    expect(visible(15)).not.toMatch(/[12] approbation/);
+    expect(visible(14)).toBe('Approbations à vérifier');
+    expect(visible(15)).toBe('Approbation requise : intégrateur applicatif et développeur principal');
     expect(status(15).attributes.title!.match(/Règle de réviseurs obligatoires/g)).toHaveLength(2);
-    expect(visible(16)).toBe('Il te manque au minimum : approbation(s) obligatoire(s) de « [fstq]\\Integrateur applicatif » et approbation(s) obligatoire(s) de « [autre]\\Integrateur applicatif ».');
-    expect(visible(16)).not.toMatch(/[12] approbation/);
-    expect(visible(17)).toBe('Il te manque au minimum : approbation(s) obligatoire(s) de « Integrateur applicatif ».');
+    expect(visible(16)).toBe('Approbation requise : groupe « [fstq]\\Integrateur applicatif » et groupe « [autre]\\Intégrateur applicatif »');
+    expect(visible(17)).toBe('Approbation requise : intégrateur applicatif');
     expect(visible(17)).not.toContain('Groupe déjà approuvé');
-    expect(visible(18)).toBe('Il te manque au minimum : 1 approbation de « Integrateur applicatif » et 1 approbation de « Developpeurs principaux ».');
-    expect(status(18).children[0]!.children.filter((element) => element.tag === 'strong').map(textOf)).toEqual(['1 approbation', '1 approbation']);
-    expect(visible(19)).toBe('Il te manque au minimum : 2 approbations de « Integrateur applicatif ».');
-    expect(status(19).children[0]!.children.filter((element) => element.tag === 'strong').map(textOf)).toEqual(['2 approbations']);
-    expect(visible(20)).toBe('Il te manque au minimum : approbation(s) obligatoire(s) de « Integrateur applicatif ».');
-    expect(visible(21)).toBe('Il te manque au minimum : 1 approbation du réviseur « [fstq]\\Integrateur applicatif ».');
-    expect(visible(22)).toBe('Approbations obligatoires en attente');
-    expect(visible(23)).toBe('Il te manque au minimum : 2 approbations de « Integrateur applicatif ».');
-    expect(status(23).children[0]!.children.filter((element) => element.tag === 'strong').map(textOf)).toEqual(['2 approbations']);
+    expect(visible(18)).toBe('1 développeur principal et 1 intégrateur applicatif doivent approuver');
+    expect(status(18).children[0]!.children.filter((element) => element.tag === 'strong').map(textOf)).toEqual(['1 développeur principal', '1 intégrateur applicatif']);
+    expect(visible(19)).toBe('2 intégrateurs applicatifs doivent approuver');
+    expect(visible(20)).toBe(visible(17));
+    expect(visible(21)).toBe('1 approbation requise du réviseur « [fstq]\\Integrateur applicatif »');
+    expect(visible(22)).toBe('Réviseurs obligatoires');
+    expect(visible(23)).toBe(visible(19));
     expect(visible(24)).toContain('Un nom de groupe particulièrement long pour vérifier le retour à la ligne sans modifier son identité');
-    expect(visible(25)).toBe('Il te manque au minimum : approbation(s) obligatoire(s) de « Integrateur applicatif ».');
-    expect(visible(25)).not.toMatch(/[12] approbation/);
-    expect(status(25).attributes.title).toContain('Il te manque au minimum : 1 approbation.');
+    expect(visible(25)).toBe(visible(17));
+    expect(status(25).attributes.title).toContain('1 approbation requise');
     expect(status(25).attributes.title).toContain('1/2 approbations');
-    for (const id of [1, 5, 6, 10]) {
+    expect(visible(26)).toBe(visible(17));
+    expect(status(26).attributes.title).toContain('nom indisponible');
+    expect(visible(27)).toBe(visible(17));
+    expect(status(27).attributes.title).toContain('Approbations à vérifier');
+    expect(status(27).attributes.title).not.toContain('2 approbations requises');
+    expect(visible(28)).toBe(visible(17));
+    for (const id of [1, 5, 6, 10, 18, 19, 25, 26]) {
       const detail = status(id, id === 10 ? 5 : 4);
       expect(detail.attributes.tabindex).toBe('0');
       expect(detail.attributes['aria-label']).toBe(detail.attributes.title);
-      for (const text of ['1 commentaire à résoudre', 'Élément de travail à lier', 'minimum 1 approbation', 'groupe [fstq]\\Integrateur applicatif']) {
+      expect(detail.attributes.title?.startsWith(visible(id, id === 10 ? 5 : 4))).toBe(true);
+      for (const text of ['1 commentaire à résoudre', 'Élément de travail à lier', 'groupe [fstq]\\Integrateur applicatif']) {
         expect(detail.attributes.title).toContain(text);
       }
       expect(detail.children[0]!.textContent).not.toContain('autre blocage');
@@ -1476,7 +1485,7 @@ describe('pull requests à réviser', () => {
     expect(status(5).attributes.title).toContain('Marie');
     expect(status(8).attributes.title).toContain('Build en échec');
     expect(status(16).attributes.title).toContain('groupe [fstq]\\Integrateur applicatif');
-    expect(status(16).attributes.title).toContain('groupe [autre]\\Integrateur applicatif');
+    expect(status(16).attributes.title).toContain('groupe [autre]\\Intégrateur applicatif');
   });
 
   it('uniformise les besoins chiffrés dans chaque vue PR sans inventer les minimums inconnus', () => {
@@ -1501,13 +1510,13 @@ describe('pull requests à réviser', () => {
       { ...base, id: 90006, requiredApprovals: 3, policyBlockers: reviewerBlocker },
     ];
     const expected = [
-      'Il te manque au minimum : 1 approbation de « Développeurs principaux ».',
-      'Il te manque au minimum : 1 approbation de la personne « Marie ».',
-      'Il te manque au minimum : 2 approbations.',
-      'Il te manque au minimum : 2 commentaires à résoudre.',
-      'Il te manque au minimum : approbation(s) obligatoire(s) de « Développeurs principaux ».',
+      '1 développeur principal doit approuver',
+      '« Marie » doit approuver',
+      '2 approbations requises',
+      '2 commentaires à résoudre',
+      'Approbation requise : développeur principal',
       'Build en échec',
-      'Il te manque au minimum : 3 approbations obligatoires.',
+      'Réviseurs obligatoires',
     ];
     const textOf = (element: Element): string => element.tag === '#text' ? element.textContent : element.children.map(textOf).join('');
     for (const review of [false, true]) {
@@ -1521,7 +1530,7 @@ describe('pull requests à réviser', () => {
           expect(textOf(status.children[0]!)).toBe(expected[index]);
           expect(status.attributes.title).toContain(expected[index]);
           expect(status.attributes['aria-label']).toBe(status.attributes.title);
-          expect(status.attributes.title).not.toMatch(/Il vous manque|(?:^| · )Manque |Minimum \d+ approbation.*requise/);
+          expect(status.attributes.title).not.toMatch(/Il te manque|approbation\(s\) obligatoire\(s\)/);
         });
       }
     }
@@ -1560,7 +1569,7 @@ describe('pull requests à réviser', () => {
     expect(find(row(1), (element) => element.attributes['aria-label'] === 'Aucun commentaire à traiter')).toBeDefined();
     expect(find(row(1), (element) => (element.attributes['aria-label']?.startsWith('Fusion possible :') ?? false))).toBeDefined();
     expect(find(row(2), (element) => element.attributes.title === 'Commentaires indisponibles')).toBeDefined();
-    expect(find(row(2), (element) => (element.attributes.title?.startsWith('À vérifier :') ?? false))).toBeDefined();
+    expect(find(row(2), (element) => (element.attributes.title?.startsWith('Fusion à vérifier :') ?? false))).toBeDefined();
   });
 
   it('reconnaît les politiques approuvées sans exiger de contrôles facultatifs, mais refuse le vert si un signal est bloqué ou incomplet', () => {
@@ -4943,7 +4952,7 @@ describe('navigation du tableau de bord', () => {
     expect(all).toBeDefined();
     all!.listeners.click!();
     expect(ids(rack().children.slice(1))).toEqual(['#2', '#4', '#10', '#3', '#99']);
-    expect(find(rack().children[5]!, (element) => element.textContent === 'Date inconnue')).toBeDefined();
+    expect(find(rack().children[5]!, (element) => element.className === 'clip')).toBeDefined();
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
@@ -5006,7 +5015,7 @@ describe('navigation du tableau de bord', () => {
     expect(find(children, (element) => element.textContent === '#14')).toBeDefined();
     expect(find(parent!.children[0]!, (element) => (element.attributes['aria-label'] || '').startsWith('Analyse de #10 :'))).toBeDefined();
     expect(find(children, (element) => (element.attributes['aria-label'] || '').startsWith('Analyse de #11 :'))).toBeUndefined();
-    const toggle = find(parent!, (element) => element.className === 'work-item-toggle')!;
+    const toggle = find(parent!, (element) => element.className === 'work-item-disclosure')!;
     const title = find(parent!, (element) => element.className === 'c-title')!;
     const titleButton = find(title, (element) => element.className === 'work-item-title-link' && element.tag === 'button')!;
     expect(titleButton?.tag).toBe('button');
@@ -5016,7 +5025,7 @@ describe('navigation du tableau de bord', () => {
     const childId = find(children, (element) => element.tag === 'a' && element.attributes.href === 'https://example.com/11')!;
     expect(childId.children[0]?.textContent).toBe('#11');
     expect(find(parent!, (element) => element.tag === 'button' && element.children.some((child) => child.textContent === 'Analyse'))).toBeUndefined();
-    expect(toggle).toBeDefined();
+    expect(toggle.attributes['aria-expanded']).toBe('false');
     toggle.listeners.click!();
     expect(children.hidden).toBe(false);
     expect(toggle.attributes['aria-expanded']).toBe('true');
@@ -6185,9 +6194,14 @@ describe('notes personnelles', () => {
   const work = { id: 501, title: 'Tâche locale', state: 'Active', project: 'Projet', url: 'https://example.com', changedDate: '2026-12-10T12:00:00Z' };
   const pr = { id: 42, title: 'PR locale', project: 'Projet', repository: 'Dépôt', url: 'https://example.com', commentCount: 0 };
   const note = { id: 'n1', text: 'Première ligne\nDeuxième ligne', day: '2026-12-10', createdAt: '2026-12-10T12:00:00Z', updatedAt: '2026-12-10T12:00:00Z' };
-  it('aligne les actions en dernière colonne pour les tâches, avec ou sans sous-tâche', () => {
+  it('aligne les actions sans colonne Modifié et conserve le chevron dans les deux vues', () => {
     const ui = app(vi.fn());
-    ui.state.azure = { workItems: [{ ...work, type: 'User Story' }, { ...work, id: 502, type: 'Task', parentId: 501 }], pullRequests: [], errors: [] };
+    const recent = new Date().toISOString();
+    const old = new Date(Date.now() - 15 * 86_400_000).toISOString();
+    ui.state.azure = {
+      workItems: [{ ...work, type: 'User Story', changedDate: recent }, { ...work, id: 502, type: 'Task', parentId: 501, changedDate: old }],
+      pullRequests: [], errors: [],
+    };
     for (const focus of [undefined, 'workitems'] as const) {
       ui.renderOverview({ focus, refresh: false });
       const section = find(ui.root, (el) => el.className === (focus ? 'work-items-repositories' : 'work-items-overview'))!;
@@ -6195,14 +6209,35 @@ describe('notes personnelles', () => {
       expect(region.attributes.tabindex).toBe('0');
       const header = find(region, (el) => el.className === 'rack-head')!;
       expect(header.children[header.children.length - 1]!.children[0]?.textContent).toBe('Actions');
+      expect(find(region, (el) => el.className === 'c-when')).toBeUndefined();
+      if (!focus) expect(header.children.map((cell) => cell.children[0]?.textContent)).toEqual(['ID', 'Titre', 'État', 'Actions']);
       for (const id of [501, 502]) {
         const row = find(region, (el) => el.className === 'strip' && !!find(el, (child) => child.textContent === `#${id}`))!;
+        expect(row.children[0]!.className).toBe(id === 501 ? 'clip new' : 'clip stale');
         const cells = row.children[1]!.children;
         expect(cells).toHaveLength(header.children.length);
         expect(cells[cells.length - 1]!.className).toBe('c-actions');
         expect(find(cells[1]!, (el) => el.className === 'note-button')).toBeUndefined();
         expect(find(cells[cells.length - 1]!, (el) => el.className === 'note-button')).toBeDefined();
       }
+      const line = find(region, (el) => el.className === 'work-item-title-line')!;
+      const [title, toggle] = line.children;
+      expect(title?.attributes['aria-label']).toBe('Analyse de #501 : Tâche locale');
+      expect(toggle?.tag).toBe('button');
+      expect(toggle?.children.map((el) => el.tag)).toEqual(['svg']);
+      expect(toggle?.attributes['aria-label']).toBe('1 sous-tâche pour #501');
+      expect(toggle?.attributes.title).toBe(toggle?.attributes['aria-label']);
+      const children = find(region, (el) => el.className === 'work-item-children')!;
+      expect(toggle?.attributes['aria-controls']).toBe(children.attributes.id);
+      expect(find(children, (el) => el.className === 'work-item-disclosure')).toBeUndefined();
+      // L'état ouvert dans l'Overview est conservé dans la vue dédiée.
+      expect(children.hidden).toBe(!focus);
+      expect(toggle?.attributes['aria-expanded']).toBe(String(Boolean(focus)));
+      toggle!.focus();
+      toggle!.listeners.click!();
+      expect(children.hidden).toBe(Boolean(focus));
+      expect(toggle?.attributes['aria-expanded']).toBe(String(!focus));
+      expect(Element.activeElement).toBe(toggle);
     }
   });
   it('conserve une cellule vide couvrant toutes les colonnes du tableau conditionnel', () => {

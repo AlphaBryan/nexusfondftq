@@ -10,7 +10,7 @@ Dans le guide, une étoile signale une fonctionnalité en vedette ; **Nouveau** 
 
 L'**Overview** propose seulement **Dans ma cour** (par défaut) et **Testable par l’analyste** ; la liste des tâches n'y affiche pas le projet. Dans **Éléments de travail**, **Autres filtres** donne accès à **Tous** et aux filtres par état ; le filtre sélectionné reste indiqué lorsque cette section est repliée. Les deux vues conservent leur sélection séparément pendant la session.
 
-Les éléments assignés de type **Task** sont regroupés sous leur parent Azure DevOps, même si ce parent est assigné à une autre personne. Seules les sous-tâches assignées à l'identité connectée sont affichées ; le bouton **Sous-tâches** les déplie. Les autres liens de hiérarchie ne sont pas regroupés. Si un parent est inaccessible, son numéro reste visible et l'interface indique l'erreur.
+Les éléments assignés de type **Task** sont regroupés sous leur parent Azure DevOps, même si ce parent est assigné à une autre personne. Seules les sous-tâches assignées à l'identité connectée sont affichées ; le chevron à côté du titre les déplie. Les autres liens de hiérarchie ne sont pas regroupés. Si un parent est inaccessible, son numéro reste visible et l'interface indique l'erreur.
 
 Les groupes sont triés du plus récemment mis à jour au plus ancien selon la date du parent affiché. Les sous-tâches sont triées de la même façon dans leur groupe. Les dates inconnues sont indiquées et placées en dernier.
 

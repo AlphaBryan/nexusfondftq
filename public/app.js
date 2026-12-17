@@ -199,6 +199,7 @@ const ICONS = {
   refresh: '<path d="M16.5 7A7 7 0 1 0 17 12M16.5 2.5V7H12"/>',
   check: '<circle cx="10" cy="10" r="7.5"/><path d="m6.5 10 2.5 2.5 4.5-5"/>',
   cross: '<circle cx="10" cy="10" r="7.5"/><path d="m7 7 6 6M13 7l-6 6"/>',
+  chevron: '<path d="m8 5 5 5-5 5"/>',
   clock: '<circle cx="10" cy="10" r="7.5"/><path d="M10 5.5V10l3 2"/>',
   info: '<circle cx="10" cy="10" r="7.5"/><path d="M10 9v5M10 6v.2"/>',
   sun: '<circle cx="10" cy="10" r="3.5"/><path d="M10 1.5v2M10 16.5v2M1.5 10h2M16.5 10h2M4 4l1.4 1.4M14.6 14.6 16 16M16 4l-1.4 1.4M5.4 14.6 4 16"/>',
@@ -1319,7 +1320,7 @@ const HELP_TOPICS = [
   ]],
   ['Retrouver mon travail et mes pull requests', [
     'Overview résume les tâches dans ta cour, les éléments testables et les PR actives. Dans Éléments de travail, filtre aussi par état ou affiche tous les groupes.',
-    'Déplie Sous-tâches pour voir celles qui te sont assignées. Le lien du numéro ouvre Azure DevOps ; le titre d’une tâche principale ouvre son analyse dans Dragon Board.',
+    'Utilise le chevron à côté du titre pour voir les sous-tâches qui te sont assignées. Le lien du numéro ouvre Azure DevOps ; le titre d’une tâche principale ouvre son analyse dans Dragon Board.',
     'Les points et compteurs signalent les nouveautés non lues. Ouvrir la tâche, son analyse ou la PR concernée marque les versions consultées comme lues.',
     'Sur les lignes qui regroupent plusieurs commandes, survole Actions ou active le bouton pour les afficher ; Échap ferme les actions. Le nombre indique les notes personnelles.',
     'Pull requests réunit celles que tu as créées et celles qui te sont assignées pour revue. Les statuts CI, les politiques de fusion et ton vote sont affichés lorsqu’Azure les fournit ; une indisponibilité reste signalée.',
@@ -3851,14 +3852,6 @@ function daysSince(iso) {
   return (Date.now() - Date.parse(iso)) / 86_400_000;
 }
 
-function relativeTime(iso) {
-  const days = daysSince(iso);
-  if (!Number.isFinite(days)) return 'Date inconnue';
-  if (days < 1) return "aujourd'hui";
-  if (days < 2) return 'hier';
-  return `il y a ${Math.floor(days)} j`;
-}
-
 function itemFlag(iso) {
   const days = daysSince(iso);
   if (!Number.isFinite(days)) return 'quiet';
@@ -4335,10 +4328,11 @@ function renderRackRow(item, contextOnly = false, toggle = null, group = { item,
     onclick: () => openLinkedPullRequests(item, linkedPrs.actionTrigger),
   }, 'PR liées');
   const creator = showRepositories && !isSubtask && item.type ? renderSubtaskCreator(item) : null;
-  const titleContent = [titleLink, ...(toggle ? [toggle] : []), effortIndicator];
+  const titleLine = toggle ? h('span', { class: 'work-item-title-line' }, [titleLink, toggle]) : titleLink;
   
   // Créer l'élément de la dernière note (sera rempli asynchronement)
   const lastNoteSpan = h('span', { class: 'work-item-last-note' });
+  lastNoteSpan.hidden = true;
   
   // Charger la note de façon asynchrone (retardée via Promise pour après le rendu et le chargement des comptages)
   Promise.resolve().then(async () => {
@@ -4370,7 +4364,7 @@ function renderRackRow(item, contextOnly = false, toggle = null, group = { item,
     href: null,
     cells: [
       h('span', { class: 'c-id' }, [idLink, indicator]),
-      h('span', { class: 'c-title' }, [h('div', { class: 'work-item-title-wrapper' }, [...titleContent, lastNoteSpan])]),
+      h('span', { class: 'c-title' }, [h('div', { class: 'work-item-title-wrapper' }, [titleLine, effortIndicator, lastNoteSpan])]),
       ...(showRepositories ? [renderRepositoryCell(item)] : []),
       ...(showRepositories ? [h('span', { class: 'c-analyst', title: 'Créateur de l’élément dans Azure DevOps' }, item.createdBy || 'Indisponible')] : []),
       ...(showRepositories ? [h('span', { class: 'c-workload', ...(!isSubtask ? { title: 'Suggestion basée uniquement sur le titre' } : {}) },
@@ -4378,7 +4372,6 @@ function renderRackRow(item, contextOnly = false, toggle = null, group = { item,
       h('span', { class: 'c-state' }, item.state),
       ...(showRepositories ? [h('span', { class: 'c-investigation' }, isInvestigableType(item.type) ? renderInvestigationControl(item) : '')] : []),
       ...(showRepositories ? renderTimeCells(group, isSubtask) : []),
-      h('span', { class: 'c-when' }, relativeTime(item.changedDate)),
       h('span', { class: 'c-actions' }, [renderRowActions(`#${item.id}`, [
         ...(creator ? [creator.button] : []), note, linkedPrs,
         ...(showRepositories && !isSubtask ? renderRepositoryActions(item) : []),
@@ -5071,20 +5064,27 @@ function renderWorkItemGroup(node, showRepositories = false, isSubtask = false) 
   if (!node.children.length) return h('div', { class: rowClass }, renderRackRow(node.item, node.contextOnly, null, node, showRepositories, isSubtask));
 
   const expanded = state.expandedWorkItems.has(node.item.id);
-  const children = h('div', { class: 'work-item-children' }, node.children.map((child) => renderWorkItemGroup(child, showRepositories, true)));
+  const childrenId = `work-item-children-${node.item.id}`;
+  const children = h('div', { class: 'work-item-children', id: childrenId }, node.children.map((child) => renderWorkItemGroup(child, showRepositories, true)));
   children.hidden = !expanded;
+  const count = node.children.length;
+  const label = `${count} sous-tâche${count === 1 ? '' : 's'} pour #${node.item.id}`;
+  const chevron = icon('chevron', { size: 16 });
+  chevron.setAttribute('aria-hidden', 'true');
   const toggle = h('button', {
     type: 'button',
-    class: 'work-item-toggle',
+    class: 'work-item-disclosure',
     'aria-expanded': String(expanded),
-    'aria-label': `Sous-tâches de #${node.item.id}`,
+    'aria-controls': childrenId,
+    'aria-label': label,
+    title: label,
     onclick: () => {
       children.hidden = !children.hidden;
       toggle.setAttribute('aria-expanded', String(!children.hidden));
       if (children.hidden) state.expandedWorkItems.delete(node.item.id);
       else state.expandedWorkItems.add(node.item.id);
     },
-  }, `Sous-tâches (${node.children.length})`);
+  }, chevron);
   return h('div', { class: 'work-item-group' }, [
     h('div', { class: rowClass }, [renderRackRow(node.item, node.contextOnly, toggle, node, showRepositories, isSubtask)]),
     children,
@@ -5575,19 +5575,27 @@ function renderOverview({ focus, refresh = true } = {}) {
       const knownCheckStates = new Set(['notApplicable', 'notSet', 'pending', 'succeeded', 'failed', 'error', 'canceled', 'cancelled', 'notFound', 'unknown']);
       const unknownChecks = (pr.checks ?? []).filter((check) => check.state === 'unknown' || !knownCheckStates.has(check.state));
       const observedChecks = (pr.checks ?? []).filter((check) => !['notApplicable', 'notSet', 'notFound', 'unknown'].includes(check.state));
-      const mergeLabel = pr.isDraft ? { text: 'MR en brouillon', className: 'pending' }
-        : pr.mergeStatus === 'conflicts' ? { text: 'Conflits', className: 'failed' }
-          : pr.mergeStatus === 'rejected' || pr.mergeStatus === 'failure' ? { text: 'Fusion bloquée', className: 'failed' }
-            : pr.policyStatus === 'blocked' ? { text: 'Politiques non satisfaites', className: 'failed' }
-              : pr.policyStatus === 'pending' ? { text: 'Politiques en cours', className: 'pending' }
-                : pr.mergeStatus === 'queued' ? { text: 'Calcul de fusion en cours', className: 'pending' }
+      const draft = { text: 'PR en brouillon', className: 'pending' };
+      const conflicts = { text: 'Conflits', className: 'failed' };
+      const azureRefusal = { text: 'Fusion refusée par Azure', className: 'failed' };
+      const policiesBlocked = { text: 'Politiques non satisfaites', className: 'failed' };
+      const policiesPending = { text: 'Politiques en cours', className: 'pending' };
+      const mergeQueued = { text: 'Calcul de fusion', className: 'pending' };
+      const mergeLabel = pr.isDraft ? draft
+        : pr.mergeStatus === 'conflicts' ? conflicts
+          : pr.mergeStatus === 'rejected' || pr.mergeStatus === 'failure' ? azureRefusal
+            : pr.policyStatus === 'blocked' ? policiesBlocked
+              : pr.policyStatus === 'pending' ? policiesPending
+                : pr.mergeStatus === 'queued' ? mergeQueued
                   : pr.policyStatus === 'approved' && pr.mergeStatus === 'succeeded'
                     ? { text: pr.isDraft === false ? 'Fusion possible · politiques satisfaites' : 'Politiques satisfaites · aucun conflit', className: 'passed' }
                     : { text: 'Fusion à vérifier', className: 'unavailable' };
-      const approvals = Number.isSafeInteger(pr.approvalCount) ? pr.approvalCount
+      const approvalCountKnown = Number.isSafeInteger(pr.approvalCount) && pr.approvalCount >= 0;
+      const approvals = approvalCountKnown ? pr.approvalCount
         : voteCounts ? voteCounts.approved + voteCounts.suggestions : null;
       const required = Number.isSafeInteger(pr.requiredApprovals) && pr.requiredApprovals > 0 ? pr.requiredApprovals : null;
-      const approvalText = approvals === null ? 'Approbations indisponibles'
+      const approvalText = approvals === null ? `Approbations indisponibles${required !== null ? ` · minimum : ${required}` : ''}`
+        : !approvalCountKnown && required !== null ? `${approvals} vote${approvals === 1 ? '' : 's'} d’approbation · minimum : ${required}`
         : required !== null ? `${approvals}/${required} approbation${required > 1 ? 's' : ''}`
           : `${approvals} approbation${approvals > 1 ? 's' : ''} · aucun minimum exigé`;
       const checkSignals = [
@@ -5614,7 +5622,8 @@ function renderOverview({ focus, refresh = true } = {}) {
       const pipelineUnknown = (pr.pipelines ?? []).some((pipeline) => pipeline.freshness === 'unknown'
         || (pipeline.freshness === 'current' && (pipeline.status === 'unknown' || !knownPipelineStatuses.has(pipeline.status))));
       const plural = (n, word) => `${n} ${word}${n > 1 ? 's' : ''}`;
-      const missingRequirementCopy = (items) => `Il te manque au minimum : ${items}.`;
+      const approvalsNeeded = (count) => `${plural(count, 'approbation')} requise${count > 1 ? 's' : ''}`;
+      const commentsRule = 'Règle de commentaires non satisfaite';
       const blockerOf = (kind) => (pr.policyBlockers ?? []).find((blocker) => blocker.kind === kind);
       const openThreads = pr.unresolvedThreadsAvailable === true && Number.isSafeInteger(pr.unresolvedThreadCount) && pr.unresolvedThreadCount >= 0 ? pr.unresolvedThreadCount : null;
       const missingApprovals = approvals !== null && required !== null ? Math.max(required - approvals, 0) : null;
@@ -5637,15 +5646,22 @@ function renderOverview({ focus, refresh = true } = {}) {
       const pendingRequiredReviewers = [...new Map(requiredPolicies.flatMap((policy) => policy.requiredReviewerIds ?? [])
         .map((id) => [id.toLowerCase(), reviewerForId(id)])
         .filter((entry) => entry[1]?.displayName && entry[1].vote !== 5 && entry[1].vote !== 10)).values()];
+      const nameKey = (name) => name.normalize('NFD').replace(/\p{M}/gu, '').toLowerCase();
+      const knownRoles = new Map([
+        ['developpeurs principaux', ['développeur principal', 'développeurs principaux']],
+        ['integrateur applicatif', ['intégrateur applicatif', 'intégrateurs applicatifs']],
+        ['integrateurs applicatifs', ['intégrateur applicatif', 'intégrateurs applicatifs']],
+      ]);
+      const roleFor = (reviewer) => reviewer.isContainer === true ? knownRoles.get(nameKey(reviewerVisibleName(reviewer))) : undefined;
+      const collisionKeys = (reviewer) => new Set([reviewerVisibleName(reviewer), ...(roleFor(reviewer) ?? [])].map(nameKey));
       const visibleNameCounts = new Map();
       for (const reviewer of pendingRequiredReviewers) {
-        const name = reviewerVisibleName(reviewer);
-        if (name) visibleNameCounts.set(name, (visibleNameCounts.get(name) ?? 0) + 1);
+        for (const key of collisionKeys(reviewer)) visibleNameCounts.set(key, (visibleNameCounts.get(key) ?? 0) + 1);
       }
       const requiredNames = pendingRequiredReviewers.map((reviewer) => {
         const visibleName = reviewerVisibleName(reviewer);
-        const name = reviewer.isContainer === true && visibleNameCounts.get(visibleName) > 1
-          ? reviewer.displayName : visibleName;
+        const collision = [...collisionKeys(reviewer)].some((key) => visibleNameCounts.get(key) > 1);
+        const name = collision ? reviewer.displayName : visibleName;
         const source = `${reviewer.isContainer === true ? 'groupe' : reviewer.isContainer === false ? 'personne' : 'réviseur'} « ${name} »`;
         const policies = requiredPolicies.filter((policy) => policy.requiredReviewerIds?.some((id) => id.toLowerCase() === reviewer.id.toLowerCase()));
         // Un minimum s'applique à toute la règle, pas nécessairement à chacun de ses réviseurs.
@@ -5653,67 +5669,55 @@ function renderOverview({ focus, refresh = true } = {}) {
         const minimum = policies.length && policies.every((policy) => policy.requiredReviewerIds?.length === 1
           && Number.isSafeInteger(policy.minimumApproverCount) && policy.minimumApproverCount > 0)
           ? Math.max(...policies.map((policy) => policy.minimumApproverCount)) : null;
-        return { source, minimum, name, isGroup: reviewer.isContainer === true };
-      }).filter(Boolean);
-      const joinSources = (items) => items.length === 1 ? items[0] : `${items.slice(0, -1).join(', ')} et ${items[items.length - 1]}`;
+          return { source, minimum, name, role: collision ? undefined : roleFor(reviewer), isPerson: reviewer.isContainer === false };
+      });
+      const joinSources = (items) => items.flatMap((item, index) => [
+          ...(index ? [index === items.length - 1 ? ' et ' : ', '] : []), item,
+      ]);
       // Sans approbation comptée, les minimums connus peuvent être affichés comme demandes.
-      // Dès qu'il existe déjà des approbations globales, leur répartition par groupe est inconnue.
-      const showReviewerMinimums = approvals === 0 && requiredNames.length
-        && requiredNames.every(({ minimum }) => minimum !== null);
-      const approvalSource = ({ name, source, isGroup }) => isGroup ? `de « ${name} »`
-        : `${source.startsWith('personne ') ? 'de la' : 'du'} ${source}`;
-      const reviewerApprovalCopy = requiredNames.length
-        ? showReviewerMinimums
-          ? missingRequirementCopy(joinSources(requiredNames.map((reviewer) => `${plural(reviewer.minimum, 'approbation')} ${approvalSource(reviewer)}`)))
-          : missingRequirementCopy(joinSources(requiredNames.map((reviewer) => `approbation(s) obligatoire(s) ${approvalSource(reviewer)}`)))
-        : null;
-      const reviewerApprovalDisplay = requiredNames.length
-        ? showReviewerMinimums
-          ? h('span', {}, [
-            'Il te manque au minimum : ',
-            ...requiredNames.flatMap((reviewer, index) => [
-              ...(index ? [index === requiredNames.length - 1 ? ' et ' : ', '] : []),
-              h('strong', {}, plural(reviewer.minimum, 'approbation')),
-              ` ${approvalSource(reviewer)}`,
-            ]),
-            '.',
-          ])
-          : h('span', {}, [
-            'Il te manque au minimum : ',
-            ...requiredNames.flatMap((reviewer, index) => [
-              ...(index ? [index === requiredNames.length - 1 ? ' et ' : ', '] : []),
-              'approbation(s) obligatoire(s)',
-              ` ${approvalSource(reviewer)}`,
-            ]),
-            '.',
-          ])
-        : null;
-      const requiredText = requiredNames.length
-        ? reviewerApprovalCopy
-          : requiredPolicies.length ? 'Approbations obligatoires en attente'
-            : missingApprovals ? missingRequirementCopy(`${plural(missingApprovals, 'approbation')} obligatoire${missingApprovals > 1 ? 's' : ''}`) : 'Réviseur obligatoire en attente';
+      // Une règle partielle ou des votes déjà acquis ne donnent pas un restant par groupe.
+      const showReviewerMinimums = approvals === 0 && !(voteCounts?.approved || voteCounts?.suggestions)
+          && requiredPolicies.every((policy) => policy.requiredReviewerIds?.length === 1
+            && pendingRequiredReviewers.includes(reviewerForId(policy.requiredReviewerIds[0])))
+          && requiredNames.every(({ minimum, isPerson }) => minimum !== null && (!isPerson || minimum === 1));
+      const subjects = showReviewerMinimums ? requiredNames.filter(({ role, isPerson }) => role || isPerson) : [];
+      const reviewerParts = !requiredNames.length ? ['Réviseurs obligatoires']
+          : !showReviewerMinimums ? ['Approbation requise : ', ...joinSources(requiredNames.map(({ role, source }) => role?.[0] ?? source))]
+            : [
+              ...(subjects.length ? [
+                ...joinSources(subjects.map(({ role, minimum, name }) => role
+                  ? { strong: `${minimum} ${role[minimum === 1 ? 0 : 1]}` } : `« ${name} »`)),
+                subjects.length === 1 && subjects[0].minimum === 1 ? ' doit approuver' : ' doivent approuver',
+              ] : []),
+              ...requiredNames.filter(({ role, isPerson }) => !role && !isPerson).flatMap(({ source, minimum }, index) => [
+                ...(subjects.length || index ? [' · '] : []), { strong: approvalsNeeded(minimum) }, ` du ${source}`,
+              ]),
+            ];
+      const requiredText = reviewerParts.map((part) => part.strong ?? part).join('');
+      const reviewerApprovalDisplay = reviewerParts.some((part) => part.strong)
+          ? h('span', {}, reviewerParts.map((part) => part.strong ? h('strong', {}, part.strong) : part)) : null;
       const mergeBlockers = [
-        ...(pr.mergeStatus === 'conflicts' ? [{ text: 'Conflits', className: 'failed' }] : []),
-        ...(pr.mergeStatus === 'rejected' || pr.mergeStatus === 'failure' ? [{ text: 'Fusion refusée par Azure', className: 'failed' }] : []),
+          ...(pr.mergeStatus === 'conflicts' ? [conflicts] : []),
+          ...(pr.mergeStatus === 'rejected' || pr.mergeStatus === 'failure' ? [azureRefusal] : []),
         ...(voteCounts?.rejected ? [{ text: 'Rejetée par un réviseur', className: 'failed' }] : []),
         ...(failedChecks.length || pipelineFailed || buildBlocker?.status === 'blocked' ? [{ text: 'Build en échec', className: 'failed' }] : []),
         ...(statusBlocker?.status === 'blocked' && !failedChecks.length ? [{ text: 'Statut requis en échec', className: 'failed' }] : []),
-        ...(pr.isDraft ? [{ text: 'MR en brouillon', className: 'pending' }] : []),
+        ...(pr.isDraft ? [draft] : []),
         ...(blockerOf('requiredReviewers') ? [{ text: requiredText, displayText: reviewerApprovalDisplay, className: 'pending' }] : []),
-        ...(missingApprovals && (pr.policyBlockers === undefined || blockerOf('approvals')) ? [{ text: missingRequirementCopy(plural(missingApprovals, 'approbation')), className: 'pending' }]
-          : blockerOf('approvals') ? [{ text: 'Règle des approbations non satisfaite', className: 'pending' }] : []),
+        ...(blockerOf('approvals') || (missingApprovals && pr.policyBlockers === undefined)
+          ? [{ text: missingApprovals && approvalCountKnown ? approvalsNeeded(missingApprovals) : 'Approbations à vérifier', className: 'pending' }] : []),
         ...(voteCounts?.waitingForAuthor ? [{ text: 'Changements demandés', className: 'pending' }] : []),
-        ...(openThreads && (blockerOf('comments') || pr.policyBlockers === undefined) ? [{ kind: 'comments', text: missingRequirementCopy(`${plural(openThreads, 'commentaire')} à résoudre`), className: 'pending' }]
-          : blockerOf('comments') ? [{ kind: 'comments', text: 'Règle des commentaires non satisfaite', className: 'pending' }] : []),
+        ...(openThreads && (blockerOf('comments') || pr.policyBlockers === undefined) ? [{ kind: 'comments', text: `${plural(openThreads, 'commentaire')} à résoudre`, className: 'pending' }]
+          : blockerOf('comments') ? [{ kind: 'comments', text: commentsRule, className: 'pending' }] : []),
         ...(blockerOf('workItems') ? [{ text: 'Élément de travail à lier', className: 'pending' }] : []),
         ...(!failedChecks.length && !pipelineFailed && buildBlocker?.status !== 'blocked' && (pendingChecks.length || pipelinePending || buildBlocker?.status === 'pending') ? [{ text: 'Build en cours', className: 'pending' }] : []),
         ...(statusBlocker?.status === 'pending' && !pendingChecks.length ? [{ text: 'Statut requis en attente', className: 'pending' }] : []),
         ...(blockerOf('other') ? [{ text: 'Autre règle à satisfaire', className: 'pending' }] : []),
-        ...(pr.mergeStatus === 'queued' ? [{ text: 'Calcul de fusion en cours', className: 'pending' }] : []),
+        ...(pr.mergeStatus === 'queued' ? [mergeQueued] : []),
       ];
       // Les anciennes réponses du serveur ne donnent que l’état agrégé des politiques.
-      if (!mergeBlockers.length && pr.policyStatus === 'blocked') mergeBlockers.push({ text: 'Règle bloquante non satisfaite', className: 'failed' });
-      if (!mergeBlockers.length && pr.policyStatus === 'pending') mergeBlockers.push({ text: 'Règles en évaluation', className: 'pending' });
+      if (!mergeBlockers.length && pr.policyStatus === 'blocked') mergeBlockers.push(policiesBlocked);
+      if (!mergeBlockers.length && pr.policyStatus === 'pending') mergeBlockers.push(policiesPending);
       const reasons = [mergeBlockers.length && mergeLabel.className === 'passed' ? 'Fusion bloquée' : mergeLabel.text,
         approvalText, ...requiredPolicyDetails, ...checkSignals.map((signal) => signal.text), unresolvedLabel, ...pipelineReasons];
       const combinedClass = mergeBlockers.some((blocker) => blocker.className === 'failed') ? 'failed'
@@ -5721,20 +5725,21 @@ function renderOverview({ focus, refresh = true } = {}) {
           : mergeLabel.className !== 'passed' || pr.isDraft !== false || approvals === null || pr.checksAvailable !== true || unknownChecks.length || pipelineUnknown || pr.unresolvedThreadsAvailable !== true || !Number.isSafeInteger(pr.unresolvedThreadCount) || pr.unresolvedThreadCount < 0 || pr.pipelinesAvailable !== true ? 'unavailable' : 'passed';
       const combinedText = mergeBlockers.length
         ? mergeBlockers[0].text
-        : combinedClass === 'passed' ? 'Fusion possible' : 'À vérifier';
+        : combinedClass === 'passed' ? 'Fusion possible' : 'Fusion à vérifier';
+      const blockerTexts = mergeBlockers.map((blocker) => blocker.text);
       const combinedStatus = {
         text: mergeBlockers.length
-          ? `Fusion bloquée par : ${mergeBlockers.map((blocker) => blocker.text).join(' · ')}. Détails : ${reasons.join(' · ')}`
-          : `${combinedText} : ${reasons.join(' · ')}`,
+          ? `${blockerTexts.join(' · ')}. Détails : ${reasons.filter((reason) => !blockerTexts.includes(reason)).join(' · ')}`
+          : `${combinedText} : ${reasons.filter((reason) => reason !== combinedText).join(' · ')}`,
         className: combinedClass,
         displayText: mergeBlockers[0]?.displayText,
       };
       const commentsBlocker = mergeBlockers.find((blocker) => blocker.kind === 'comments');
       const commentsStatus = commentsBlocker && !openThreads
-        ? { text: `${openThreads === 0 ? 'Aucun commentaire à traiter' : 'Commentaires indisponibles'} · règle des commentaires non satisfaite`, visibleText: 'Règle commentaires à vérifier', className: 'pending' }
+        ? { text: `${commentsRule} · ${openThreads === 0 ? 'Aucun commentaire à traiter' : 'Commentaires indisponibles'}`, visibleText: commentsRule, className: 'pending' }
         : openThreads === 0 ? { text: 'Aucun commentaire à traiter', className: 'passed' }
           : openThreads !== null ? commentsBlocker
-            ? { text: `${plural(openThreads, 'commentaire')} à traiter · ${blockerOf('comments') ? 'règle des commentaires non satisfaite' : 'fusion en attente'}`, visibleText: `${openThreads} à traiter`, className: 'pending' }
+            ? { text: `${commentsBlocker.text} · ${blockerOf('comments') ? commentsRule : 'fusion en attente'}`, visibleText: `${openThreads} à traiter`, className: 'pending' }
             : { text: `${openThreads} à traiter`, className: 'pending' }
             : { text: 'Commentaires indisponibles', className: 'unavailable' };
       const myCommentsStatus = pr.unresolvedThreadsAvailable === true && Number.isSafeInteger(pr.myOpenThreadCount)
@@ -6137,7 +6142,7 @@ function buildRackBody(rows, { dateLabel = '', projectLabel = 'Projet', showTime
       ...(showState ? [h('span', { class: 'c-state' }, 'État')] : []),
       ...(showTimes ? [h('span', { class: 'c-investigation' }, 'Investigation')] : []),
       ...(showTimes ? [h('span', { class: 'c-time-estimate' }, 'Estimation'), h('span', { class: 'c-subtask-estimate', title: 'Valeurs disponibles, Azure sauf indication contraire' }, 'Estimé sous-tâches'), h('span', { class: 'c-remaining' }, 'Restant (Azure)'), h('span', { class: 'c-spent' }, 'Complété (Azure)')] : []),
-      ...(showPrDetails ? prColumns.map((label) => h('span', {}, label)) : [h('span', { class: 'c-when' }, dateLabel)]),
+      ...(showPrDetails ? prColumns.map((label) => h('span', {}, label)) : dateLabel ? [h('span', { class: 'c-when' }, dateLabel)] : []),
       ...(showDeployment ? [h('span', { class: 'c-deployment' }, 'Déploiement')] : []),
       ...(showActions ? [h('span', { class: 'c-actions' }, 'Actions')] : []),
   ]);
@@ -6251,7 +6256,7 @@ function renderWorkItemsSection(groups, focus) {
     : state[filterKey] === ANALYST_FILTER ? isTestableByAnalyst
     : state[filterKey] === 'all' ? () => true : (i) => i.state === state[filterKey];
   wrap.appendChild(h('p', { class: 'pr-scroll-hint muted' }, 'Défile horizontalement pour voir les autres colonnes.'));
-  wrap.appendChild(buildRackBody(grouped(predicate).map((group) => renderWorkItemGroup(group, showRepositories)), { projectLabel: showRepositories ? 'Dépôts concernés' : null, dateLabel: 'Modifié', showTimes: showRepositories, showActions: true }));
+  wrap.appendChild(buildRackBody(grouped(predicate).map((group) => renderWorkItemGroup(group, showRepositories)), { projectLabel: showRepositories ? 'Dépôts concernés' : null, showTimes: showRepositories, showActions: true }));
   if (showRepositories) for (const update of timeIndicators) update();
   return wrap;
 }
@@ -7144,7 +7149,7 @@ function renderIAPermissions() {
   renderShell('ia-permissions', h('div', {}, [
     h('div', { class: 'page-header' }, h('div', {}, [
       h('h1', {}, 'IA Permissions'),
-      h('div', { class: 'sub' }, "Inventaire des permissions accordées à Copilot pour cette application."),
+      h('div', { class: 'sub' }, "Inventaire des permissions accordées à Copilot pour cette application (Donnée de test - Section en développement)."),
     ])),
     filterRow,
     tableWrapper,
@@ -7310,7 +7315,7 @@ function renderCosts() {
   renderShell('costs', h('div', {}, [
     h('div', { class: 'page-header' }, h('div', {}, [
       h('h1', {}, 'Suivi des coûts'),
-      h('div', { class: 'sub' }, "Suivi de l'utilisation des tokens Copilot."),
+      h('div', { class: 'sub' }, "Suivi de l'utilisation des tokens Copilot (Donnée de test - Section en développement)."),
     ])),
     h('section', { class: 'costs-container', 'aria-labelledby': 'costs-heading' }, [
       h('h2', { id: 'costs-heading', style: 'display: none' }, 'Suivi des coûts'),

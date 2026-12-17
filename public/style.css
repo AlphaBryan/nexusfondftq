@@ -913,15 +913,9 @@ p {
   padding-right: 10px;
   white-space: normal;
 }
-.work-items-repositories .c-when {
-  display: none;
-}
 .work-items-repositories .work-item-row .c-title {
   flex-wrap: wrap;
   white-space: normal;
-}
-.work-items-repositories .work-item-title-link {
-  flex: 0 1 100%;
 }
 .work-item-row .repository-links {
   display: flex;
@@ -1318,6 +1312,33 @@ button.work-item-title-link {
   flex: none;
   font-size: var(--text-xs);
 }
+.work-item-title-line {
+  display: flex;
+  align-items: flex-start;
+  gap: 4px;
+}
+.work-item-title-line > .work-item-title-link {
+  line-height: 24px;
+}
+button.work-item-disclosure {
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--text-dim);
+}
+button.work-item-disclosure:hover,
+button.work-item-disclosure:focus-visible {
+  background: var(--raised);
+  color: var(--text);
+}
+.work-item-disclosure[aria-expanded="true"] > svg {
+  transform: rotate(90deg);
+}
 .work-item-children {
   padding-left: 24px;
 }
@@ -1332,6 +1353,9 @@ button.work-item-title-link {
   max-width: 100%;
   margin-top: 4px;
   opacity: 0.9;
+}
+.work-item-last-note[hidden] {
+  display: none;
 }
 .work-item-title-wrapper {
   display: flex;
@@ -1458,12 +1482,6 @@ button.work-item-title-link {
   }
   .analysis-documents,
   .analysis-sources { grid-column: auto; grid-row: auto; }
-}
-@media (max-width: 1100px) {
-  .work-items-overview .rack-head .c-when,
-  .work-items-overview .work-item-row .c-when {
-    display: none;
-  }
 }
 .c-id {
   width: 76px;
@@ -1875,10 +1893,6 @@ button.work-item-title-link {
     display: flex;
     align-items: center;
     min-height: 30px;
-  }
-  .overview-dashboard-sections .work-items-overview .c-project,
-  .overview-dashboard-sections .work-items-overview .c-when {
-    display: none;
   }
 }
 
@@ -2680,10 +2694,6 @@ pre.command {
   .work-item-row .c-title {
     flex-wrap: wrap;
   }
-  .work-item-title-link,
-  .work-item-row .c-title > .work-item-title-label {
-    flex-basis: 100%;
-  }
 }
 
 @media (max-width: 860px) {
@@ -2738,9 +2748,6 @@ pre.command {
   .has-repositories .c-analyst::before { content: 'Analyste (créateur) : '; }
   .has-repositories .c-workload:not(:empty)::before { content: 'Type de tâche : '; }
 
-  .has-repositories .c-when {
-    display: none;
-  }
   .has-repositories .repository-match a {
     display: flex;
     align-items: center;
@@ -3327,15 +3334,14 @@ pre.command {
 .pr-history > .error:empty { display: none; }
 .features-card > p:empty { display: none; }
 .work-items-repositories .rack { overflow-x: auto; }
-.work-items-repositories [role=table] { min-width: 1440px; }
+.work-items-repositories [role=table] { min-width: 1570px; }
 .work-items-repositories .rack-head, .work-items-repositories .has-repositories .strip-body {
-  display: grid; grid-template-columns: 76px minmax(210px, 1fr) 150px 145px 110px 120px 175px 105px 120px 85px 85px; gap: 0; align-items: start;
+  display: grid; grid-template-columns: 76px minmax(210px, 1fr) 150px 145px 110px 120px 175px 105px 120px 85px 85px 120px; gap: 0; align-items: start;
 }
 .work-items-repositories .rack-head { padding-left: 22px; }
 .work-items-repositories .has-repositories .strip-body > *, .work-items-repositories .rack-head > * { grid-column: auto; grid-row: auto; width: auto; min-width: 0; margin: 0; padding-right: 10px; }
 .work-items-repositories .has-repositories .strip-body .c-project { display: flex; }
 .work-items-repositories .has-repositories .c-id { grid-column: auto; grid-row: auto; }
-.work-items-repositories .has-repositories .c-when { display: none; }
 .work-items-repositories .has-repositories .c-analyst::before, .work-items-repositories .has-repositories .c-workload::before { content: none; }
 .work-items-repositories .work-item-children { padding-left: 0; }
 .work-items-repositories .work-item-children .c-id { padding-left: 12px; }
@@ -3548,22 +3554,15 @@ html[data-motion='off'] .stats-medal-shine { display: none; }
 
 /* La dernière colonne reste alignée et accessible par défilement à toute largeur. */
 .work-items-overview .rack, .pr-history .rack { overflow-x: auto; }
-.work-items-overview [role=table] { min-width: 690px; }
+.work-items-overview [role=table] { min-width: 560px; }
 .work-items-overview .rack-head, .work-items-overview .strip-body {
-  display: grid; grid-template-columns: 76px minmax(180px, 1fr) 120px 130px 120px; gap: 0; align-items: center;
+  display: grid; grid-template-columns: 76px minmax(180px, 1fr) 120px 120px; gap: 0; align-items: center;
 }
 .work-items-overview .rack-head { padding-left: 22px; }
 .work-items-overview .rack-head > *, .work-items-overview .strip-body > * { width: auto; min-width: 0; }
 .work-items-overview .work-item-title-label { white-space: normal; overflow-wrap: anywhere; }
-.work-items-overview .rack-head .c-when, .work-items-overview .work-item-row .c-when { display: block; }
 .work-items-overview .work-item-children { padding-left: 0; }
 .work-items-overview .work-item-children .c-id { padding-left: 12px; }
-.work-items-repositories [role=table] { min-width: 1700px; }
-.work-items-repositories .rack-head, .work-items-repositories .has-repositories .strip-body {
-  display: grid;
-  grid-template-columns: 76px minmax(210px, 1fr) 150px 145px 110px 120px 175px 105px 120px 85px 85px 130px 120px;
-}
-.work-items-repositories .rack-head .c-when, .work-items-repositories .has-repositories .c-when { display: block; }
 .pr-review-requests .rack-head, .pr-review-requests .strip { min-width: 700px; }
 .pr-review-requests .rack-head, .pr-review-requests .strip-body {
   grid-template-columns: 44px minmax(140px, 2.2fr) minmax(90px, 1fr) minmax(72px, .7fr) minmax(80px, .8fr) minmax(120px, 1.1fr) 110px;
@@ -3580,7 +3579,6 @@ html[data-motion='off'] .stats-medal-shine { display: none; }
 .pr-history .c-project, .pr-history .c-when { display: block; }
 .pr-history .c-when { text-align: right; }
 .pr-history .c-actions, .work-items-overview .c-actions, .work-items-repositories .c-actions, .pr-active .c-actions { text-align: left; }
-.work-items-overview .c-when, .work-items-repositories .rack-head > .c-when, .work-items-repositories .has-repositories .strip-body > .c-when { padding-right: 16px; white-space: nowrap; }
 .work-items-overview .c-actions, .work-items-repositories .c-actions { padding-left: 8px; }
 .pr-scroll-hint { display: block; }
 .calendar-entry-actions { margin-left: auto; }

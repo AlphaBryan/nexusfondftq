@@ -162,11 +162,13 @@ describe.skipIf(!browserPath)('actions de PR dans un navigateur local', () => {
         'Il te manque au minimum : 1 approbation de « Développeurs principaux ».',
         'Minimum 1 approbation requise de la personne « Marie »',
         'Manque 2 approbations',
+        'Il te manque au minimum : 1 approbation de « Développeurs principaux » et 1 approbation de « Integrateur applicatif ».',
       ];
       const copyAfter = [
-        copyBefore[0],
-        'Il te manque au minimum : 1 approbation de la personne « Marie ».',
-        'Il te manque au minimum : 2 approbations.',
+        '1 développeur principal doit approuver',
+        '« Marie » doit approuver',
+        '2 approbations requises',
+        '1 développeur principal et 1 intégrateur applicatif doivent approuver',
       ];
       await evaluate('window.copyPreviousMotion=document.documentElement.getAttribute("data-motion");document.documentElement.dataset.motion="off"');
       for (const width of [1325,390]) {
@@ -179,15 +181,19 @@ describe.skipIf(!browserPath)('actions de PR dans un navigateur local', () => {
               checksAvailable:true,checks:[],pipelinesAvailable:true,pipelines:[],
               unresolvedThreadsAvailable:true,unresolvedThreadCount:0};
             const policy={minimumApproverCount:1,requiredReviewerIds:['group']};
+            const group={id:'group',displayName:'[fstq]\\\\Développeurs principaux',isContainer:true,vote:0};
             const blocker=[{kind:'requiredReviewers',status:'blocked'}];
             fixture.state.setupNoticeDismissed=true;
             fixture.state.azure={workItems:[],errors:[],pullRequests:[
               {...base,id:36475,title:'Message fourni pour PR 36475',policyBlockers:blocker,requiredReviewerPolicies:[policy],
-                requiredReviewers:[{id:'group',displayName:'[fstq]\\\\Développeurs principaux',isContainer:true,vote:0}]},
+                requiredReviewers:[group]},
               {...base,id:90001,title:'Exemple simulé — personne',policyBlockers:blocker,requiredReviewerPolicies:[policy],
                 requiredReviewers:[{id:'group',displayName:'Marie',isContainer:false,vote:0}]},
               {...base,id:90002,title:'Exemple simulé — approbations',approvalCount:1,requiredApprovals:3,
-                policyBlockers:[{kind:'approvals',status:'blocked'}]}
+                policyBlockers:[{kind:'approvals',status:'blocked'}]},
+              {...base,id:90003,title:'Exemple simulé — deux rôles',policyBlockers:blocker,
+                requiredReviewerPolicies:[policy,{minimumApproverCount:1,requiredReviewerIds:['other']}],
+                requiredReviewers:[group,{...group,id:'other',displayName:'[fstq]\\\\Intégrateur applicatif'}]}
             ]};
             fixture.renderOverview({refresh:false});
             window.copyStatuses=[...document.querySelectorAll('.pr-active .pr-review-row')]
@@ -200,6 +206,7 @@ describe.skipIf(!browserPath)('actions de PR dans un navigateur local', () => {
           })()`);
           expect(await evaluate('copyStatuses.map(status=>status.textContent)')).toEqual(copyAfter);
           expect(await evaluate('copyStatuses.every(status=>status.getAttribute("aria-label")===status.title && status.tabIndex===0)')).toBe(true);
+          expect(await evaluate('copyStatuses.every(status=>status.title.startsWith(status.textContent))')).toBe(true);
           await send('Input.dispatchKeyEvent', {type:'keyDown',key:'Tab',code:'Tab',windowsVirtualKeyCode:9});
           await send('Input.dispatchKeyEvent', {type:'keyUp',key:'Tab',code:'Tab',windowsVirtualKeyCode:9});
           await evaluate('copyStatuses[0].focus()');
@@ -211,7 +218,7 @@ describe.skipIf(!browserPath)('actions de PR dans un navigateur local', () => {
             await evaluate(`(() => {
               const before=${stage === 'before'};
               copyStatuses.forEach((status,index)=>{
-                if(before && index!==0) status.textContent=${JSON.stringify(copyBefore)}[index];
+                if(before) status.textContent=${JSON.stringify(copyBefore)}[index];
                 else status.innerHTML=copyAfterMarkup[index];
                 const text=before ? ${JSON.stringify(copyBefore)}[index] : copyTitles[index];
                 status.title=text;status.setAttribute('aria-label',text);
