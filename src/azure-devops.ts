@@ -117,6 +117,7 @@ export interface AzureDashboard {
     title: string;
     project: string;
     repository: string;
+    repositoryId?: string;
     url: string;
     commentCount: number;
     commentIds?: string[];
@@ -608,6 +609,7 @@ export async function getAzureDashboard(
               title: item.title,
               project: project.name,
               repository: item.repository.name,
+              repositoryId: item.repository.id,
               url: `${ORGANIZATION}/${projectPath}/_git/${encodeURIComponent(item.repository.id)}/pullrequest/${item.pullRequestId}`,
               ...comments.value,
               createdByMe,

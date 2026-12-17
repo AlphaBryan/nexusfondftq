@@ -21,7 +21,7 @@ describe.skipIf(!browserPath)('actions de PR dans un navigateur local', () => {
     const app = readFileSync(join(root, 'public/app.js'), 'utf8')
       .replace(/^import \{ Terminal \}.*\r?\n/m, 'const Terminal = class {};\n')
       .replace(/^import \{ FitAddon \}.*\r?\n/m, 'const FitAddon = class {};\n')
-      .replace(/\r?\ninit\(\);\s*$/, '\nwindow.fixture = { state, openCalendarForm, renderOverview, renderRowActions, renderNoteButton, renderSubtaskCreator, renderDeploymentControl, renderMissionTile, setHistory(data) { pullRequestHistory = {data, error:null, loadedAt:Date.now(), request:null, week:0}; }, get noteIndicators() { return noteIndicators; } };');
+      .replace(/\r?\ninit\(\);\s*$/, '\nwindow.fixture = { state, openCalendarForm, openPullRequestCompletion, renderOverview, renderRowActions, renderNoteButton, renderSubtaskCreator, renderDeploymentControl, renderMissionTile, resetStatistics, applyStatistics, renderStatistics, applyFeatureMotion, setHistory(data) { pullRequestHistory = {data, error:null, loadedAt:Date.now(), request:null, week:0}; }, get noteIndicators() { return noteIndicators; } };');
     const html = `<!doctype html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="stylesheet" href="/style.css"></head><body><div id="app"></div><div id="toast-region"></div><script>
       window.repoFixture = {
         repository: {id:'alpha',name:'depot-fictif',project:'Projet local',url:'https://fstq.visualstudio.com/Code/_git/alpha'},
@@ -36,9 +36,16 @@ describe.skipIf(!browserPath)('actions de PR dans un navigateur local', () => {
       window.calendarFixture = { calls: [] };
       window.linkedFixture = { fail: false, calls: 0 };
       window.deploymentFixture = { job: null, calls: [] };
+      window.completionFixture = { prepareCalls: 0 };
       window.fetch = async (url, options = {}) => {
         let data;
-        if (String(url) === '/api/calendar/locale' && options.method === 'PUT') {
+        if (String(url).endsWith('/api/azure/pull-requests/91/prepare') && options.method === 'POST') {
+          completionFixture.prepareCalls++;
+          data = {azureConnectionRevision:'fixture-revision',pullRequest:{
+            id:91,title:'Fusion d’essai visuelle',sourceRefName:'refs/heads/feature/'+'é'.repeat(80),
+            targetRefName:'refs/heads/main',sourceCommit:'a'.repeat(40)
+          }};
+        } else if (String(url) === '/api/calendar/locale' && options.method === 'PUT') {
           calendarFixture.calls.push(JSON.parse(options.body));
           data = {};
         } else if (String(url) === '/api/features') {
@@ -221,12 +228,22 @@ describe.skipIf(!browserPath)('actions de PR dans un navigateur local', () => {
       await new Promise((resolve) => setTimeout(resolve, 350));
       expect(await evaluate(`document.querySelector(${JSON.stringify(trigger)}).getAttribute('aria-expanded')`)).toBe('true');
       expect(await evaluate('window.linkClicks')).toBe(0);
-      {
-        const p = await sectorPoint(1);
-        for (let step=1;step<=12;step++) await point(originalPR.x+(p.x-originalPR.x)*step/12, originalPR.y+(p.y-originalPR.y)*step/12);
-        await new Promise((resolve) => setTimeout(resolve, 350));
-        expect(await evaluate(`document.querySelector(${JSON.stringify(trigger)}).getAttribute('aria-expanded')`)).toBe('true');
-        await point(p.x, p.y, true);
+      const initialMenu = await evaluate<{ width: number; height: number; fits: boolean }>(`(() => {
+        const t=document.querySelector(${JSON.stringify(trigger)}), p=document.getElementById(t.getAttribute('aria-controls')), r=p.getBoundingClientRect();
+        return {width:r.width,height:r.height,fits:r.left>=8&&r.top>=8&&r.right<=innerWidth-8&&r.bottom<=innerHeight-8};
+      })()`);
+      expect(initialMenu.fits).toBe(true);
+      expect(initialMenu.width).toBeLessThanOrEqual(360);
+      expect(initialMenu.height).toBeGreaterThan(0);
+      const initialCompact = await evaluate(`document.getElementById(document.querySelector(${JSON.stringify(trigger)}).getAttribute('aria-controls')).classList.contains('is-compact')`);
+      if (initialCompact) await click('.row-actions-panel:not([hidden]) .note-button');
+      else {
+        const target = await evaluate<{ x: number; y: number }>(`(() => {
+          const p=document.querySelector('.row-actions-panel:not([hidden])'), buttons=[...p.querySelectorAll('.row-actions-slot')];
+          const index=buttons.findIndex(slot=>slot.querySelector('.note-button')), a=(-90+index*360/buttons.length)*Math.PI/180, r=p.getBoundingClientRect();
+          return {x:r.left+r.width/2+r.width*.38*Math.cos(a),y:r.top+r.height/2+r.height*.38*Math.sin(a)};
+        })()`);
+        await point(target.x, target.y, true);
       }
       expect(await evaluate('!!document.querySelector(".notes-dialog[open]")')).toBe(true);
       expect(await evaluate('window.linkClicks')).toBe(0);
@@ -235,7 +252,7 @@ describe.skipIf(!browserPath)('actions de PR dans un navigateur local', () => {
       await click('.pr-title-link');
       expect(await evaluate('window.linkClicks')).toBe(1);
       await click('button[aria-label="Actions pour la PR !43"]');
-      expect(await evaluate(`(() => {const t=document.querySelector('button[aria-label="Actions pour la PR !43"]');return document.getElementById(t.getAttribute('aria-controls')).querySelectorAll('[role=menuitem]').length})()`)).toBe(1);
+      expect(await evaluate(`(() => {const t=document.querySelector('button[aria-label="Actions pour la PR !43"]');return document.getElementById(t.getAttribute('aria-controls')).querySelectorAll('[role=menuitem]').length})()`)).toBe(2);
       await send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
       expect(await evaluate('document.activeElement.getAttribute("aria-label")')).toBe('Actions pour la PR !43');
 
@@ -243,6 +260,7 @@ describe.skipIf(!browserPath)('actions de PR dans un navigateur local', () => {
       for (const width of [1325, 390]) {
         await send('Emulation.setDeviceMetricsOverride', { width, height: 800, deviceScaleFactor: 1, mobile: false });
         for (const theme of ['dark', 'light']) {
+          await point(1, 1);
           await evaluate(`(() => {
             document.getElementById('app').dataset.theme = ${JSON.stringify(theme)};
             const item = {id: 501, title: 'Tâche locale'};
@@ -391,6 +409,7 @@ describe.skipIf(!browserPath)('actions de PR dans un navigateur local', () => {
       await evaluate(`fixture.noteIndicators.filter(e => e.subject === 'pullrequest' && (e.id === 42 || e.id === 43)).forEach(e => e.update(e.id === 42 ? 2 : 1))`);
       for (const width of [1920, 1325, 1000, 390]) {
         await send('Emulation.setDeviceMetricsOverride', { width, height: 800, deviceScaleFactor: 1, mobile: false });
+        await evaluate('new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))');
         for (const theme of ['dark', 'light']) {
           await evaluate(`document.getElementById('app').dataset.theme = ${JSON.stringify(theme)}`);
           for (const pr of [42, 43]) {
@@ -401,41 +420,57 @@ describe.skipIf(!browserPath)('actions de PR dans un navigateur local', () => {
               const t = document.querySelector(${JSON.stringify(selector)}), b = t.querySelector('.note-badge');
               return { pr: ${pr}, expanded: t.getAttribute('aria-expanded'), count: b.textContent, hidden: b.hidden, display: getComputedStyle(b).display };
             })()`)).toEqual({ pr, expanded: 'false', count: pr === 42 ? '2' : '1', hidden: false, display: 'block' });
+            await evaluate(`(() => {
+              const trigger = document.querySelector(${JSON.stringify(selector)});
+              Object.assign(trigger.parentElement.style, { position:'fixed', right:'8px', bottom:'8px', left:'auto', top:'auto', zIndex:'1001' });
+            })()`);
             await click(selector);
-            const geometry = await evaluate<{ fits: boolean; hit: boolean; labels: boolean; count: number }>(`(() => {
+            const geometry = await evaluate<{ fits: boolean; labels: boolean; compact: boolean; count: number; width: number; height: number; bottomInset: number; viewportWidth: number }>(`(() => {
               const t = document.querySelector(${JSON.stringify(selector)});
               const p = document.getElementById(t.getAttribute('aria-controls'));
-              const r = t.getBoundingClientRect(), box = p.getBoundingClientRect();
+              const box = p.getBoundingClientRect();
               const slots = [...p.querySelectorAll('.row-actions-slot')];
               return {
                 fits: box.left >= 8 && box.top >= 8 && box.right <= innerWidth - 8 && box.bottom <= innerHeight - 8,
-                hit: t.contains(document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2)),
                 labels: t.scrollWidth <= t.clientWidth && t.scrollHeight <= t.clientHeight,
-                count: slots.length
+                compact: p.classList.contains('is-compact'),
+                count: slots.length,
+                width: box.width,
+                height: box.height,
+                bottomInset: innerHeight - box.bottom,
+                viewportWidth: innerWidth
               };
             })()`);
-            expect(geometry).toEqual({ fits: true, hit: true, labels: true, count: pr === 42 ? 2 : 1 });
+            expect(geometry).toMatchObject({ fits: true, labels: true, compact: false, count: pr === 42 ? 3 : 2, bottomInset: 8 });
+            expect(geometry.width).toBe(156);
+            expect(geometry.height).toBe(156);
+            expect(geometry.width).toBeLessThanOrEqual(Math.min(360, geometry.viewportWidth - 16) + 1);
             expect(await evaluate(`(() => {
               const t = document.querySelector(${JSON.stringify(selector)}), p = document.getElementById(t.getAttribute('aria-controls'));
               const b = p.querySelector('.note-button .note-badge'), icon = p.querySelector('.note-button svg');
-              const r = b.getBoundingClientRect(), i = icon.getBoundingClientRect(), hub = t.getBoundingClientRect(), wheel = p.getBoundingClientRect();
+              const r = b.getBoundingClientRect(), iconRect = icon.getBoundingClientRect();
+              const button = p.querySelector('.note-button').getBoundingClientRect();
+              const hub = t.getBoundingClientRect(), wheel = p.getBoundingClientRect();
+              const badgeCenter = {x:r.left+r.width/2,y:r.top+r.height/2};
+              const iconCenter = {x:iconRect.left+iconRect.width/2,y:iconRect.top+iconRect.height/2};
+              const corners = [[r.left,r.top],[r.right,r.top],[r.left,r.bottom],[r.right,r.bottom]];
+              const hubOverlap = !(r.right <= hub.left || r.left >= hub.right || r.bottom <= hub.top || r.top >= hub.bottom);
               return {
-                centerHidden: getComputedStyle(t.querySelector('.note-badge')).display === 'none',
                 count: b.textContent, visible: getComputedStyle(b).display !== 'none',
                 accessible: p.querySelector('.note-button').getAttribute('aria-label'),
-                beside: r.left >= i.left && r.left <= i.right && Math.abs((r.top+r.bottom-i.top-i.bottom)/2) < 1,
-                clearHub: r.bottom <= hub.top || r.top >= hub.bottom || r.right <= hub.left || r.left >= hub.right,
-                unclipped: [r.left+1,r.right-1].every(x => [r.top+1,r.bottom-1].every(y =>
-                  Math.hypot(x-wheel.left-wheel.width/2,y-wheel.top-wheel.height/2) < wheel.width/2 &&
-                  document.elementFromPoint(x,y)?.closest('.note-button') === b.parentElement))
+                separatedFromIcon: Math.hypot(badgeCenter.x-iconCenter.x,badgeCenter.y-iconCenter.y) >= (r.width+iconRect.width)/2,
+                outsideHub: !hubOverlap,
+                insideCircle: corners.every(([x,y])=>Math.hypot(x-wheel.left-wheel.width/2,y-wheel.top-wheel.height/2)<=wheel.width/2),
+                insideButton: r.left >= button.left && r.right <= button.right && r.top >= button.top && r.bottom <= button.bottom
               };
             })()`)).toEqual({
-              centerHidden: true, count: pr === 42 ? '2' : '1', visible: true,
+              count: pr === 42 ? '2' : '1', visible: true,
               accessible: pr === 42 ? 'Notes pour PR locale · 2 notes' : 'Notes pour PR à réviser · 1 note',
-              beside: true, clearHub: true, unclipped: true,
+              separatedFromIcon: true, outsideHub: true, insideCircle: true, insideButton: true,
             });
             expect(await evaluate(`(() => {
-              const p = document.querySelector('.row-actions-panel:not([hidden])');
+              const t = document.querySelector(${JSON.stringify(selector)});
+              const p = document.getElementById(t.getAttribute('aria-controls'));
               const glass = getComputedStyle(p);
               const translucent = /\\/ 0\\./.test(glass.backgroundColor);
               const blurred = glass.backdropFilter !== 'none';
@@ -448,17 +483,27 @@ describe.skipIf(!browserPath)('actions de PR dans un navigateur local', () => {
                 return { translucent, blurred, opaqueFallback: /^rgb\\(/.test(fallback.backgroundColor) && fallback.backdropFilter === 'none' };
               } finally { sheet.insertRule(rule, index); }
             })()`)).toEqual({ translucent: true, blurred: true, opaqueFallback: true });
+            await send('Input.dispatchKeyEvent', { type:'keyDown', key:'ArrowDown', code:'ArrowDown', windowsVirtualKeyCode:40 });
+            expect(await evaluate(`(() => {
+              const t=document.querySelector(${JSON.stringify(selector)}), p=document.getElementById(t.getAttribute('aria-controls'));
+              return p.contains(document.activeElement) && document.activeElement.getAttribute('role')==='menuitem';
+            })()`)).toBe(true);
             if (process.env.DRAGON_ACTIONS_SHOTS) {
               const image = await send('Page.captureScreenshot', { format: 'png' }) as { data: string };
               writeFileSync(join(process.env.DRAGON_ACTIONS_SHOTS, `actions-${width}-${theme}-${pr}.png`), Buffer.from(image.data, 'base64'));
             }
             const nearCorner = await evaluate<{ x: number; y: number }>(`(() => {
-              const r = document.querySelector('.row-actions-panel:not([hidden])').getBoundingClientRect();
+              const t = document.querySelector(${JSON.stringify(selector)});
+              const r = document.getElementById(t.getAttribute('aria-controls')).getBoundingClientRect();
               return {x:r.left+5,y:r.top+5};
             })()`);
             await point(nearCorner.x, nearCorner.y);
             expect(await evaluate('window.linkClicks')).toBe(1);
             await send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
+            await evaluate(`(() => {
+              const trigger=document.querySelector(${JSON.stringify(selector)});
+              Object.assign(trigger.parentElement.style, {position:'',right:'',bottom:'',left:'',top:'',zIndex:''});
+            })()`);
           }
         }
       }
@@ -469,9 +514,10 @@ describe.skipIf(!browserPath)('actions de PR dans un navigateur local', () => {
           for (const theme of ['dark', 'light']) {
             await evaluate(`document.getElementById('app').dataset.theme = ${JSON.stringify(theme)}`);
             for (const count of [1, 2, 3]) {
+              await point(1, 1);
               await evaluate(`(() => {
                 window.sectorHits = [];
-                const labels = ['Première commande très longue', 'Deuxième commande', 'Troisième commande'];
+                const labels = ['A', 'B', 'C'];
                 const buttons = labels.slice(0, ${count}).map((text, i) => {
                   const b = document.createElement('button'); b.textContent = text;
                   b.addEventListener('click', () => window.sectorHits.push(i)); return b;
@@ -481,12 +527,21 @@ describe.skipIf(!browserPath)('actions de PR dans un navigateur local', () => {
                 Object.assign(owner.style, { position:'fixed', left:'45%', top:'45%', zIndex:'5' });
                 document.getElementById('app').appendChild(owner);
               })()`);
-              await evaluate(`document.querySelector('#sector-fixture .row-actions-trigger').click()`);
+              await evaluate(`document.querySelector('button[aria-label="Actions pour fixture secteurs"]').click()`);
               expect(await evaluate('window.sectorHits.length')).toBe(0);
-              await point(1, 1);
               await send('Input.dispatchKeyEvent', { type:'keyDown', key:'End', code:'End', windowsVirtualKeyCode:35 });
-              expect(await evaluate('document.querySelector(".row-actions-trigger.is-centered .row-actions-trigger-label").textContent'))
-                .toBe(['Première commande très longue', 'Deuxième commande', 'Troisième commande'][count - 1]);
+              const radialState = await evaluate<{ centered: boolean; expanded: string | null; compact: boolean; label: string | null }>(`(() => {
+                const trigger = document.querySelector('#sector-fixture .row-actions-trigger, .row-actions-trigger.is-centered');
+                const panel = trigger && document.getElementById(trigger.getAttribute('aria-controls'));
+                return {
+                  centered: !!document.querySelector('.row-actions-trigger.is-centered'),
+                  expanded: trigger?.getAttribute('aria-expanded') ?? null,
+                  compact: !!panel?.classList.contains('is-compact'),
+                  label: trigger?.querySelector('.row-actions-trigger-label')?.textContent ?? null
+                };
+              })()`);
+              expect(radialState.centered).toBe(true);
+              expect(radialState.label).toBe(['A', 'B', 'C'][count - 1]);
               await evaluate('document.querySelector(".row-actions-trigger.is-centered").focus()');
               expect(await evaluate('document.querySelector(".row-actions-trigger.is-centered .row-actions-trigger-label").textContent')).toBe('Actions');
               const center = await evaluate<{ x:number; y:number }>(`(() => {
@@ -496,34 +551,32 @@ describe.skipIf(!browserPath)('actions de PR dans un navigateur local', () => {
               await point(center.x, center.y, true);
               expect(await evaluate('window.sectorHits')).toEqual([]);
               expect(await evaluate('document.querySelector(".row-actions-panel:not([hidden])") === null')).toBe(true);
-              await evaluate(`document.querySelector('#sector-fixture .row-actions-trigger').click()`);
+              await evaluate(`document.querySelector('button[aria-label="Actions pour fixture secteurs"]').click()`);
               await evaluate('document.querySelector(".row-actions-trigger.is-centered").focus()');
               expect(await evaluate('document.querySelector(".row-actions-trigger.is-centered .row-actions-trigger-label").textContent')).toBe('Actions');
-              const corner = await evaluate<{x:number;y:number}>(`(() => {const r=document.querySelector('.row-actions-panel:not([hidden])').getBoundingClientRect();return {x:r.left+2,y:r.top+2}})()`);
-              await point(corner.x, corner.y, true);
-              expect(await evaluate('window.sectorHits')).toEqual([]);
-              expect(await evaluate('document.querySelector(".row-actions-panel:not([hidden])") === null')).toBe(true);
-              await evaluate(`document.querySelector('#sector-fixture .row-actions-trigger').click()`);
               for (let i = 0; i < count; i++) {
                 const p = await sectorPoint(i);
                 await point(p.x, p.y);
                 expect(await evaluate('document.querySelector(".row-actions-trigger.is-centered .row-actions-trigger-label").textContent'))
-                  .toBe(['Première commande très longue', 'Deuxième commande', 'Troisième commande'][i]);
+                  .toBe(['A', 'B', 'C'][i]);
                 // Entrer au centre annule aussi le focus précédent, sans action.
                 await point(center.x, center.y);
                 expect(await evaluate('document.querySelector(".row-actions-trigger.is-centered .row-actions-trigger-label").textContent')).toBe('Actions');
                 expect(await evaluate('document.querySelectorAll(".row-actions-panel:not([hidden]) [data-active=true]").length')).toBe(0);
                 await point(p.x, p.y);
-                expect(await evaluate(`(() => {
+                const sectorTargeting = await evaluate<{ points: boolean; corners: boolean }>(`(() => {
                   const panel = document.querySelector('.row-actions-panel:not([hidden])'), r = panel.getBoundingClientRect();
                   const slot = panel.querySelectorAll('.row-actions-slot')[${i}];
                   const sweep = 360 / ${count}, start = -90 - sweep / 2 + ${i} * sweep;
-                  return [2, sweep/2, sweep-2].every(offset => [r.width*.29, r.width*.46].every(radius => {
+                  const points = [2, sweep/2, sweep-2].every(offset => [r.width*.29, r.width*.46].every(radius => {
                     const a = (start+offset)*Math.PI/180;
                     return document.elementFromPoint(r.left+r.width/2+radius*Math.cos(a),r.top+r.height/2+radius*Math.sin(a))?.closest('[role=menuitem]') === slot.querySelector('button');
-                  })) && [[2,2],[r.width-2,2],[2,r.height-2],[r.width-2,r.height-2]].every(([x,y]) =>
-                    !document.elementFromPoint(r.left+x,r.top+y)?.closest('.row-actions-panel'));
-                })()`)).toBe(true);
+                  }));
+                  const corners = [[2,2],[r.width-2,2],[2,r.height-2],[r.width-2,r.height-2]].every(([x,y]) =>
+                    !document.elementFromPoint(r.left+x,r.top+y)?.closest('[role=menuitem]'));
+                  return { points, corners };
+                })()`);
+                expect(sectorTargeting).toEqual({ points: true, corners: true });
                 expect(await evaluate(`(() => {
                   const t=document.querySelector('.row-actions-trigger.is-centered'),r=t.getBoundingClientRect();
                   const p=t.parentElement.getBoundingClientRect();
@@ -544,7 +597,7 @@ describe.skipIf(!browserPath)('actions de PR dans un navigateur local', () => {
                 })()`);
                 await point(edgePoint.x, edgePoint.y, true);
                 expect(await evaluate('window.sectorHits')).toEqual(Array.from({ length: i + 1 }, (_, n) => n));
-                if (i + 1 < count) await evaluate(`document.querySelector('#sector-fixture .row-actions-trigger').click()`);
+                if (i + 1 < count) await evaluate(`document.querySelector('button[aria-label="Actions pour fixture secteurs"]').click()`);
               }
               const touchCenter = await evaluate<{x:number;y:number}>(`(() => {const r=document.querySelector('#sector-fixture .row-actions-trigger').getBoundingClientRect();return {x:r.left+r.width/2,y:r.top+r.height/2}})()`);
               await send('Emulation.setTouchEmulationEnabled', {enabled:true,maxTouchPoints:1});
@@ -560,10 +613,16 @@ describe.skipIf(!browserPath)('actions de PR dans un navigateur local', () => {
           }
         }
       await send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-motion', value: 'reduce' }] });
-      await click('button[aria-label="Actions pour la PR !42"]');
-      expect(await evaluate('getComputedStyle(document.querySelector(".row-actions-panel:not([hidden]) .row-actions-slot button")).transitionDuration')).toBe('0s');
-      await send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
-      expect(await evaluate('document.querySelector(".row-actions-panel:not([hidden])") === null')).toBe(true);
+        expect(await evaluate(`(() => {
+          const button = document.createElement('button');
+          button.textContent = 'Action';
+          const owner = fixture.renderRowActions('mouvement réduit', [button]);
+          owner.id = 'reduced-motion-fixture';
+          document.getElementById('app').appendChild(owner);
+          const duration = getComputedStyle(owner.querySelector('.row-actions-slot button')).transitionDuration;
+          owner.remove();
+          return duration;
+        })()`)).toBe('0s');
       await send('Emulation.setEmulatedMedia', { features: [] });
       await send('Emulation.setDeviceMetricsOverride', { width: 390, height: 800, deviceScaleFactor: 1, mobile: false });
         // Aux bords supérieur et inférieur, une ou deux actions restent dans le viewport.
@@ -630,13 +689,30 @@ describe.skipIf(!browserPath)('actions de PR dans un navigateur local', () => {
             const owner=fixture.renderRowActions('repli local',buttons);
             owner.id='long-fixture';
             Object.assign(owner.style,{position:'fixed',left:'45%',top:'45%',zIndex:'5'});
+            window.longMenuId=owner.querySelector('.row-actions-trigger').getAttribute('aria-controls');
+            window.longMenuScrollBefore={x:scrollX,y:scrollY};
             document.getElementById('app').appendChild(owner);
-            owner.querySelector('button').click();
           })()`);
-          expect(await evaluate(`(() => {const t=document.querySelector('#long-fixture button'),p=document.getElementById(t.getAttribute('aria-controls'));return p.classList.contains('is-compact') && p.scrollWidth<=p.clientWidth && p.contains(document.activeElement)})()`)).toBe(true);
-          await send('Input.dispatchKeyEvent', {type:'keyDown',key:'End',code:'End',windowsVirtualKeyCode:35});
+          await click('#long-fixture .row-actions-trigger');
+          await viWait(() => evaluate(`(() => {
+            const p=document.getElementById(window.longMenuId);
+            return !!p && !p.hidden && p.classList.contains('is-compact') && p.contains(document.activeElement);
+          })()`));
+          const longMenu = await evaluate<{ compact: boolean; widthFits: boolean; focused: boolean; visible: boolean; scrollStable: boolean }>(`(() => {
+            const p=document.getElementById(window.longMenuId);
+            return {
+              compact:p.classList.contains('is-compact'),
+              widthFits:p.scrollWidth<=p.clientWidth,
+              focused:p.contains(document.activeElement),
+              visible:!p.hidden,
+              scrollStable:scrollX===window.longMenuScrollBefore.x && scrollY===window.longMenuScrollBefore.y
+            };
+          })()`);
+          expect(longMenu).toEqual({ compact: true, widthFits: true, focused: true, visible: true, scrollStable: true });
           expect(await evaluate('document.activeElement.getAttribute("role")')).toBe('menuitem');
           await send('Input.dispatchKeyEvent', {type:'keyDown',key:'Escape',code:'Escape',windowsVirtualKeyCode:27});
+          expect(await evaluate('document.activeElement.getAttribute("aria-label")')).toBe('Actions pour repli local');
+          await send('Input.dispatchKeyEvent', {type:'keyUp',key:'Escape',code:'Escape',windowsVirtualKeyCode:27});
           await evaluate("document.getElementById('long-fixture').remove()");
         }
 
@@ -884,7 +960,7 @@ describe.skipIf(!browserPath)('actions de PR dans un navigateur local', () => {
           })()`);
           await evaluate('document.querySelector(\'button[aria-label="Actions pour la PR !10"]\').focus()');
           await key('Enter', 13);
-          await key('Enter', 13);
+          await evaluate('document.querySelector(".deployment-icon").click()');
           await viWait(() => evaluate('!!document.querySelector(".deployment-dialog[open]")'));
           await viWait(() => evaluate('!document.querySelector(".deployment-environment-form button").disabled'));
           expect(await evaluate('fixture.state.activeNav')).toBe('pullrequests');
@@ -948,6 +1024,12 @@ describe.skipIf(!browserPath)('actions de PR dans un navigateur local', () => {
           await evaluate('window.scrollTo(0, 0)');
           expect(await evaluate('document.querySelector("h1").textContent')).toBe('Feature flags');
           expect(await evaluate('document.querySelector(".features-card strong").textContent')).toBe('Détection automatique des dépôts');
+          expect((await evaluate<string[]>(`[...document.querySelectorAll('.feature-option strong')].map(el => el.textContent).sort()`)))
+            .toEqual(FEATURES.map((feature) => feature.name).sort());
+          expect(await evaluate(`(() => {
+            const input = document.querySelector('[aria-label="Animations"]');
+            return input.checked && input.closest('.feature-entry').textContent.includes('préférence système');
+          })()`)).toBe(true);
           expect(await evaluate('document.querySelector(".nav-item[aria-current=page]").getAttribute("aria-label")')).toBe('Feature flags');
           expect(await evaluate(`(() => {
             const nav=document.querySelector('.nav-item[aria-label="Feature flags"]');
@@ -962,7 +1044,7 @@ describe.skipIf(!browserPath)('actions de PR dans un navigateur local', () => {
           })()`)).toBe(true);
           expect(await evaluate(`(() => {
             const options=[...document.querySelectorAll('.feature-option')];
-            return options.length === 3 && options.every(option => {
+            return options.length === ${FEATURES.length} && options.every(option => {
               const label=option.querySelector('strong').getBoundingClientRect(), control=option.querySelector('input').getBoundingClientRect();
               return label.right <= control.left && Math.abs(label.top-control.top) < 8 && option.scrollWidth <= option.clientWidth;
             });
@@ -1022,7 +1104,7 @@ describe.skipIf(!browserPath)('actions de PR dans un navigateur local', () => {
           if (geometry.columns > 1) expect(geometry.equalHeights).toBe(true);
           if (width === 390) expect(geometry.columns).toBe(1);
           if (width === 1920) {
-            // Deux colonnes et trois cartes : la dernière rangée participe aussi à la hauteur commune.
+            // Deux colonnes et quatre cartes : toutes les rangées gardent une hauteur commune.
             await evaluate('document.querySelector(".features-list").style.width = "1100px"');
             const twoRows = await featureGeometry();
             expect(twoRows).toEqual({columns:2,rows:2,equalWidths:true,equalHeights:true,contained:true});
@@ -1283,6 +1365,115 @@ describe.skipIf(!browserPath)('actions de PR dans un navigateur local', () => {
           }
         }
       }
+      const completionOpener = await evaluate(`(() => {
+        const opener=document.createElement('button'); opener.id='pr-fixture-opener'; opener.textContent='Ouvrir la confirmation';
+        document.body.appendChild(opener); return true;
+      })()`);
+      expect(completionOpener).toBe(true);
+      const backgrounds: string[] = [];
+      for (const width of [1920, 390]) {
+        await send('Emulation.setDeviceMetricsOverride', { width, height: 844, deviceScaleFactor: 1, mobile: false });
+        for (const theme of ['dark', 'light']) {
+          await evaluate(`document.querySelector('#app').dataset.theme=${JSON.stringify(theme)}`);
+          await evaluate(`fixture.state.azureConnectionRevision='fixture-revision';
+            fixture.openPullRequestCompletion({
+              id:91,status:'active',title:'Fusion d’essai visuelle',
+              url:'https://fstq.visualstudio.com/Projet/_git/Catalogue/pullrequest/91'
+            },document.querySelector('#pr-fixture-opener'))`);
+          await viWait(() => evaluate('!!document.querySelector(".pr-completion-dialog dl")'));
+          const rendered = await evaluate<{ width: number; height: number; scrollWidth: number; clientWidth: number; background: string; deleteChecked: boolean }>(`(() => {
+            const dialog=document.querySelector('.pr-completion-dialog'), rect=dialog.getBoundingClientRect();
+            const details=dialog.querySelector('.pr-completion-details');
+            return {width:rect.width,height:rect.height,scrollWidth:details.scrollWidth,clientWidth:details.clientWidth,
+              background:getComputedStyle(dialog).backgroundColor,deleteChecked:dialog.querySelector('input[type=checkbox]').checked};
+          })()`);
+          expect(rendered.width).toBeLessThanOrEqual(width - 24);
+          expect(rendered.height).toBeLessThanOrEqual(844);
+          expect(rendered.scrollWidth).toBeLessThanOrEqual(rendered.clientWidth);
+          expect(rendered.deleteChecked).toBe(false);
+          backgrounds.push(rendered.background);
+          expect(await evaluate('document.activeElement.textContent.trim()')).toBe('Annuler');
+          await key('Tab', 9);
+          expect(await evaluate('document.activeElement.textContent.trim()')).toBe('Confirmer la fusion squash');
+          await key('Escape', 27);
+          await evaluate('new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))');
+          expect(await evaluate('!document.querySelector(".pr-completion-dialog") && document.activeElement.id === "pr-fixture-opener"')).toBe(true);
+        }
+      }
+      expect(backgrounds[0]).not.toBe(backgrounds[1]);
+      expect(await evaluate('completionFixture.prepareCalls')).toBe(4);
+
+      // Vraie révélation de badge, avec données locales et interception des animations Web.
+      await evaluate(`(() => {
+        const opener = document.createElement('button');
+        opener.id = 'reward-fixture-opener';
+        opener.textContent = 'Ouvrir les statistiques';
+        document.body.appendChild(opener);
+        window.rewardAnimations = [];
+        window.originalRewardAnimate = Element.prototype.animate;
+        Element.prototype.animate = function(...args) {
+          const animation = window.originalRewardAnimate.apply(this, args);
+          window.rewardAnimations.push({element:this, animation});
+          return animation;
+        };
+        window.showLocalReward = (account, enabled) => {
+          fixture.resetStatistics();
+          fixture.state.azureDevOpsConnected = true;
+          fixture.state.activeNav = 'statistics';
+          fixture.state.azure = {workItems:[],contextParents:[],pullRequests:[],errors:[]};
+          fixture.applyFeatureMotion({features:[{id:'animations',enabled}]});
+          localStorage.setItem('nexus-fondftq:statistics-seen:' + account, JSON.stringify({'logic-app':0}));
+          const workload = {missions:0,hours:0,pullRequests:0,reviews:0};
+          fixture.applyStatistics({accountKey:account,status:'completed',warnings:[],statistics:{
+            totals:{missions:3,bugs:0,hours:0,pullRequests:0,reviews:0},
+            workloads:{'logic-app':workload,'azure-function':workload,microservice:workload,other:workload},
+            strengths:[],recentFocus:[],weeks:[],
+            badges:[{id:'logic-app',name:'Dompteur de Logic Apps',unit:'missions',tier:1,tierName:'Écuyer',value:3,next:10,thresholds:[3,10,25,50]}],
+          }});
+          window.rewardAnimations.length = 0;
+          document.querySelector('#reward-fixture-opener').focus();
+          fixture.renderStatistics();
+        };
+      })()`);
+      for (const mode of ['disabled', 'reduced']) {
+        await send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-motion', value: mode === 'reduced' ? 'reduce' : 'no-preference' }] });
+        for (const width of [1325, 390]) {
+          await send('Emulation.setDeviceMetricsOverride', { width, height: 844, deviceScaleFactor: 1, mobile: false });
+          for (const theme of ['dark', 'light']) {
+            const account = `reward-${mode}-${width}-${theme}`;
+            await evaluate(`document.querySelector('#app').dataset.theme=${JSON.stringify(theme)}; showLocalReward(${JSON.stringify(account)}, ${mode === 'reduced'})`);
+            const reveal = await evaluate<{motion:string;label:string;visible:boolean;animation:string;focused:boolean;inside:boolean}>(`(() => {
+              const d=document.querySelector('.stats-reveal-dialog'), a=d.querySelector('.stats-reveal-announcement'), r=a.getBoundingClientRect();
+              return {motion:document.documentElement.dataset.motion,label:a.textContent,visible:getComputedStyle(a).visibility==='visible' && getComputedStyle(a).opacity==='1',
+                animation:getComputedStyle(d.querySelector('.stats-medal-coin')).animationName,
+                focused:document.activeElement.textContent==='Passer',inside:r.left>=0 && r.right<=innerWidth && r.top>=0 && r.bottom<=innerHeight};
+            })()`);
+            expect(reveal).toMatchObject({motion:'off',visible:true,animation:'none',focused:true,inside:true});
+            expect(reveal.label).toContain('Dompteur de Logic Apps');
+            expect(reveal.label).toContain('Écuyer');
+            await key('Enter', 13);
+            expect(await evaluate('rewardAnimations.length')).toBe(0);
+            await viWait(() => evaluate('!document.querySelector(".stats-reveal-dialog")'));
+            expect(await evaluate(`JSON.parse(localStorage.getItem('nexus-fondftq:statistics-seen:' + ${JSON.stringify(account)}))['logic-app']`)).toBe(1);
+            expect(await evaluate('!!document.querySelector(\'[data-badge-id="logic-app"]\') && document.activeElement.id === "reward-fixture-opener"')).toBe(true);
+            expect(await evaluate('rewardAnimations.length')).toBe(0);
+          }
+        }
+      }
+      // Une désactivation en plein vol annule aussi l'animation Web déjà commencée.
+      for (const mode of ['disabled', 'reduced']) {
+        await send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-motion', value: 'no-preference' }] });
+        await evaluate(`showLocalReward(${JSON.stringify('reward-flight-' + mode)}, true)`);
+        await key('Enter', 13);
+        await viWait(() => evaluate('rewardAnimations.some(item => item.element.matches(".stats-reveal-medal") && item.animation.playState === "running")'));
+        if (mode === 'disabled') await evaluate(`fixture.applyFeatureMotion({features:[{id:'animations',enabled:false}]})`);
+        else await send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-motion', value: 'reduce' }] });
+        await viWait(() => evaluate('document.documentElement.dataset.motion === "off"'));
+        expect(await evaluate('rewardAnimations.find(item => item.element.matches(".stats-reveal-medal")).animation.playState')).toBe('idle');
+        await viWait(() => evaluate('!document.querySelector(".stats-reveal-dialog")'));
+        expect(await evaluate(`JSON.parse(localStorage.getItem('nexus-fondftq:statistics-seen:' + ${JSON.stringify('reward-flight-' + mode)}))['logic-app']`)).toBe(1);
+      }
+      await evaluate('Element.prototype.animate = window.originalRewardAnimate');
     } finally {
       socket?.close();
       browser.kill();

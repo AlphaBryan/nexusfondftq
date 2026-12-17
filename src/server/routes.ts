@@ -12,6 +12,7 @@ import { CalendarError, CalendarStore } from '../calendar.js';
 import { AzureAnalysis, type AnalysisContext } from '../azure-analysis.js';
 import { AzureEffortError, effortChangesSchema, updateAzureEffort } from '../azure-effort.js';
 import { AzureSubtaskError, createAzureSubtask, subtaskSchema } from '../azure-subtask.js';
+import { AzurePullRequestError, completeAzurePullRequest, mergeSnapshotSchema, prepareAzurePullRequest } from '../azure-pull-request.js';
 import { CopilotService, type DeploymentEnvironment } from '../copilot.js';
 import { ImplementationService } from '../implementation.js';
 import { defaultBaseBranch, listBaseBranches } from '../implementation-repository.js';
@@ -40,6 +41,8 @@ export interface RouteDeps {
   getLinkedPullRequests?: typeof getLinkedPullRequests;
   updateEffort?: typeof updateAzureEffort;
   createSubtask?: typeof createAzureSubtask;
+  preparePullRequest?: typeof prepareAzurePullRequest;
+  completePullRequest?: typeof completeAzurePullRequest;
   repositoryAssociations?: Pick<RepositoryAssociations, 'get' | 'start' | 'clear' | 'confirm' | 'repositoriesFor'>;
   copilot?: Pick<CopilotService, 'connectionStatus' | 'login' | 'cancelLogin' | 'get' | 'getDeployment' | 'start' | 'cancel' | 'clear' | 'associateRepositories' | 'answerPermission'>;
   implementation?: Pick<ImplementationService, 'get' | 'start' | 'startFix' | 'approve' | 'answer' | 'chat' | 'close' | 'clear'>;
@@ -112,6 +115,7 @@ export function createApiRouter(deps: RouteDeps): Router {
   let azureConnectionRevision = randomUUID();
   let latestDashboard: AzureDashboard | null = null;
   let effortWrites = 0;
+  const completingPullRequests = new Set<number>();
   let changingConnection = false;
   let historyCache: { data: Awaited<ReturnType<typeof getAzurePullRequestHistory>>; loadedAt: number } | null = null;
   let historyRequest: Promise<Awaited<ReturnType<typeof getAzurePullRequestHistory>>> | null = null;
@@ -393,6 +397,52 @@ export function createApiRouter(deps: RouteDeps): Router {
     } catch (error) {
       res.status(error instanceof AzureSubtaskError ? error.status : 502).json({ error: toMessage(error) });
     } finally { effortWrites--; }
+  });
+
+  router.post('/azure/pull-requests/:id/:action', async (req, res) => {
+        res.set('Cache-Control', 'no-store');
+        if (!isLocalJsonRequest(req)) { res.status(403).json({ error: 'Requête locale invalide.' }); return; }
+        const id = Number(req.params.id);
+        const action = req.params.action;
+        const bodySchema = action === 'prepare'
+          ? z.object({ azureConnectionRevision: z.string().min(1) }).strict()
+          : action === 'complete'
+            ? mergeSnapshotSchema.extend({ azureConnectionRevision: z.string().min(1), deleteSourceBranch: z.boolean() }).strict()
+            : null;
+        const body = bodySchema?.safeParse(req.body as unknown);
+        if (!/^[1-9]\d*$/.test(req.params.id) || !Number.isSafeInteger(id) || !body?.success) {
+          res.status(400).json({ error: 'Demande de fusion invalide.' }); return;
+        }
+        if (changingConnection || body.data.azureConnectionRevision !== azureConnectionRevision) {
+          res.status(409).json({ error: 'La connexion Azure DevOps a changé. Actualise avant de réessayer.' }); return;
+        }
+        const item = latestDashboard?.pullRequests.find((entry) => entry.id === id);
+        if (!item?.repositoryId) {
+          res.status(403).json({ error: 'Cette PR ne figure pas dans le tableau de bord chargé. Actualise avant de réessayer.' }); return;
+        }
+        if (completingPullRequests.has(id)) {
+          res.status(409).json({ error: 'Une fusion est déjà en cours pour cette PR. Vérifie son état dans Azure DevOps.' }); return;
+        }
+        const pr = { id, project: item.project, repositoryId: item.repositoryId };
+        effortWrites++;
+        if (action === 'complete') completingPullRequests.add(id);
+        try {
+          if (action === 'prepare') {
+            const pullRequest = await (deps.preparePullRequest ?? prepareAzurePullRequest)(pr);
+            res.json({ pullRequest, azureConnectionRevision });
+          } else {
+            const input = mergeSnapshotSchema.extend({ azureConnectionRevision: z.string().min(1), deleteSourceBranch: z.boolean() }).strict().parse(body.data);
+            const status = await (deps.completePullRequest ?? completeAzurePullRequest)(pr, {
+              sourceCommit: input.sourceCommit, sourceRefName: input.sourceRefName, targetRefName: input.targetRefName,
+            }, input.deleteSourceBranch);
+            res.json({ status, azureConnectionRevision });
+          }
+        } catch (error) {
+          res.status(error instanceof AzurePullRequestError ? error.status : 502).json({ error: toMessage(error) });
+        } finally {
+          if (action === 'complete') completingPullRequests.delete(id);
+          effortWrites--;
+        }
   });
 
   router.get('/azure-devops/workitems/:id/pullrequests', async (req, res) => {

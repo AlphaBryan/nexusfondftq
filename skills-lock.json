@@ -1,12 +1,20 @@
 {
-  "version": 2,
   "skills": {
     "design-taste-frontend": {
-      "source": "Leonxlnx/taste-skill",
       "commit": "952435f63acece7d2fcb4b4d3c1786c1c43603e0",
-      "sourceType": "github",
+      "computedHash": "b10eab0a9684cd09cf34c31ef04a3bf530a5f4404422f9c520d42372d670c7fc",
       "skillPath": "skills/taste-skill/SKILL.md",
-      "computedHash": "b10eab0a9684cd09cf34c31ef04a3bf530a5f4404422f9c520d42372d670c7fc"
+      "source": "Leonxlnx/taste-skill",
+      "sourceType": "github"
+    },
+    "ui-animation": {
+      "commit": "63e973e12d9bac2f69f10a7cda2bec2fbd399c5a",
+      "computedHash": "4ae4609b63769975a57728d09a92c37de7a4461dbb39ae195fbfa2a34b33bd18",
+      "installMode": "copy",
+      "skillPath": "skills/ui-animation/SKILL.md",
+      "source": "mblode/agent-skills",
+      "sourceType": "github"
     }
-  }
+  },
+  "version": 2
 }

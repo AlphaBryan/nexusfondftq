@@ -1103,6 +1103,23 @@ p {
 .linked-pr-list p { margin: .25rem 0 0; }
 .linked-pr-content { margin: 1rem 0; min-height: 0; overflow-y: auto; }
 .linked-pr-dialog > button { align-self: flex-start; flex: none; }
+.pr-completion-dialog { width: min(40rem, calc(100vw - 2rem)); }
+.pr-completion-dialog[open] { display: flex; flex-direction: column; gap: 12px; }
+.pr-completion-dialog h2 { margin: 0; }
+.pr-completion-dialog > p { margin: 0; }
+.pr-completion-details dl { display: grid; gap: 10px; margin: 0; }
+.pr-completion-detail { display: grid; grid-template-columns: minmax(9rem, 0.65fr) minmax(0, 1fr); gap: 12px; }
+.pr-completion-detail dt { color: var(--text-dim); }
+.pr-completion-detail dd { min-width: 0; margin: 0; overflow-wrap: anywhere; }
+.pr-completion-option { display: flex; align-items: flex-start; gap: 10px; }
+.pr-completion-option input { flex: none; margin: 0.3em 0 0; }
+.pr-completion-strategy { font-weight: 600; }
+.pr-completion-status:empty { display: none; }
+.pr-completion-verification { display: grid; gap: 10px; padding: 12px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--raised-2); }
+.pr-completion-verification p { margin: 0; }
+.pr-completion-verification > button { justify-self: start; white-space: normal; }
+.pr-completion-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; }
+.pr-completion-actions button { max-width: 100%; white-space: normal; }
 .implementation-dialog fieldset { border: 0; padding: 0; margin: 1.25rem 0; }
 .implementation-dialog legend { font-weight: 600; margin-bottom: 0.5rem; }
 .implementation-choice { display: flex; align-items: baseline; gap: 0.5rem; margin: 0.5rem 0; }
@@ -1695,6 +1712,7 @@ button.work-item-title-link {
   animation: toast-in .2s ease-out;
 }
 .toast-error { border-left-color: var(--red); }
+.toast-pending { border-left-color: var(--amber); }
 .toast-icon {
   flex: none;
   display: grid;
@@ -1708,6 +1726,8 @@ button.work-item-title-link {
   font-weight: 700;
 }
 .toast-error .toast-icon { background: var(--red); }
+.toast-pending .toast-icon { background: var(--amber); color: var(--amber-ink); }
+.toast-pending .toast-icon svg { display: block; }
 .toast-body { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; gap: 8px; }
 .toast-body textarea { width: 100%; font-size: var(--text-xs); }
 .toast-close {
@@ -1980,6 +2000,7 @@ button.work-item-title-link {
 .calendar-task-manual { border-top: 1px solid var(--border); }
 @media (max-width: 480px) {
   .calendar-fields { grid-template-columns: minmax(0, 1fr); }
+  .pr-completion-detail { grid-template-columns: minmax(0, 1fr); gap: 2px; }
 }
 .calendar-field input,
 .azure-portal-connection select,
@@ -3349,7 +3370,8 @@ pre.command {
   border-radius: var(--radius);
 }
 @supports ((backdrop-filter: blur(4px)) or (-webkit-backdrop-filter: blur(4px))) and (background: color-mix(in srgb, white 88%, transparent)) {
-  .row-actions-panel {
+  .row-actions-panel,
+  .row-actions-panel.is-compact {
     background: color-mix(in srgb, var(--raised) 88%, transparent);
     -webkit-backdrop-filter: blur(4px);
     backdrop-filter: blur(4px);
@@ -3384,9 +3406,9 @@ pre.command {
 .row-actions-slot .deployment-icon > svg { color: var(--brand-orange); }
 .row-actions-panel:not(.is-compact) .row-actions-slot .note-badge {
   position: absolute;
-  left: calc(var(--icon-x) + 10px);
-  top: var(--icon-y);
-  transform: translateY(-50%);
+  left: var(--badge-x);
+  top: var(--badge-y);
+  transform: translate(-50%, -50%);
   pointer-events: none;
 }
 .row-actions-slot button[data-active="true"]:not(:disabled) { background: var(--raised-2); }
@@ -3399,6 +3421,52 @@ pre.command {
 .row-actions-panel.is-compact .row-actions-slot button > svg { position: static; transform: none; flex: none; }
 @media (prefers-reduced-motion: reduce) {
   .row-actions-slot button { transition: none; }
+}
+
+/* La salutation garde sa place et son nom accessible pendant les changements. */
+.greeting-content { display: inline-flex; align-items: center; flex-wrap: wrap; }
+.greeting-word { display: inline-grid; flex: none; white-space: nowrap; }
+.greeting-word > span { grid-area: 1 / 1; justify-self: end; }
+.greeting-word-measure { visibility: hidden; }
+.greeting-name { margin-left: .25em; }
+.greeting-word-next { opacity: 0; }
+.greeting-word[data-greeting-phase='crossfade'] > .greeting-word-current,
+.greeting-word[data-greeting-phase='crossfade'] > .greeting-word-next { animation: 650ms ease-in-out both; animation-delay: var(--greeting-word-delay, 0ms); }
+.greeting-word[data-greeting-phase='crossfade'] > .greeting-word-current { animation-name: greeting-out; }
+.greeting-word[data-greeting-phase='crossfade'] > .greeting-word-next { animation-name: greeting-in; }
+.greeting-scene { display: inline-flex; flex: none; margin-left: 8px; color: var(--text-dim); vertical-align: middle; }
+.greeting-scene svg { width: 52px; height: 26px; }
+.greeting-sword { transform-origin: 18px 19px; animation: greeting-sword 2.5s ease-in-out infinite; animation-delay: var(--greeting-delay, 0s); }
+.greeting-flame { transform-origin: 43px 19px; animation: greeting-flame 2.5s ease-in-out infinite; animation-delay: var(--greeting-delay, 0s); }
+.motion-notice { max-width: 62ch; margin: 6px 0 0; font-size: var(--text-sm); }
+@keyframes greeting-out { from { opacity: 1; } to { opacity: 0; } }
+@keyframes greeting-in { from { opacity: 0; } to { opacity: 1; } }
+@keyframes greeting-sword { 0%, 100% { transform: rotate(12deg); } 50% { transform: rotate(-28deg); } }
+@keyframes greeting-flame { 0%, 100% { transform: scaleX(.65); } 50% { transform: scaleX(1.35); } }
+@media (max-width: 500px) {
+  .page-header:has(> .overview-heading) { flex-wrap: wrap; }
+  .page-header > .overview-heading { flex: 1 1 100%; }
+  .greeting-scene { margin-left: 4px; }
+  .greeting-scene svg { width: 46px; height: 23px; }
+}
+
+/* S'applique aussi aux dialogues hors #app, aux pseudo-éléments et au démarrage. */
+html[data-motion='off'] :not(#motion-override),
+html[data-motion='off'] :not(#motion-override)::before,
+html[data-motion='off'] :not(#motion-override)::after {
+  animation: none !important;
+  transition: none !important;
+  scroll-behavior: auto !important;
+}
+html[data-motion='off'] .stats-loading-bar span { width: 100%; opacity: .5; }
+html[data-motion='off'] .stats-reveal-rays,
+html[data-motion='off'] .stats-reveal-particles,
+html[data-motion='off'] .stats-medal-shine { display: none; }
+@media (prefers-reduced-motion: reduce) {
+  :not(#motion-override), :not(#motion-override)::before, :not(#motion-override)::after {
+    animation: none !important; transition: none !important; scroll-behavior: auto !important;
+  }
+  .stats-loading-bar span { width: 100%; opacity: .5; }
 }
 .row-actions-panel.is-compact .pr-copy-button::after { content: attr(data-action-label); }
 .pr-active .c-actions { display: flex; align-items: center; position: relative; z-index: 1; }

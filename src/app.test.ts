@@ -7,7 +7,7 @@ class Element {
   children: Element[] = [];
   parentElement?: Element;
   content = { childNodes: [] };
-  listeners: Record<string, (event?: { preventDefault: () => void; key?: string; stopPropagation?: () => void; pointerType?: string; target?: Element }) => unknown> = {};
+  listeners: Record<string, (event?: { preventDefault: () => void; key?: string; stopPropagation?: () => void; pointerType?: string; target?: Element; animationName?: string }) => unknown> = {};
   className = '';
   textContent = '';
   disabled = false;
@@ -103,24 +103,28 @@ function app(fetchMock: typeof fetch, session = new Map<string, string>(), stora
   openWindow?: (url: string, target: string, features: string) => unknown;
   portalFetch?: typeof fetch;
   setLocalStorage?: (key: string, value: string) => void;
+  startupFeatures?: () => Promise<Response>;
+  motionMedia?: { matches: boolean; addEventListener: (name: string, callback: () => void) => void };
 } = {}) {
   const root = new Element('root');
   const body = new Element('body');
   const toastRegion = Object.assign(new Element('div'), { className: 'toast-region' });
   const windowListeners = new Map<string, Set<(event: never) => void>>();
   const documentListeners = new Map<string, (event: never) => void>();
+  const documentElement = Object.assign(new Element('html'), { clientWidth: 800, attributes: { 'data-motion': 'off' } });
+  let starting = false;
   body.appendChild(root);
   body.appendChild(toastRegion);
   body.attributes = root.attributes;
   const scope = readFileSync(new URL('../public/work-items.js', import.meta.url), 'utf8').replace(/^export /gm, '');
   const source = scope + '\n' + readFileSync(new URL('../public/app.js', import.meta.url), 'utf8')
     .replace(/^import .*;\r?\n/gm, '')
-    .replace(/\r?\ninit\(\);\s*$/, '\nglobalThis.testApp = { openDeployment, openLinkedPullRequests, renderRowActions, calendarTaskBreakdown, renderCalendar, calendarTaskPicker, renderInvestigationFix, renderInvestigationCode, renderStatsRanks, renderBadge, statisticsRank, state, navigate, renderOverview, refreshAzure, refreshPullRequestHistory, renderConnections, openCalendar, syncCalendar, openAnalysis, openStatistics, init, readWorkTime, workTimeTotals, renderTimeCells, effortAlerts, renderFindings, setEstimates: (estimates, loading = false, error = "") => { estimateTracking = { estimates, loading, error }; }, updateTimes: () => timeIndicators.forEach((update) => update()) };');
+    .replace(/\r?\ninit\(\);\s*$/, '\nglobalThis.testApp = { openDeployment, openLinkedPullRequests, openPullRequestCompletion, renderRowActions, calendarTaskBreakdown, renderCalendar, calendarTaskPicker, renderInvestigationFix, renderInvestigationCode, renderStatsRanks, renderBadge, statisticsRank, state, navigate, renderOverview, refreshAzure, refreshPullRequestHistory, renderConnections, openCalendar, syncCalendar, openAnalysis, openStatistics, init, readWorkTime, workTimeTotals, renderTimeCells, effortAlerts, renderFindings, setEstimates: (estimates, loading = false, error = "") => { estimateTracking = { estimates, loading, error }; }, updateTimes: () => timeIndicators.forEach((update) => update()) };');
   const context = {
     document: {
       body,
       get activeElement() { return Element.activeElement; },
-      documentElement: { clientWidth: 800 },
+      documentElement,
       get visibilityState() { return options.visibilityState?.() ?? 'visible'; },
       getElementById: (id: string) => id === 'toast-region' ? toastRegion : root,
       addEventListener: (name: string, callback: (event: never) => void) => documentListeners.set(name, callback),
@@ -161,7 +165,9 @@ function app(fetchMock: typeof fetch, session = new Map<string, string>(), stora
       writeText: options.writeClipboard ?? (async () => {}),
       ...(options.writeRichClipboard ? { write: options.writeRichClipboard } : {}),
     } },
-    fetch: (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => String(input).includes('/api/notes/')
+    fetch: (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => starting && String(input) === '/api/features'
+      ? options.startupFeatures?.() ?? Promise.resolve(response({ features: [{ id: 'animations', enabled: true }] }))
+      : String(input).includes('/api/notes/')
       ? options.notesFetch?.(input, init) ?? Promise.resolve(response({ counts: {}, notes: [] }))
       : String(input).endsWith('/api/calendar?overview=1')
       ? options.overviewCalendar?.(input, init) ?? Promise.resolve(response({ range: { currentWeek: '2026-12-07', today: '2026-12-10' }, entries: [] }))
@@ -171,6 +177,7 @@ function app(fetchMock: typeof fetch, session = new Map<string, string>(), stora
     window: {
       innerWidth: 800,
       innerHeight: 700,
+      matchMedia: () => options.motionMedia,
       setInterval: options.setInterval ?? (() => 1),
       clearInterval: options.clearInterval ?? (() => {}),
       setTimeout: options.setTimeout ?? ((callback: () => void, delay: number) => {
@@ -189,10 +196,11 @@ function app(fetchMock: typeof fetch, session = new Map<string, string>(), stora
     },
   };
   runInNewContext(source, context);
-  return { root: body, windowListeners, documentListeners, ...((context as typeof context & {
+  const testApp = (context as typeof context & {
     testApp: {
       openDeployment: (subject: string, item: object) => void;
       openLinkedPullRequests: (item: object, opener: Element) => void;
+      openPullRequestCompletion: (pr: object, opener: Element) => void;
       renderRowActions: (subject: string, buttons: Element[]) => Element;
       calendarTaskPicker: (tasks: object[], entries: object[], start: string, editing?: object) => { element: Element; input: Element; selected: () => { id: number } | null };
       renderInvestigationFix: (fix: object | null, onFix: () => void) => Element;
@@ -221,8 +229,185 @@ function app(fetchMock: typeof fetch, session = new Map<string, string>(), stora
       setEstimates: (estimates: object, loading?: boolean, error?: string) => void;
       updateTimes: () => void;
     };
-  }).testApp) };
+  }).testApp;
+  return { root: body, documentElement, windowListeners, documentListeners, ...testApp, init: () => {
+    starting = true;
+    try { return testApp.init(); } finally { starting = false; }
+  } };
 }
+
+describe('préférence globale de mouvement', () => {
+  it('conserve un seul cycle de salutation pendant les rendus et actualisations rapprochés', async () => {
+    const timers = new Map<number, { run: () => void; delay: number }>();
+    let id = 0;
+    const media = { matches: false, addEventListener: (_name: string, _callback: () => void) => {} };
+    const fetchMock = vi.fn<typeof fetch>(async (input) => {
+      if (String(input) === '/api/state') return response({ repoContext: null, azureConnectionRevision: 'a' });
+      if (String(input) === '/api/azure-devops') return response({ ...dashboard, displayName: 'Camille Exemple', azureConnectionRevision: 'a' });
+      return response({ connected: true });
+    });
+    const ui = app(fetchMock, new Map(), new Map(), {
+      motionMedia: media,
+      setInterval: (run, delay) => { timers.set(++id, { run, delay }); return id; },
+      clearInterval: (timer) => { timers.delete(timer); },
+    });
+    await ui.init();
+    await vi.waitFor(() => expect(ui.documentElement.attributes['data-motion']).toBe('on'));
+    ui.state.azure = { ...dashboard, displayName: 'Camille Exemple' };
+    ui.state.azureDevOpsConnected = true;
+    ui.renderOverview({ refresh: false });
+    const greetingTimers = () => [...timers.entries()].filter(([, timer]) => timer.delay === 2000);
+    const greeting = () => find(ui.root, (el) => el.className === 'greeting-word')!;
+    const currentWord = () => find(greeting(), (el) => el.className === 'greeting-word-current')!;
+    const nextWord = () => find(greeting(), (el) => el.className === 'greeting-word-next');
+    const animationEnd = () => greeting().listeners.animationend!({ target: nextWord(), animationName: 'greeting-in', preventDefault() {} });
+    const original = greetingTimers()[0]!;
+    original[1].run();
+    expect(currentWord().textContent).toBe('Bonjour');
+    expect(nextWord()?.textContent).toBe('Hello');
+    expect(greeting().attributes['data-greeting-phase']).toBe('crossfade');
+    original[1].run();
+    expect(greeting().children).toHaveLength(6);
+    expect(nextWord()?.textContent).toBe('Hello');
+    for (let i = 0; i < 5; i++) {
+      await ui.refreshAzure();
+      expect(greetingTimers().map(([timer]) => timer)).toEqual([original[0]]);
+      expect(currentWord().textContent).toBe('Bonjour');
+      expect(nextWord()?.textContent).toBe('Hello');
+      expect(greeting().attributes['data-greeting-phase']).toBe('crossfade');
+    }
+    animationEnd();
+    expect(currentWord().textContent).toBe('Hello');
+    expect(nextWord()).toBeUndefined();
+    await ui.refreshAzure();
+    expect(currentWord().textContent).toBe('Hello');
+    original[1].run();
+    animationEnd();
+    expect(currentWord().textContent).toBe('Hola');
+    ui.navigate('features');
+    expect(greetingTimers()).toHaveLength(0);
+  });
+
+  it('charge le réglage, persiste son changement et nettoie les intervalles en naviguant ou en réduisant les mouvements', async () => {
+    let enabled = true;
+    let changeMotion = () => {};
+    const media = { matches: false, addEventListener: (_name: string, callback: () => void) => { changeMotion = callback; } };
+    const timers = new Map<number, { run: () => void; delay: number }>();
+    let nextTimer = 0;
+    const feature = () => ({ id: 'animations', name: 'Animations', description: 'Mouvements', enabled });
+    const fetchMock = vi.fn<typeof fetch>(async (input, init) => {
+      if (String(input) === '/api/features') {
+        if (init?.method === 'PUT') enabled = JSON.parse(String(init.body)).animations;
+        return response({ features: [feature()] });
+      }
+      if (String(input) === '/api/state') return response({ repoContext: null, azureConnectionRevision: 'a' });
+      return response({ connected: false });
+    });
+    const ui = app(fetchMock, new Map(), new Map(), {
+      startupFeatures: async () => response({ features: [feature()] }),
+      motionMedia: media,
+      setInterval: (run, delay) => { timers.set(++nextTimer, { run, delay }); return nextTimer; },
+      clearInterval: (id) => { timers.delete(id); },
+    });
+    await ui.init();
+    await vi.waitFor(() => expect(ui.documentElement.attributes['data-motion']).toBe('on'));
+    ui.state.azure = { ...dashboard, displayName: 'Camille Exemple' };
+    ui.renderOverview({ refresh: false });
+    const greeting = () => find(ui.root, (el) => el.className === 'greeting-word')!;
+    const currentWord = () => find(greeting(), (el) => el.className === 'greeting-word-current')!;
+    const interval = () => [...timers.values()].filter((timer) => timer.delay === 2000);
+    expect(interval()).toHaveLength(1);
+    interval()[0]!.run();
+    expect(currentWord().textContent).toBe('Bonjour');
+    const interrupted = greeting();
+    media.matches = true; changeMotion();
+    expect(interval()).toHaveLength(0);
+    interrupted.listeners.animationend!({ target: interrupted.querySelector('.greeting-word-next'), animationName: 'greeting-in', preventDefault() {} });
+    expect(currentWord().textContent).toBe('Bonjour');
+    media.matches = false; changeMotion();
+    interval()[0]!.run();
+    greeting().listeners.animationend!({ target: greeting().querySelector('.greeting-word-next'), animationName: 'greeting-in', preventDefault() {} });
+    expect(currentWord().textContent).toBe('Hello');
+    expect(find(ui.root, (el) => el.tag === 'h1')?.attributes['aria-label']).toBe('Bonjour Slayer Camille');
+    media.matches = true; changeMotion();
+    expect(ui.documentElement.attributes['data-motion']).toBe('off');
+    expect(interval()).toHaveLength(0);
+    expect(currentWord().textContent).toBe('Bonjour');
+    expect(find(ui.root, (el) => el.className === 'motion-notice muted')?.hidden).toBe(false);
+    media.matches = false; changeMotion();
+    expect(interval()).toHaveLength(1);
+    expect(find(ui.root, (el) => el.className === 'motion-notice muted')?.hidden).toBe(true);
+    ui.navigate('features');
+    expect(interval()).toHaveLength(0);
+    await vi.waitFor(() => expect(find(ui.root, (el) => el.attributes['aria-label'] === 'Animations')).toBeDefined());
+    const input = find(ui.root, (el) => el.attributes['aria-label'] === 'Animations')!;
+    input.checked = false;
+    await input.listeners.change!();
+    expect(fetchMock).toHaveBeenCalledWith('/api/features', expect.objectContaining({ method: 'PUT', body: JSON.stringify({ animations: false }) }));
+    expect(ui.documentElement.attributes['data-motion']).toBe('off');
+    ui.navigate('overview');
+    expect(interval()).toHaveLength(0);
+    expect(currentWord().textContent).toBe('Bonjour');
+    const restored = app(fetchMock, new Map(), new Map(), { startupFeatures: async () => response({ features: [feature()] }), motionMedia: media });
+    await restored.init();
+    await vi.waitFor(() => expect(restored.documentElement.attributes['data-motion']).toBe('off'));
+    ui.navigate('features');
+    await vi.waitFor(() => expect(find(ui.root, (el) => el.attributes['aria-label'] === 'Animations')).toBeDefined());
+    const reenable = find(ui.root, (el) => el.attributes['aria-label'] === 'Animations')!;
+    reenable.checked = true;
+    await reenable.listeners.change!();
+    ui.navigate('overview');
+    expect(interval()).toHaveLength(1);
+    ui.navigate('features');
+    expect(interval()).toHaveLength(0);
+  });
+
+  it('ne laisse pas une lecture initiale tardive annuler un réglage enregistré', async () => {
+    const pending = deferred<Response>();
+    let enabled = true;
+    const feature = () => ({ id: 'animations', name: 'Animations', description: 'Mouvements', enabled });
+    const ui = app(async (input, init) => {
+      if (String(input) === '/api/features') {
+        if (init?.method === 'PUT') enabled = JSON.parse(String(init.body)).animations;
+        return response({ features: [feature()] });
+      }
+      if (String(input) === '/api/state') return response({ repoContext: null, azureConnectionRevision: 'a' });
+      return response({ connected: false });
+    }, new Map(), new Map(), { startupFeatures: () => pending.promise });
+    await ui.init();
+    ui.navigate('features');
+    await vi.waitFor(() => expect(find(ui.root, (el) => el.attributes['aria-label'] === 'Animations')).toBeDefined());
+    const input = find(ui.root, (el) => el.attributes['aria-label'] === 'Animations')!;
+    input.checked = false;
+    await input.listeners.change!();
+    pending.resolve(response({ features: [{ ...feature(), enabled: true }] }));
+    await Promise.resolve(); await Promise.resolve(); await Promise.resolve();
+    expect(ui.documentElement.attributes['data-motion']).toBe('off');
+  });
+
+  it('reste statique et explique comment réessayer si le réglage est indisponible', async () => {
+    const ui = app(async (input) => String(input) === '/api/features'
+      ? response({ features: [{ id: 'animations', name: 'Animations', description: 'Mouvements', enabled: true }] })
+      : String(input) === '/api/state' ? response({ repoContext: null, azureConnectionRevision: 'a' }) : response({ connected: false }),
+    new Map(), new Map(), { startupFeatures: async () => response({ error: 'Indisponible' }, 503) });
+    await ui.init();
+    await vi.waitFor(() => expect(find(ui.root, (el) => el.textContent.includes('Réglage des animations indisponible'))).toBeDefined());
+    expect(ui.documentElement.attributes['data-motion']).toBe('off');
+    ui.navigate('features');
+    await vi.waitFor(() => expect(ui.documentElement.attributes['data-motion']).toBe('on'));
+    expect(find(ui.root, (el) => el.textContent.includes('Réglage des animations indisponible'))).toBeUndefined();
+  });
+
+  it('bloque les animations CSS et conserve un chargement visible', () => {
+    const css = readFileSync(new URL('../public/style.css', import.meta.url), 'utf8');
+    const html = readFileSync(new URL('../public/index.html', import.meta.url), 'utf8');
+    expect(html).toContain('data-motion="off"');
+    expect(css).toContain("html[data-motion='off'] :not(#motion-override)::after");
+    expect(css).toContain('animation: none !important');
+    expect(css).toContain("html[data-motion='off'] .stats-loading-bar span { width: 100%;");
+    expect(css).toContain('@media (prefers-reduced-motion: reduce)');
+  });
+});
 
 describe('modale des PR liées', () => {
   it('affiche erreur et reprise distinctement du résultat vide, puis restaure le focus', async () => {
@@ -570,6 +755,21 @@ describe('résumé du calendrier', () => {
 });
 
 describe('pull requests à réviser', () => {
+  const preparedPullRequest = {
+    id: 91, title: 'Ranger les données client', sourceRefName: 'refs/heads/feature/données-client',
+    targetRefName: 'refs/heads/main', sourceCommit: 'commit-prepared-91',
+  };
+  const activePullRequest = {
+    id: 91, title: preparedPullRequest.title, project: 'Projet', repository: 'Catalogue',
+    url: 'https://fstq.visualstudio.com/Projet/_git/Catalogue/pullrequest/91', commentCount: 0, createdByMe: true,
+  };
+  const textOf = (element: Element): string => element.textContent + element.children.map(textOf).join('');
+  const openCompletion = (ui: ReturnType<typeof app>) => {
+    const opener = new Element('button');
+    ui.openPullRequestCompletion(activePullRequest, opener);
+    return { opener, dialog: find(ui.root, (element) => element.className.includes('pr-completion-dialog'))! };
+  };
+
   it('retire la section et les raccourcis Copilot généraux', () => {
     const ui = app(vi.fn());
     ui.state.azure = dashboard;
@@ -579,6 +779,117 @@ describe('pull requests à réviser', () => {
       expect(find(ui.root, (element) => element.tag === 'button' && element.attributes['aria-label'] === action)).toBeUndefined();
     }
     expect(find(ui.root, (element) => element.textContent === 'Actions Copilot')).toBeUndefined();
+  });
+
+  it('propose la complétion dans la liste des PR actives et confirme les détails avant tout envoi', async () => {
+    const fetchMock = vi.fn<typeof fetch>(async (input) => String(input).endsWith('/prepare')
+      ? response({ pullRequest: preparedPullRequest, azureConnectionRevision: 'rev-91' })
+      : response({}));
+    const ui = app(fetchMock);
+    ui.state.azureConnectionRevision = 'rev-91';
+    ui.state.azure = { ...dashboard, pullRequests: [activePullRequest] };
+    ui.renderOverview({ refresh: false });
+    expect(find(ui.root, (element) => element.attributes['aria-label'] === 'Compléter la PR… !91')).toBeDefined();
+    const opener = find(ui.root, (element) => element.attributes['aria-label'] === 'Compléter la PR… !91')!;
+    opener.listeners.click!();
+    const dialog = find(ui.root, (element) => element.className.includes('pr-completion-dialog'))!;
+    await vi.waitFor(() => expect(find(dialog, (element) => element.tag === 'dl')).toBeDefined());
+
+    for (const detail of [
+      'PR !91', preparedPullRequest.title, preparedPullRequest.sourceRefName, preparedPullRequest.targetRefName,
+      'squash (obligatoire)',
+    ]) expect(textOf(dialog).toLowerCase()).toContain(detail.toLowerCase());
+    const deleteBranch = find(dialog, (element) => element.tag === 'input' && element.attributes.type === 'checkbox')!;
+    expect(deleteBranch.checked).toBe(false);
+    expect(fetchMock.mock.calls.some(([input]) => String(input).endsWith('/complete'))).toBe(false);
+    expect(find(dialog, (element) => element.tag === 'button'
+      && textOf(element) === 'Confirmer la fusion squash')?.disabled).toBe(false);
+  });
+
+  it('envoie les références préparées telles quelles, le choix de suppression, puis actualise après une fusion confirmée', async () => {
+    const fetchMock = vi.fn<typeof fetch>(async (input, init) => {
+      const path = String(input);
+      if (path.endsWith('/prepare')) return response({ pullRequest: preparedPullRequest, azureConnectionRevision: 'rev-91' });
+      if (path.endsWith('/complete')) return response({ status: 'completed', azureConnectionRevision: 'rev-91' });
+      if (path === '/api/azure-devops') return response({ ...dashboard, azureConnectionRevision: 'rev-91' });
+      if (path.endsWith('/analysis')) return response({ sources: [], wikis: [], warnings: [] });
+      return response({ error: `Requête inattendue ${path} ${init?.method ?? ''}` }, 500);
+    });
+    const ui = app(fetchMock);
+    ui.state.azureConnectionRevision = 'rev-91';
+    ui.state.azure = { ...dashboard };
+    const { dialog, opener } = openCompletion(ui);
+    await vi.waitFor(() => expect(find(dialog, (element) => element.tag === 'dl')).toBeDefined());
+    const deleteBranch = find(dialog, (element) => element.tag === 'input' && element.attributes.type === 'checkbox')!;
+    deleteBranch.checked = true;
+    namedButton(dialog, 'Confirmer la fusion squash').listeners.click!();
+
+    await vi.waitFor(() => expect(fetchMock.mock.calls.some(([input]) => String(input).endsWith('/complete'))).toBe(true));
+    const completeCall = fetchMock.mock.calls.find(([input]) => String(input).endsWith('/complete'))!;
+    expect(completeCall[0]).toBe('/api/azure/pull-requests/91/complete');
+    expect(JSON.parse(String(completeCall[1]?.body))).toEqual({
+      azureConnectionRevision: 'rev-91',
+      sourceCommit: 'commit-prepared-91',
+      sourceRefName: 'refs/heads/feature/données-client',
+      targetRefName: 'refs/heads/main',
+      deleteSourceBranch: true,
+    });
+    await vi.waitFor(() => expect(find(ui.root, (element) => element.className.includes('toast-success')
+      && textOf(element).includes('fusionnée'))).toBeDefined());
+    expect(Element.activeElement).toBe(opener);
+    await vi.waitFor(() => expect(fetchMock.mock.calls.some(([input]) => String(input) === '/api/azure-devops')).toBe(true));
+  });
+
+  it('présente un résultat pending sans succès et rend les erreurs de préparation et de fusion visibles', async () => {
+    const pendingFetch = vi.fn<typeof fetch>(async (input) => String(input).endsWith('/prepare')
+      ? response({ pullRequest: preparedPullRequest, azureConnectionRevision: 'rev-91' })
+      : String(input).endsWith('/complete')
+        ? response({ status: 'pending', azureConnectionRevision: 'rev-91' })
+        : response({ ...dashboard, azureConnectionRevision: 'rev-91' }));
+    const pendingUi = app(pendingFetch);
+    pendingUi.state.azureConnectionRevision = 'rev-91';
+    pendingUi.state.azure = { ...dashboard };
+    const { dialog: pendingDialog } = openCompletion(pendingUi);
+    await vi.waitFor(() => expect(find(pendingDialog, (element) => element.tag === 'dl')).toBeDefined());
+    namedButton(pendingDialog, 'Confirmer la fusion squash').listeners.click!();
+    await vi.waitFor(() => expect(find(pendingUi.root, (element) => element.className.includes('toast-pending'))).toBeDefined());
+    expect(find(pendingUi.root, (element) => element.className.includes('toast-success'))).toBeUndefined();
+    expect(find(pendingUi.root, (element) => element.className.includes('toast-pending') && textOf(element).includes('peut-être en cours'))).toBeDefined();
+    expect(find(pendingUi.root, (element) => element.className.includes('toast-pending') && textOf(element).includes('fusionnée'))).toBeUndefined();
+    const prepareCountBeforeVerification = pendingFetch.mock.calls.filter(([input]) => String(input).endsWith('/prepare')).length;
+    const { dialog: verificationDialog } = openCompletion(pendingUi);
+    expect(find(verificationDialog, (element) => element.className === 'pr-completion-verification' && !element.hidden)).toBeDefined();
+    expect(pendingFetch.mock.calls.filter(([input]) => String(input).endsWith('/prepare'))).toHaveLength(prepareCountBeforeVerification);
+    const verificationCheckbox = find(verificationDialog, (element) => element.tag === 'input'
+      && (element.attributes['aria-label']?.includes('J’ai vérifié dans Azure DevOps') ?? false))!;
+    const verificationButton = namedButton(verificationDialog, 'J’ai vérifié : recharger les détails');
+    expect(verificationButton.disabled).toBe(true);
+    verificationCheckbox.checked = true;
+    verificationCheckbox.listeners.change!();
+    expect(verificationButton.disabled).toBe(false);
+    verificationButton.listeners.click!();
+    await vi.waitFor(() => expect(pendingFetch.mock.calls.filter(([input]) => String(input).endsWith('/prepare')))
+      .toHaveLength(prepareCountBeforeVerification + 1));
+
+    const errorFetch = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(response({ error: 'Accès refusé.' }, 403))
+      .mockResolvedValueOnce(response({ pullRequest: preparedPullRequest, azureConnectionRevision: 'rev-91' }))
+      .mockResolvedValueOnce(response({ error: 'La PR a changé de branches.' }, 409));
+    const errorUi = app(errorFetch);
+    errorUi.state.azureConnectionRevision = 'rev-91';
+    errorUi.state.azure = { ...dashboard };
+    const { dialog } = openCompletion(errorUi);
+    await vi.waitFor(() => expect(find(dialog, (element) => element.getAttribute('role') === 'alert'
+      && element.textContent.includes('Accès refusé.'))).toBeDefined());
+    namedButton(dialog, 'Recharger les détails').listeners.click!();
+    await vi.waitFor(() => expect(find(dialog, (element) => element.tag === 'dl')).toBeDefined());
+    namedButton(dialog, 'Confirmer la fusion squash').listeners.click!();
+    await vi.waitFor(() => expect(find(dialog, (element) => element.getAttribute('role') === 'alert'
+      && element.textContent.includes('La PR a changé de branches.'))).toBeDefined());
+    expect(namedButton(dialog, 'Confirmer la fusion squash').disabled).toBe(true);
+    expect(find(dialog, (element) => element.className === 'pr-completion-verification' && !element.hidden)).toBeDefined();
+    expect(namedButton(dialog, 'J’ai vérifié : recharger les détails').disabled).toBe(true);
+    expect(find(errorUi.root, (element) => element.className.includes('toast-success'))).toBeUndefined();
   });
 
   it('montre mon vote, mes commentaires ouverts et la fusion pour les PR à réviser', () => {
@@ -595,6 +906,7 @@ describe('pull requests à réviser', () => {
     }] };
     ui.renderOverview({ refresh: false });
     const section = find(ui.root, (element) => element.className.includes('pr-review-requests'))!;
+    expect(find(section, (element) => element.attributes['aria-label'] === 'Compléter la PR… !82')).toBeDefined();
     const table = find(section, (element) => element.attributes.role === 'region')!;
     expect(table.attributes.tabindex).toBe('0');
     const header = find(section, (element) => element.className === 'rack-head')!;
@@ -881,6 +1193,51 @@ describe('pull requests à réviser', () => {
     expect(find(row(1), (element) => (element.attributes['aria-label']?.startsWith('Fusion possible :') ?? false))).toBeDefined();
     expect(find(row(2), (element) => element.attributes.title === 'Commentaires indisponibles')).toBeDefined();
     expect(find(row(2), (element) => (element.attributes.title?.startsWith('À vérifier :') ?? false))).toBeDefined();
+  });
+
+  it('reconnaît les politiques approuvées sans exiger de contrôles facultatifs, mais refuse le vert si un signal est bloqué ou incomplet', () => {
+    const base = {
+      title: 'PR', project: 'Projet', repository: 'Repo', url: 'https://example.com/pr', commentCount: 0,
+      reviewerVotes: { approved: 0, suggestions: 0, waitingForAuthor: 0, rejected: 0, noVote: 0 },
+      approvalCount: 0, mergeStatus: 'succeeded', isDraft: false, policyStatus: 'approved',
+      policyBlockers: [], requiredReviewerPolicies: [],
+      checksAvailable: true, checks: [],
+      pipelinesAvailable: true, pipelines: [],
+      unresolvedThreadsAvailable: true, unresolvedThreadCount: 0,
+    };
+    const ui = app(vi.fn());
+    ui.state.azure = { ...dashboard, pullRequests: [
+      { ...base, id: 1 },
+      { ...base, id: 2, checks: [{ name: 'CI', state: 'failed' }] },
+      { ...base, id: 3, checks: [{ name: 'CI', state: 'pending' }] },
+      { ...base, id: 4, checks: [{ name: 'CI', state: 'unexpected' }] },
+      { ...base, id: 5, policyStatus: 'blocked' },
+      { ...base, id: 6, policyStatus: 'pending' },
+      { ...base, id: 7, policyStatus: undefined },
+      { ...base, id: 8, mergeStatus: 'conflicts' },
+      { ...base, id: 9, isDraft: true },
+      { ...base, id: 10, isDraft: undefined },
+      { ...base, id: 11, checksAvailable: false },
+      { ...base, id: 12, pipelines: [{ name: 'API', url: '#api', status: 'unknown', freshness: 'current' }] },
+      { ...base, id: 13, pipelines: [{ name: 'API', url: '#api', status: 'failed', freshness: 'current' }] },
+      { ...base, id: 14, pipelinesAvailable: false },
+      { ...base, id: 15, mergeStatus: 'unrecognized' },
+      { ...base, id: 16, approvalCount: undefined, reviewerVotes: undefined },
+      { ...base, id: 17, unresolvedThreadsAvailable: false },
+      { ...base, id: 18, policyBlockers: [{ kind: 'other', status: 'pending' }] },
+    ] };
+    ui.renderOverview({ refresh: false });
+    const fusionStatus = (id: number) => {
+      const row = find(ui.root, (element) => element.className === 'strip pr-review-row'
+        && !!find(element, (child) => child.textContent === `!${id}`))!;
+      return find(row.children[1]!.children[4]!, (element) =>
+        element.className.includes('pr-status-icon') || element.className.includes('pr-status-text'))!;
+    };
+    expect(fusionStatus(1).className).toContain('passed');
+    for (const id of [2, 8, 13]) expect(fusionStatus(id).className).toContain('failed');
+    for (const id of [3, 6, 9, 18]) expect(fusionStatus(id).className).toContain('pending');
+    for (const id of [4, 7, 10, 11, 12, 14, 15, 16, 17]) expect(fusionStatus(id).className).toContain('unavailable');
+    expect(fusionStatus(5).className).toContain('failed');
   });
 });
 
@@ -3870,7 +4227,7 @@ describe('navigation du tableau de bord', () => {
     await vi.waitFor(() => expect(find(ui.root, (element) => element.textContent === 'Test')).toBeDefined());
   });
 
-  it('salue le premier prénom dans le titre de l’accueil et conserve le sourire', async () => {
+  it('salue le premier prénom avec un nom accessible stable et une illustration décorative', async () => {
     const ui = app(async (input) => String(input).endsWith('/api/state')
       ? response({ repoContext: null, resolvedActions: [], azureConnectionRevision: 'a' })
       : response({ ...dashboard, displayName: '  Bryan   Mevo  ', azureConnectionRevision: 'a' }));
@@ -3878,7 +4235,8 @@ describe('navigation du tableau de bord', () => {
     await ui.refreshAzure();
     const header = find(ui.root, (element) => element.className === 'page-header')!;
     expect(find(header, (element) => element.tag === 'h1'
-      && /^Bonjour Slayer Bryan [🙂😊😄😎🤗😉😁🙃]$/u.test(element.textContent))).toBeDefined();
+      && element.attributes['aria-label'] === 'Bonjour Slayer Bryan')).toBeDefined();
+    expect(find(header, (element) => element.className === 'greeting-scene')?.attributes['aria-hidden']).toBe('true');
     expect(find(ui.root, (element) => element.className === 'topbar'
       && !!find(element, (child) => child.textContent.startsWith('Bonjour Slayer')))).toBeUndefined();
   });
@@ -3904,7 +4262,7 @@ describe('navigation du tableau de bord', () => {
     pending.resolve(response({ ...dashboard, displayName: 'Camille Exemple', azureConnectionRevision: 'a' }));
     await ui.refreshAzure();
     expect(find(ui.root, (element) => element.tag === 'h1'
-      && /^Bonjour Slayer Camille [🙂😊😄😎🤗😉😁🙃]$/u.test(element.textContent))).toBeDefined();
+      && element.attributes['aria-label'] === 'Bonjour Slayer Camille')).toBeDefined();
   });
 
   it('réaffiche le cache de l’onglet et actualise discrètement en arrière-plan', async () => {
@@ -4093,7 +4451,7 @@ describe('navigation du tableau de bord', () => {
     expect(find(ui.root, (element) => element.textContent.startsWith('Bonjour Slayer'))).toBeUndefined();
     ui.navigate('overview');
     expect(find(ui.root, (element) => element.tag === 'h1'
-      && /^Bonjour Slayer Camille [🙂😊😄😎🤗😉😁🙃]$/u.test(element.textContent))).toBeDefined();
+      && element.attributes['aria-label'] === 'Bonjour Slayer Camille')).toBeDefined();
   });
 
   it('charge le nom du nouveau compte après un changement de connexion', async () => {
@@ -4111,7 +4469,7 @@ describe('navigation du tableau de bord', () => {
     await button!.listeners.click!();
     await ui.refreshAzure();
     ui.navigate('overview');
-    expect(find(ui.root, (element) => /^Bonjour Slayer Nouveau [🙂😊😄😎🤗😉😁🙃]$/u.test(element.textContent) && !element.hidden)).toBeDefined();
+    expect(find(ui.root, (element) => element.attributes['aria-label'] === 'Bonjour Slayer Nouveau' && !element.hidden)).toBeDefined();
   });
 
   it('lance la connexion Microsoft dans le hub et indique son attente', async () => {
@@ -5339,8 +5697,7 @@ describe('statistiques interactives', () => {
     expect(tile.attributes.tabindex).toBe('0');
     expect(tile.attributes['aria-label']).toBe('Missions terminées : 3');
     expect(tile.attributes['aria-describedby']).toBe(tip.attributes.id);
-    expect(text).toContain('365 derniers jours et qui t’ont déjà été assignés');
-    expect(text).toContain('Les tâches d’un même parent comptent pour une seule mission.');
+    expect(text).toBe('Éléments terminés au cours des 365 derniers jours et qui t’ont déjà été assignés. Les tâches d’un même parent comptent pour une seule mission.');
     expect(tip.hidden).toBe(true);
     tile.listeners.mouseenter!();
     expect(tip.hidden).toBe(false);
@@ -5450,11 +5807,10 @@ describe('notes personnelles', () => {
     trigger.getBoundingClientRect = () => ({ left: 790, top: 690, width: 10, height: 10, right: 800, bottom: 700 });
     trigger.listeners.click!();
     expect(trigger.attributes['aria-expanded']).toBe('true');
-    const panel = find(ui.root, (el) => el.className === 'row-actions-panel' && el.attributes.id === trigger.attributes['aria-controls'])!;
+    const panel = find(ui.root, (el) => el.className.startsWith('row-actions-panel') && el.attributes.id === trigger.attributes['aria-controls'])!;
     expect(panel.hidden).toBe(false);
     expect(panel.attributes.role).toBe('menu');
-    expect(panel.children.filter((slot) => slot.className.startsWith('row-actions-slot'))).toHaveLength(2);
-    expect(trigger.parentElement).toBe(panel);
+    expect(panel.children.filter((slot) => slot.className.startsWith('row-actions-slot'))).toHaveLength(3);
     expect(find(trigger, (el) => el.className === 'row-actions-trigger-label')?.textContent).toBe('Actions');
     const stopPropagation = vi.fn();
     for (const listener of ui.windowListeners.get('keydown') ?? []) listener({ key: 'Escape', preventDefault() {}, stopPropagation } as never);
@@ -5480,7 +5836,7 @@ describe('notes personnelles', () => {
       trigger.listeners.click!();
       const panel = find(ui.root, (el) => el.attributes.id === trigger.attributes['aria-controls'])!;
       expect(panel.hidden).toBe(false);
-      expect(panel.children.filter((slot) => slot.className.startsWith('row-actions-slot'))).toHaveLength(name === 'Actions pour #501' ? 2 : 1);
+      expect(panel.children.filter((slot) => slot.className.startsWith('row-actions-slot'))).toHaveLength(2);
       if (name === 'Actions pour #501') expect(find(panel, (el) => el.attributes['data-action-label'] === 'PR liées')?.attributes.role).toBe('menuitem');
       expect(find(panel, (el) => el.className === 'note-button')?.attributes.role).toBe('menuitem');
       expect(find(ui.root, (el) => el.className === 'implementation-dialog notes-dialog')).toBeUndefined();
@@ -5506,18 +5862,20 @@ describe('notes personnelles', () => {
     expect(trigger.attributes['aria-expanded']).toBe('true');
     expect(find(trigger, (el) => el.className === 'row-actions-trigger-label')?.textContent).toBe('Actions');
     Element.activeElement = undefined;
-    const panel = find(ui.root, (el) => el.className === 'row-actions-panel' && el.attributes.id === trigger.attributes['aria-controls'])!;
+    const panel = find(ui.root, (el) => el.className.startsWith('row-actions-panel') && el.attributes.id === trigger.attributes['aria-controls'])!;
     panel.getBoundingClientRect = () => ({ left: 200, top: 100, width: 180, height: 180, right: 380, bottom: 280 });
     const move = (clientX: number, clientY: number) => {
       for (const listener of ui.windowListeners.get('pointermove') ?? []) listener({ clientX, clientY, pointerType: 'mouse' } as never);
     };
-    // Ordre réel possible lors du reparentage : enter panneau, puis leave bouton.
+    // Ordre possible à l'ouverture : enter panneau, puis leave bouton.
     panel.listeners.pointerenter!();
     trigger.listeners.pointerleave!({ clientX: 374, clientY: 190, pointerType: 'mouse' } as never);
     expect(timers.size).toBe(0);
-    move(374, 190); // Secteur latéral, très loin du rectangle d'origine.
+    move(374, 190); // Dans le panneau, loin du bouton d'origine.
     expect(timers.size).toBe(0);
-    move(202, 102); // Coin du carré englobant, mais hors du vrai disque.
+    move(228, 128); // Point du secteur radial, près du bord extérieur.
+    expect(timers.size).toBe(0);
+    move(390, 300); // Hors du panneau et du déclencheur.
     expect(timers.size).toBe(1);
     panel.listeners.pointerenter!();
     expect(timers.size).toBe(0);

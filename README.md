@@ -26,7 +26,9 @@ Le navigateur s'ouvre sur `http://localhost:6144/`. Le serveur écoute uniquemen
 
 Le thème sombre est activé par défaut. Le bouton soleil ou lune dans la barre supérieure change le thème ; le choix est conservé dans le navigateur lorsque le stockage local est disponible.
 
-Au démarrage d'une nouvelle instance, l'écran animé reste affiché au moins 2,5 secondes et jusqu'à la fin du chargement Azure DevOps. Tu peux aussi choisir de continuer pendant le chargement. Le logo et la barre restent animés même si la réduction des animations est activée dans le système ; les autres mouvements décoratifs s'arrêtent.
+Au démarrage d'une nouvelle instance, l'écran de chargement reste affiché au moins 2,5 secondes et jusqu'à la fin du chargement Azure DevOps. Tu peux aussi choisir de continuer pendant le chargement.
+
+Dans **Compte → Feature flags**, le réglage **Animations** est activé par défaut et peut être désactivé pour toute l'application. La préférence système de réduction des animations est toujours respectée.
 
 Les **Statistiques** se préparent dès que la connexion Azure DevOps et le contexte sont connus, au démarrage ou après une connexion, sans attendre l’ouverture de l’onglet ni retarder le tableau de bord. Le cache local reste affichable pendant la synchronisation ; le serveur ne relit Azure DevOps que si ce cache est absent ou périmé. Le suivi continue hors de l’onglet jusqu’à la fin du calcul (il est suspendu quand le document est masqué), et le point des nouveaux badges se met à jour sans visiter Statistiques. Une erreur est signalée par une notification et dans l’onglet, sans nouvelle tentative automatique ; **Actualiser** permet une reprise explicite. Un changement de compte écarte les anciennes réponses et prépare les statistiques du nouveau contexte.
 
@@ -47,6 +49,8 @@ Les URL d'organisation Azure DevOps en `*.visualstudio.com` sont aussi acceptée
 Les vérifications des outils et des connexions démarrent au chargement ; ouvre **Connexions** pour consulter leurs résultats. La vérification des outils ne se connecte à aucun compte et n'affiche pas la sortie détaillée des commandes locales.
 
 Les PR indiquent les votes, les discussions actives ou en attente et l'état des politiques obligatoires. « Fusion possible » reflète les politiques et les conflits connus au moment du chargement ; les droits et l'état peuvent changer avant la fusion dans Azure DevOps.
+
+L'action de complétion relit la PR et demande une confirmation des branches avant de fusionner en **squash**. La suppression de la branche source est facultative ; les éléments de travail liés ne sont pas modifiés. Azure DevOps vérifie les permissions et politiques sans contournement ; un jeton personnel doit avoir la permission **Code (lecture et écriture)**. Si la réponse est incertaine ou que la fusion est en attente, vérifie son état dans Azure DevOps avant de réessayer.
 
 Les PR récentes sont les PR terminées créées par le compte connecté : la semaine en cours et les trois précédentes, du lundi au dimanche en heure locale, fins de semaine incluses. La navigation les présente une semaine à la fois ; les PR actives restent séparées. Les résultats s'arrêtent au moment du chargement et les erreurs par projet signalent un historique incomplet.
 

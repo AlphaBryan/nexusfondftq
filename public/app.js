@@ -7,8 +7,9 @@ const WORKLOAD_LABELS = { 'logic-app': 'Logic App', 'azure-function': 'Azure Fun
 const appEl = document.getElementById('app');
 const MY_COURT_FILTER = '__my_court__';
 const ANALYST_FILTER = '__analyst__';
-const GREETING_SMILES = ['🙂', '😊', '😄', '😎', '🤗', '😉', '😁', '🙃'];
-const greetingSmile = GREETING_SMILES[Math.floor(Math.random() * GREETING_SMILES.length)];
+const GREETINGS = ['Bonjour', 'Hello', 'Hola', 'Ciao'];
+const GREETING_LANGUAGES = ['fr', 'en', 'es', 'it'];
+const GREETING_FADE_MS = 650;
 
 const state = {
   repoContext: null,
@@ -39,6 +40,8 @@ const state = {
 let azureRequest = null;
 let manualAzureRequest = null;
 let pullRequestHistory = null;
+const uncertainPullRequestCompletions = new Set();
+const UNCERTAIN_PULL_REQUESTS_KEY = 'nexus-fondftq:uncertain-pull-request-completions';
 let repositoryTracking = null;
 let repositoryIndicators = [];
 let timeIndicators = [];
@@ -58,6 +61,63 @@ let azureDevOpsStatusPromise = null;
 let startupChecks = null;
 const effortDrafts = new Map();
 let greetingEl = null;
+let greetingWordEl = null;
+let greetingRenderedEl = null;
+let greetingRenderedName = null;
+let greetingRenderedMotion = null;
+let greetingTimer = null;
+let greetingIndex = 0;
+let greetingStartedAt = 0;
+let greetingPhase = '';
+let greetingPhaseStartedAt = 0;
+let overviewMotionNotice = null;
+let featureMotionNotice = null;
+let animationsEnabled = false;
+let motionRequestVersion = 0;
+let motionErrorToast = null;
+const motionMedia = window.matchMedia?.('(prefers-reduced-motion: reduce)');
+const motionListeners = new Set();
+const motionAllowed = () => animationsEnabled && !motionMedia?.matches;
+
+function applyMotion() {
+  document.documentElement.setAttribute?.('data-motion', motionAllowed() ? 'on' : 'off');
+  for (const notice of [overviewMotionNotice, featureMotionNotice]) {
+    if (notice) notice.hidden = !(animationsEnabled && motionMedia?.matches);
+  }
+  updateGreeting();
+  for (const listener of motionListeners) listener();
+}
+
+function applyFeatureMotion(data) {
+  const flag = data?.features?.find((feature) => feature.id === 'animations');
+  if (typeof flag?.enabled !== 'boolean') return;
+  ++motionRequestVersion;
+  motionErrorToast?.remove();
+  motionErrorToast = null;
+  animationsEnabled = flag.enabled;
+  applyMotion();
+}
+
+async function loadMotionPreference() {
+  const version = ++motionRequestVersion;
+  try {
+    const data = await api('/api/features');
+    if (version !== motionRequestVersion) return;
+    const flag = data?.features?.find((feature) => feature.id === 'animations');
+    if (typeof flag?.enabled !== 'boolean') throw new Error('Réglage des animations absent ou invalide.');
+    animationsEnabled = flag.enabled;
+    motionErrorToast?.remove();
+    motionErrorToast = null;
+  } catch (error) {
+    if (version !== motionRequestVersion) return;
+    animationsEnabled = false;
+    console.warn('Impossible de lire le réglage des animations; les mouvements restent désactivés.', error);
+    if (!motionErrorToast?.isConnected) motionErrorToast = showToast('Réglage des animations indisponible : les mouvements restent désactivés. Ouvre Feature flags pour réessayer.', 'error');
+  }
+  applyMotion();
+}
+
+motionMedia?.addEventListener?.('change', applyMotion);
 let helpNavButton = null;
 let helpNavDot = null;
 let analysisRequest = 0;
@@ -255,7 +315,12 @@ function renderShell(activeNavId, contentEl, dashboardVisible = false) {
   if (activeNavId !== 'pullrequests' || !dashboardVisible) clearDeploymentPolling();
   state.activeNav = activeNavId;
   state.dashboardVisible = dashboardVisible;
-  if (activeNavId !== 'overview' || !dashboardVisible) greetingEl = null;
+  if (activeNavId !== 'overview' || !dashboardVisible) {
+    greetingEl = null;
+    overviewMotionNotice = null;
+    stopGreeting();
+  }
+  if (activeNavId !== 'features') featureMotionNotice = null;
   const rail = h('nav', { class: 'rail', 'aria-label': 'Navigation principale' });
   notificationBadges = {};
   rail.appendChild(
@@ -333,10 +398,101 @@ function renderShell(activeNavId, contentEl, dashboardVisible = false) {
   updateNotificationBadges();
 }
 
+function stopGreeting() {
+  if (greetingTimer !== null) window.clearInterval(greetingTimer);
+  greetingTimer = null;
+  greetingIndex = 0;
+  greetingStartedAt = 0;
+  greetingPhase = '';
+  greetingPhaseStartedAt = 0;
+  greetingWordEl = null;
+  greetingRenderedEl = null;
+}
+
+function finishGreetingFade() {
+  if (!greetingPhase || !greetingWordEl) return;
+  const current = greetingWordEl.querySelector('.greeting-word-current');
+  const next = greetingWordEl.querySelector('.greeting-word-next');
+  if (!current || !next) return;
+  current.remove();
+  next.className = 'greeting-word-current';
+  greetingIndex = (greetingIndex + 1) % GREETINGS.length;
+  greetingPhase = '';
+  greetingWordEl.removeAttribute('data-greeting-phase');
+}
+
+function makeMotionNotice() {
+  const notice = h('p', { class: 'motion-notice muted' }, 'Animations suspendues : réduction des mouvements activée dans le système. Pour les autoriser sous Windows 11 : Paramètres → Accessibilité → Effets visuels → active « Effets d’animation ».');
+  notice.hidden = !(animationsEnabled && motionMedia?.matches);
+  return notice;
+}
+
 function updateGreeting() {
   if (!greetingEl) return;
   const name = state.azure?.displayName?.trim();
-  greetingEl.textContent = name ? `Bonjour Slayer ${name.split(/\s+/)[0]} ${greetingSmile}` : 'Overview';
+  if (!name) {
+    stopGreeting();
+    greetingEl.innerHTML = '';
+    greetingEl.removeAttribute('aria-label');
+    greetingEl.textContent = 'Overview';
+    return;
+  }
+  const firstName = name.split(/\s+/)[0];
+  const moving = motionAllowed();
+  if (!moving) stopGreeting();
+  else if (greetingTimer === null) {
+    greetingIndex = 0;
+    greetingStartedAt = Date.now();
+    greetingTimer = window.setInterval(() => {
+      if (!greetingWordEl || !motionAllowed()) return;
+      if (greetingPhase && Date.now() - greetingPhaseStartedAt >= GREETING_FADE_MS) finishGreetingFade();
+      if (greetingPhase) return;
+      const next = h('span', { class: 'greeting-word-next', lang: GREETING_LANGUAGES[(greetingIndex + 1) % GREETINGS.length] });
+      next.textContent = GREETINGS[(greetingIndex + 1) % GREETINGS.length];
+      greetingWordEl.appendChild(next);
+      greetingPhaseStartedAt = Date.now();
+      greetingPhase = 'crossfade';
+      greetingWordEl.style.setProperty('--greeting-word-delay', '0ms');
+      greetingWordEl.setAttribute('data-greeting-phase', greetingPhase);
+    }, 2000);
+  }
+  if (greetingPhase && Date.now() - greetingPhaseStartedAt >= GREETING_FADE_MS) finishGreetingFade();
+  if (greetingRenderedEl === greetingEl && greetingRenderedName === firstName && greetingRenderedMotion === moving) return;
+  greetingEl.innerHTML = '';
+  greetingEl.textContent = '';
+  greetingEl.setAttribute('aria-label', `Bonjour Slayer ${firstName}`);
+  const word = h('span', { class: 'greeting-word', 'aria-hidden': 'true' });
+  GREETINGS.forEach((greeting) => word.appendChild(h('span', { class: 'greeting-word-measure' }, greeting)));
+  const current = h('span', { class: 'greeting-word-current', lang: GREETING_LANGUAGES[greetingIndex] });
+  current.textContent = GREETINGS[greetingIndex];
+  word.appendChild(current);
+  if (greetingPhase) {
+    const next = h('span', { class: 'greeting-word-next', lang: GREETING_LANGUAGES[(greetingIndex + 1) % GREETINGS.length] });
+    next.textContent = GREETINGS[(greetingIndex + 1) % GREETINGS.length];
+    word.appendChild(next);
+    word.style.setProperty('--greeting-word-delay', `${-Math.max(0, Date.now() - greetingPhaseStartedAt)}ms`);
+    word.setAttribute('data-greeting-phase', greetingPhase);
+  }
+  word.addEventListener('animationend', (event) => {
+    if (word !== greetingWordEl || !motionAllowed()) return;
+    if (event.target === word.querySelector('.greeting-word-next') && event.animationName === 'greeting-in') finishGreetingFade();
+  });
+  const scene = h('span', { class: 'greeting-scene', 'aria-hidden': 'true' });
+  scene.innerHTML = `<svg viewBox="0 0 64 32" width="64" height="32" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M5 27h17M42 27h17" opacity=".5"/>
+    <path d="M8 25v-8l5-3 5 3v8M10 14V9l3-3 4 3v5zM10 11h7M12 19h4M10 25l-2 2m9-2 2 2"/>
+    <g class="greeting-sword"><path d="M18 19l7-7m-2-2 4 4m-2-2 5-6-2 7-1 1"/></g>
+    <path d="M43 25c-4-3-3-9 1-12l-1-5 5 3 4-2 3 4 5 2-1 4h-5c0 3-2 5-4 6m-7 0-2 2m9-2 3 2M52 14h.1"/>
+    <path class="greeting-flame" d="M43 18c-5-3-6 3-11 0 2 4 6 5 11 2" stroke="var(--brand-orange)"/>
+  </svg>`;
+  const delay = moving ? -(Date.now() - greetingStartedAt) : 0;
+  greetingEl.appendChild(h('span', { class: 'greeting-content', 'aria-hidden': 'true', style: `--greeting-delay:${delay}ms` }, [
+    word, h('span', { class: 'greeting-name' }, `Slayer ${firstName}`), scene,
+  ]));
+  greetingWordEl = word;
+  greetingRenderedEl = greetingEl;
+  greetingRenderedName = firstName;
+  greetingRenderedMotion = moving;
 }
 
 const SETUP_NOTICE_KEY = 'nexus-fondftq:setup-notice-dismissed';
@@ -707,7 +863,7 @@ function revealStatisticsRewards() {
   if (dismissStatisticsReward || !view.pending.length || state.activeNav !== 'statistics') return;
   const account = view.data?.accountKey;
   const previousFocus = document.activeElement;
-  const reduced = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+  const reduced = () => !motionAllowed();
   const dialog = h('dialog', { class: 'stats-reveal-dialog stats-page', 'aria-label': 'Récompenses', 'aria-describedby': 'stats-reveal-announcement' });
   const announcement = h('div', { id: 'stats-reveal-announcement', class: 'stats-reveal-announcement', 'aria-live': 'polite', 'aria-atomic': 'true' });
   const stage = h('div', { class: 'stats-reveal-stage' });
@@ -717,6 +873,7 @@ function revealStatisticsRewards() {
   let badge;
   let medal;
   let flight;
+  let arrivalAnimation;
   const presented = new Set();
   const later = (callback, delay) => {
     window.clearTimeout(timer);
@@ -727,6 +884,8 @@ function revealStatisticsRewards() {
     active = false;
     window.clearTimeout(timer);
     flight?.cancel();
+    arrivalAnimation?.cancel();
+    motionListeners.delete(onMotionChange);
     dialog.close();
     dialog.remove();
     dismissStatisticsReward = null;
@@ -758,20 +917,20 @@ function revealStatisticsRewards() {
     announcement.appendChild(h('p', { class: 'stats-reveal-tier' }, badge.tierName));
     announcement.appendChild(h('p', {}, formatStatNumber(badge.value) + ' ' + badge.unit));
     button.focus({ preventScroll: true });
-    later(arrive, reduced ? 1800 : 2700);
+    later(arrive, reduced() ? 1800 : 2700);
   };
   const complete = () => {
     if (!active) return;
     acknowledgeStatisticsReward(view, badge, account);
     renderStatistics();
     const target = document.querySelector?.('[data-badge-id="' + badge.id + '"]');
-    if (!reduced) target?.animate?.([
+    if (!reduced()) arrivalAnimation = target?.animate?.([
       { transform: 'scale(1)', borderColor: 'var(--brand-orange)' },
       { transform: 'scale(1.035)', offset: 0.4, borderColor: 'var(--brand-orange)' },
       { transform: 'scale(1)' },
     ], { duration: 450, easing: 'cubic-bezier(0.2,0,0,1)' });
     dialog.setAttribute('data-phase', 'arrival');
-    later(next, reduced ? 180 : 450);
+    later(next, reduced() ? 180 : 450);
   };
   const arrive = () => {
     if (!active || flying) return;
@@ -782,7 +941,7 @@ function revealStatisticsRewards() {
     dialog.setAttribute('data-phase', 'flight');
     const target = document.querySelector?.('[data-badge-id="' + badge.id + '"] > .stats-emblem');
     // La vraie carte entre dans la fenêtre AVANT la mesure des rectangles (FLIP).
-    if (!reduced && target && medal.animate) {
+    if (!reduced() && target && medal.animate) {
       target.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' });
       const from = medal.getBoundingClientRect();
       const to = target.getBoundingClientRect();
@@ -797,8 +956,17 @@ function revealStatisticsRewards() {
         { transform: transform(dx, dy, scale) },
       ], { duration: 650, easing: 'cubic-bezier(0.4,0,0.2,1)', fill: 'forwards' });
       later(complete, 650);
-    } else later(complete, reduced ? 180 : 0);
+    } else later(complete, reduced() ? 180 : 0);
   };
+  const onMotionChange = () => {
+    if (!active || motionAllowed()) return;
+    arrivalAnimation?.cancel();
+    if (flying) {
+      flight?.cancel();
+      if (dialog.getAttribute('data-phase') === 'flight') complete();
+    }
+  };
+  motionListeners.add(onMotionChange);
   const skip = () => {
     if (flying) {
       flight?.finish();
@@ -846,7 +1014,7 @@ function renderStrengths(stats) {
 
 function renderMissionTile(value) {
   const tip = h('div', { class: 'stats-week-tooltip stats-mission-tooltip', id: 'stats-mission-tip', role: 'tooltip' },
-    'Travaux terminés au cours des 365 derniers jours et qui t’ont déjà été assignés. Les tâches d’un même parent comptent pour une seule mission.');
+    'Éléments terminés au cours des 365 derniers jours et qui t’ont déjà été assignés. Les tâches d’un même parent comptent pour une seule mission.');
   tip.hidden = true;
   let hovered = false;
   let focused = false;
@@ -3696,15 +3864,18 @@ function showToast(message, kind = 'success', extra = null) {
   if (!region) return;
   let toast;
   const dismiss = () => toast.remove?.();
+  const toastGlyph = kind === 'pending' ? icon('clock', { size: 14 }) : null;
+  toastGlyph?.setAttribute('aria-hidden', 'true');
   toast = h('div', { class: `toast toast-${kind}`, role: kind === 'error' ? 'alert' : 'status' }, [
-    h('span', { class: 'toast-icon', 'aria-hidden': 'true' }, kind === 'error' ? '!' : '✓'),
+    h('span', { class: 'toast-icon', 'aria-hidden': 'true' }, toastGlyph ?? (kind === 'error' ? '!' : '✓')),
     h('div', { class: 'toast-body' }, [h('span', { class: 'toast-text' }, message), ...(extra ? [extra] : [])]),
     h('button', { type: 'button', class: 'toast-close', 'aria-label': 'Fermer la notification', onclick: dismiss }, '×'),
   ]);
   region.appendChild(toast);
   const toasts = [...(region.children ?? [])].filter((child) => String(child.className ?? '').startsWith('toast '));
   toasts.slice(0, Math.max(0, toasts.length - TOAST_LIMIT)).forEach((old) => old.remove?.());
-  if (kind !== 'error') window.setTimeout(dismiss, TOAST_DURATION_MS);
+  if (kind !== 'error' && kind !== 'pending') window.setTimeout(dismiss, TOAST_DURATION_MS);
+  return toast;
 }
 
 function renderPullRequestReviewCopy(pr) {
@@ -3846,7 +4017,7 @@ function renderRowActions(subject, buttons, options = {}) {
     }
   };
   const scrolled = (event) => {
-    if (opening || panel.contains(event.target)) return;
+    if (event.type !== 'resize' && (opening || panel.contains(event.target))) return;
     close(panel.contains(document.activeElement));
   };
   const scheduleClose = () => {
@@ -3898,15 +4069,26 @@ function renderRowActions(subject, buttons, options = {}) {
       const height = width;
       const clamp = (value, min, max) => Math.max(min, Math.min(value, max));
       const compact = () => {
-        const above = rect.top - 14, below = window.innerHeight - rect.bottom - 14;
-        const useBelow = below >= above;
+        const margin = 8;
+        const gap = 6;
+        const menuWidth = Math.max(0, Math.min(360, window.innerWidth - margin * 2));
         panel.className = 'row-actions-panel is-compact';
-        panel.style.left = '8px';
-        panel.style.top = `${useBelow ? rect.bottom + 6 : 8}px`;
-        panel.style.width = `${Math.max(0, window.innerWidth - 16)}px`;
-        panel.style.height = `${Math.max(0, useBelow ? below : above)}px`;
+        panel.style.width = `${menuWidth}px`;
+        panel.style.height = 'auto';
+        const naturalHeight = panel.scrollHeight;
+        const above = Math.max(0, rect.top - gap - margin);
+        const below = Math.max(0, window.innerHeight - rect.bottom - gap - margin);
+        const desiredHeight = Math.min(naturalHeight, Math.max(0, window.innerHeight - margin * 2));
+        const useBelow = below >= desiredHeight || below >= above;
+        const availableHeight = useBelow ? below : above;
+        const menuHeight = Math.min(desiredHeight, availableHeight);
+        const top = useBelow ? rect.bottom + gap : rect.top - gap - menuHeight;
+        const maxLeft = Math.max(margin, window.innerWidth - menuWidth - margin);
+        panel.style.left = `${clamp(rect.right - menuWidth, margin, maxLeft)}px`;
+        panel.style.top = `${clamp(top, margin, Math.max(margin, window.innerHeight - menuHeight - margin))}px`;
+        panel.style.height = `${menuHeight}px`;
       };
-      if (width > window.innerWidth - 16 || height > window.innerHeight - 16 || buttons.length > 8) {
+      if (options.compact === true || width > window.innerWidth - 16 || height > window.innerHeight - 16 || buttons.length > 8) {
         compact();
       } else {
         const left = clamp(rect.left + rect.width / 2 - width / 2, 8, window.innerWidth - width - 8);
@@ -3948,7 +4130,7 @@ function renderRowActions(subject, buttons, options = {}) {
       window.addEventListener('pointermove', trackPointer, true);
     }
     cancelClose();
-    if (focus || panel.className.includes('is-compact')) buttons.find((button) => !button.disabled)?.focus();
+    if (focus || panel.className.includes('is-compact')) buttons.find((button) => !button.disabled)?.focus({ preventScroll: true });
   };
   buttons.forEach((button, index) => {
     button.actionTrigger = trigger;
@@ -3990,8 +4172,11 @@ function renderRowActions(subject, buttons, options = {}) {
     for (let step = steps; step >= 0; step--) points.push(polar(23.6, start + gap + (sweep - gap * 2) * step / steps));
     slot.style.setProperty('--sector-clip', `polygon(${points.join(',')})`);
     const middle = (start + sweep / 2) * Math.PI / 180;
+    const badgeAngle = middle + Math.min(25, sweep / 3) * Math.PI / 180;
     slot.style.setProperty('--icon-x', `${50 + 38 * Math.cos(middle)}%`);
     slot.style.setProperty('--icon-y', `${50 + 38 * Math.sin(middle)}%`);
+    slot.style.setProperty('--badge-x', `${50 + 38 * Math.cos(badgeAngle)}%`);
+    slot.style.setProperty('--badge-y', `${50 + 38 * Math.sin(badgeAngle)}%`);
     button.addEventListener('pointerenter', (event) => {
       if (closeOpenActions === close && event.pointerType !== 'touch' && !button.disabled) { focusedButton = null; hoveredButton = button; updateLabel(); }
     });
@@ -4023,6 +4208,16 @@ function renderRowActions(subject, buttons, options = {}) {
   panel.addEventListener('pointerenter', () => { pointerWithin = true; cancelClose(); });
   panel.addEventListener('pointerleave', leave);
   panel.addEventListener('pointermove', trackPointer);
+  panel.addEventListener('pointerdown', (event) => {
+    if (panel.classList.contains('is-compact') || !Number.isFinite(event.clientX) || !Number.isFinite(event.clientY)) return;
+    const rect = panel.getBoundingClientRect();
+    const radius = Math.min(rect.width, rect.height) / 2;
+    if (Math.hypot(event.clientX - rect.left - rect.width / 2, event.clientY - rect.top - rect.height / 2) > radius) {
+      event.preventDefault();
+      event.stopPropagation();
+      close();
+    }
+  }, true);
   panel.addEventListener('click', (event) => event.stopPropagation());
   panel.addEventListener('focusout', () => window.setTimeout(() => {
     if (!pointerWithin && !panel.contains(document.activeElement) && document.activeElement !== trigger) close();
@@ -4168,6 +4363,298 @@ function openLinkedPullRequests(item, opener) {
   dialog.showModal();
   close.focus();
   void load();
+}
+
+let pullRequestCompletionDialog = null;
+
+function uncertainPullRequestCompletionKey(id, revision) {
+  return `${revision}:${id}`;
+}
+
+function isPullRequestCompletionUncertain(id, revision) {
+  const key = uncertainPullRequestCompletionKey(id, revision);
+  if (uncertainPullRequestCompletions.has(key)) return true;
+  try {
+    const stored = JSON.parse(sessionStorage.getItem(UNCERTAIN_PULL_REQUESTS_KEY) ?? '[]');
+    if (Array.isArray(stored) && stored.includes(key)) {
+      uncertainPullRequestCompletions.add(key);
+      return true;
+    }
+  } catch (storageError) {
+    console.warn('Impossible de lire le statut incertain des fusions.', storageError);
+  }
+  return false;
+}
+
+function markPullRequestCompletionUncertain(id, revision) {
+  const key = uncertainPullRequestCompletionKey(id, revision);
+  uncertainPullRequestCompletions.add(key);
+  try {
+    sessionStorage.setItem(UNCERTAIN_PULL_REQUESTS_KEY, JSON.stringify([...uncertainPullRequestCompletions].slice(-100)));
+  } catch (storageError) {
+    console.warn('Impossible de mémoriser le statut incertain de la fusion.', storageError);
+  }
+}
+
+function clearPullRequestCompletionUncertain(id, revision) {
+  const key = uncertainPullRequestCompletionKey(id, revision);
+  uncertainPullRequestCompletions.delete(key);
+  try {
+    const stored = JSON.parse(sessionStorage.getItem(UNCERTAIN_PULL_REQUESTS_KEY) ?? '[]');
+    if (Array.isArray(stored)) sessionStorage.setItem(UNCERTAIN_PULL_REQUESTS_KEY, JSON.stringify(stored.filter((entry) => entry !== key)));
+  } catch (storageError) {
+    console.warn('Impossible d’effacer le statut incertain de la fusion.', storageError);
+  }
+}
+
+function pullRequestAzureLink(pr, label) {
+  const url = analysisUrl(pr.url);
+  return url ? h('a', { href: url, target: '_blank', rel: 'noopener noreferrer' }, label) : null;
+}
+
+function renderPullRequestCompletionButton(pr) {
+  const uncertain = isPullRequestCompletionUncertain(pr.id, state.azureConnectionRevision);
+  const label = uncertain ? 'Vérifier avant nouvel essai' : 'Compléter la PR…';
+  return h('button', {
+    type: 'button',
+    class: 'pr-complete-action',
+    'aria-label': `${label} !${pr.id}`,
+    title: uncertain ? 'Vérifie l’état dans Azure DevOps avant une nouvelle tentative' : 'Préparer la fusion de cette PR',
+    onclick: (event) => openPullRequestCompletion(pr, event.currentTarget),
+  }, label);
+}
+
+function openPullRequestCompletion(pr, opener) {
+  if (!Number.isSafeInteger(pr.id)) return;
+  if (pullRequestCompletionDialog?.open) pullRequestCompletionDialog.close();
+  closeOpenActions?.();
+
+  const revision = state.azureConnectionRevision;
+  let requestSequence = 0;
+  let busy = false;
+  let prepared = null;
+  const dialog = h('dialog', {
+    class: 'implementation-dialog pr-completion-dialog',
+    'aria-labelledby': `pr-completion-heading-${pr.id}`,
+    'aria-describedby': `pr-completion-copy-${pr.id}`,
+  });
+  pullRequestCompletionDialog = dialog;
+
+  const details = h('div', { class: 'pr-completion-details', 'aria-live': 'polite' });
+  const error = h('p', { class: 'error', role: 'alert' });
+  error.hidden = true;
+  const status = h('p', { class: 'pr-completion-status', role: 'status', 'aria-live': 'polite' });
+  status.hidden = true;
+  const verificationCheckbox = h('input', {
+    type: 'checkbox',
+    'aria-label': 'J’ai vérifié dans Azure DevOps que la PR n’est ni fusionnée ni en cours de fusion',
+  });
+  verificationCheckbox.checked = false;
+  const verificationButton = h('button', { type: 'button', disabled: '' }, 'J’ai vérifié : recharger les détails');
+  verificationButton.disabled = true;
+  const verificationLink = pullRequestAzureLink(pr, 'Ouvrir cette PR dans Azure DevOps');
+  const verification = h('section', { class: 'pr-completion-verification', 'aria-label': 'Vérification requise' }, [
+    h('p', {}, 'Vérifie l’état directement dans Azure DevOps avant toute nouvelle tentative.'),
+    ...(verificationLink ? [verificationLink] : []),
+    h('label', { class: 'pr-completion-option' }, [
+      verificationCheckbox,
+      h('span', {}, 'J’ai vérifié que la PR n’est ni fusionnée ni en cours de fusion.'),
+    ]),
+    verificationButton,
+  ]);
+  verification.hidden = true;
+  const deleteBranch = h('input', { type: 'checkbox', 'aria-describedby': `pr-completion-copy-${pr.id}` });
+  deleteBranch.checked = false;
+  deleteBranch.disabled = true;
+  const deleteBranchLabel = h('label', { class: 'pr-completion-option' }, [
+    deleteBranch,
+    h('span', {}, 'Supprimer la branche source après la fusion'),
+  ]);
+  const retry = h('button', { type: 'button', onclick: () => { void prepare(); } }, 'Recharger les détails');
+  retry.hidden = true;
+  const submit = h('button', { type: 'button', class: 'primary', onclick: () => { void complete(); } }, 'Confirmer la fusion squash');
+  submit.disabled = true;
+  const close = h('button', { type: 'button', onclick: () => dialog.close() }, 'Annuler');
+  const actions = h('div', { class: 'pr-completion-actions' }, [retry, close, submit]);
+
+  dialog.appendChild(h('h2', { id: `pr-completion-heading-${pr.id}` }, `Confirmer la fusion · PR !${pr.id}`));
+  dialog.appendChild(h('p', { id: `pr-completion-copy-${pr.id}`, class: 'muted' },
+    'Vérifie les détails avant de confirmer. Azure DevOps conserve l’application de ses politiques et permissions.'));
+  dialog.appendChild(details);
+  dialog.appendChild(h('p', { class: 'pr-completion-strategy' }, 'Stratégie de fusion : squash (obligatoire).'));
+  dialog.appendChild(deleteBranchLabel);
+  dialog.appendChild(error);
+  dialog.appendChild(status);
+  dialog.appendChild(verification);
+  dialog.appendChild(actions);
+
+  const active = () => dialog.open && pullRequestCompletionDialog === dialog;
+  const showError = (message, canRetry = true) => {
+    error.textContent = message;
+    error.hidden = false;
+    retry.hidden = !canRetry;
+    submit.disabled = true;
+  };
+  const requireAzureVerification = (message) => {
+    markPullRequestCompletionUncertain(pr.id, revision);
+    status.textContent = message;
+    status.hidden = false;
+    verification.hidden = false;
+    verificationCheckbox.checked = false;
+    verificationButton.disabled = true;
+    retry.hidden = true;
+    submit.disabled = true;
+    deleteBranch.disabled = true;
+  };
+  const field = (label, value) => h('div', { class: 'pr-completion-detail' }, [
+    h('dt', {}, label),
+    h('dd', {}, value),
+  ]);
+
+  async function prepare() {
+    if (busy || !active()) return;
+    const generation = ++requestSequence;
+    prepared = null;
+    submit.disabled = true;
+    deleteBranch.checked = false;
+    deleteBranch.disabled = true;
+    error.hidden = true;
+    status.hidden = true;
+    retry.hidden = true;
+    details.innerHTML = '';
+    details.appendChild(h('p', { role: 'status' }, 'Chargement des détails de la PR…'));
+    if (typeof revision !== 'string') {
+      details.innerHTML = '';
+      showError('La connexion Azure DevOps est inconnue. Actualise les PR avant de recommencer.', false);
+      return;
+    }
+
+    try {
+      const data = await api(`/api/azure/pull-requests/${encodeURIComponent(pr.id)}/prepare`, {
+        method: 'POST',
+        body: { azureConnectionRevision: revision },
+      });
+      if (!active() || generation !== requestSequence) return;
+      if (revision !== state.azureConnectionRevision || data.azureConnectionRevision !== revision) {
+        details.innerHTML = '';
+        showError('La connexion Azure DevOps a changé. Ferme cette fenêtre, actualise les PR et recommence.', false);
+        return;
+      }
+      const item = data.pullRequest;
+      if (!item || item.id !== pr.id || typeof item.title !== 'string'
+        || typeof item.sourceRefName !== 'string' || !item.sourceRefName
+        || typeof item.targetRefName !== 'string' || !item.targetRefName
+        || typeof item.sourceCommit !== 'string' || !item.sourceCommit) {
+        throw new Error('Les détails de la PR reçus sont incomplets.');
+      }
+      prepared = item;
+      details.innerHTML = '';
+      details.appendChild(h('dl', {}, [
+        field('Titre', item.title),
+        field('Branche source', h('code', {}, item.sourceRefName)),
+        field('Branche cible', h('code', {}, item.targetRefName)),
+      ]));
+      deleteBranch.disabled = false;
+      submit.disabled = false;
+    } catch (requestError) {
+      if (!active() || generation !== requestSequence) return;
+      details.innerHTML = '';
+      showError(`Impossible de préparer la fusion : ${requestError.message}`);
+    }
+  }
+
+  verificationCheckbox.addEventListener('change', () => {
+    verificationButton.disabled = !verificationCheckbox.checked;
+  });
+  verificationButton.addEventListener('click', () => {
+    if (!verificationCheckbox.checked || busy || !active()) return;
+    clearPullRequestCompletionUncertain(pr.id, revision);
+    verification.hidden = true;
+    status.hidden = true;
+    void prepare();
+  });
+
+  async function complete() {
+    if (busy || !active() || !prepared || submit.disabled) return;
+    if (revision !== state.azureConnectionRevision) {
+      showError('La connexion Azure DevOps a changé. Actualise les PR avant de confirmer.', false);
+      return;
+    }
+    busy = true;
+    const generation = ++requestSequence;
+    submit.disabled = true;
+    close.disabled = true;
+    retry.hidden = true;
+    deleteBranch.disabled = true;
+    submit.textContent = 'Envoi en cours…';
+    dialog.setAttribute('aria-busy', 'true');
+    error.hidden = true;
+    status.hidden = true;
+    try {
+      const result = await api(`/api/azure/pull-requests/${encodeURIComponent(pr.id)}/complete`, {
+        method: 'POST',
+        body: {
+          azureConnectionRevision: revision,
+          sourceCommit: prepared.sourceCommit,
+          sourceRefName: prepared.sourceRefName,
+          targetRefName: prepared.targetRefName,
+          deleteSourceBranch: deleteBranch.checked,
+        },
+      });
+      if (!active() || generation !== requestSequence) return;
+      if (revision !== state.azureConnectionRevision || result.azureConnectionRevision !== revision) {
+        showError('La connexion a changé; le résultat ne peut pas être confirmé.', false);
+        requireAzureVerification('Le résultat est incertain. Vérifie la PR dans Azure DevOps avant toute nouvelle tentative.');
+        return;
+      }
+      if (result.status !== 'completed' && result.status !== 'pending') {
+        showError('Résultat de fusion invalide.', false);
+        requireAzureVerification('Le résultat est incertain. Vérifie la PR dans Azure DevOps avant toute nouvelle tentative.');
+        return;
+      }
+      if (result.status === 'completed') {
+        showToast(`La PR !${pr.id} est fusionnée.`);
+      } else {
+        markPullRequestCompletionUncertain(pr.id, revision);
+        showToast(
+          `La demande de fusion de la PR !${pr.id} est peut-être en cours. Vérifie son état dans Azure DevOps avant toute nouvelle tentative.`,
+          'pending',
+          verificationLink,
+        );
+      }
+      dialog.close();
+      void refreshAzure();
+    } catch (requestError) {
+      if (!active() || generation !== requestSequence) return;
+      showError(`Impossible de confirmer le résultat de la demande : ${requestError.message}`, false);
+      requireAzureVerification('Le résultat peut être incertain. Vérifie la PR dans Azure DevOps avant toute nouvelle tentative.');
+    } finally {
+      if (active() && generation === requestSequence) {
+        busy = false;
+        submit.textContent = 'Confirmer la fusion squash';
+        close.disabled = false;
+        dialog.setAttribute('aria-busy', 'false');
+      }
+    }
+  }
+
+  dialog.addEventListener('cancel', (event) => {
+    if (busy) event.preventDefault();
+  });
+  dialog.addEventListener('close', () => {
+    requestSequence++;
+    if (pullRequestCompletionDialog === dialog) pullRequestCompletionDialog = null;
+    dialog.remove();
+    opener?.focus();
+  });
+  appEl.appendChild(dialog);
+  dialog.showModal();
+  close.focus();
+  if (isPullRequestCompletionUncertain(pr.id, revision)) {
+    requireAzureVerification('Une demande précédente a un résultat incertain. Vérifie son état dans Azure DevOps.');
+  } else {
+    void prepare();
+  }
 }
 
 function renderSubtaskCreator(item) {
@@ -4879,11 +5366,13 @@ function renderOverview({ focus, refresh = true } = {}) {
   const title = h('h1', {}, focus === 'pullrequests' ? 'Pull requests' : focus === 'workitems' ? 'Éléments de travail' : 'Overview');
   greetingEl = focus ? null : title;
   updateGreeting();
+  overviewMotionNotice = focus ? null : makeMotionNotice();
   const header = h('div', { class: 'page-header' }, [
     h('div', { class: 'overview-heading' }, [
       title,
       h('div', { class: 'sub' }, new URL(state.azureOrganization ?? 'https://fstq.visualstudio.com').host
         + new URL(state.azureOrganization ?? 'https://fstq.visualstudio.com').pathname.replace(/\/$/, '')),
+      overviewMotionNotice,
     ]),
     refreshButton,
   ]);
@@ -4971,6 +5460,7 @@ function renderOverview({ focus, refresh = true } = {}) {
   if (!focus || focus === 'pullrequests') {
     const renderPrRow = (pr, { review = false } = {}) => {
       const newComments = hasNewComments(pr);
+      const completeButton = renderPullRequestCompletionButton(pr);
       const titleLink = h('a', {
         class: 'pr-title-link', href: pr.url, target: '_blank', rel: 'noopener noreferrer',
         onclick: () => markPullRequestRead(pr),
@@ -4992,7 +5482,8 @@ function renderOverview({ focus, refresh = true } = {}) {
       const failedChecks = (pr.checks ?? []).filter((check) => ['failed', 'error'].includes(check.state));
       const pendingChecks = (pr.checks ?? []).filter((check) => check.state === 'pending');
       const canceledChecks = (pr.checks ?? []).filter((check) => ['canceled', 'cancelled'].includes(check.state));
-      const unknownChecks = (pr.checks ?? []).filter((check) => check.state === 'unknown');
+      const knownCheckStates = new Set(['notApplicable', 'notSet', 'pending', 'succeeded', 'failed', 'error', 'canceled', 'cancelled', 'notFound', 'unknown']);
+      const unknownChecks = (pr.checks ?? []).filter((check) => check.state === 'unknown' || !knownCheckStates.has(check.state));
       const observedChecks = (pr.checks ?? []).filter((check) => !['notApplicable', 'notSet', 'notFound', 'unknown'].includes(check.state));
       const mergeLabel = pr.isDraft ? { text: 'MR en brouillon', className: 'pending' }
         : pr.mergeStatus === 'conflicts' ? { text: 'Conflits', className: 'failed' }
@@ -5024,12 +5515,14 @@ function renderOverview({ focus, refresh = true } = {}) {
         return h('span', { class: `pr-status-icon ${signal.className}`, role: 'img', 'aria-label': signal.text, title: signal.text, tabindex: '0' }, glyph);
       };
       const pipelineLabels = { succeeded: 'réussi', failed: 'en échec', pending: 'en cours', canceled: 'annulé', partiallySucceeded: 'partiellement réussi', unknown: 'résultat inconnu' };
+      const knownPipelineStatuses = new Set(Object.keys(pipelineLabels));
       const pipelineReasons = pr.pipelinesAvailable !== true || !Array.isArray(pr.pipelines) ? ['Pipelines indisponibles']
         : pr.pipelines.length === 0 ? ['Aucune exécution PR trouvée']
           : pr.pipelines.map((pipeline) => `${pipeline.name} : ${pipelineLabels[pipeline.status] ?? 'résultat inconnu'}${pipeline.freshness === 'outdated' ? ' · autre révision' : pipeline.freshness === 'unknown' ? ' · révision inconnue' : ''}`);
       const pipelineFailed = (pr.pipelines ?? []).some((pipeline) => pipeline.freshness === 'current' && pipeline.status === 'failed');
       const pipelinePending = (pr.pipelines ?? []).some((pipeline) => pipeline.freshness === 'current' && ['pending', 'canceled', 'partiallySucceeded'].includes(pipeline.status));
-      const pipelineUnknown = (pr.pipelines ?? []).some((pipeline) => pipeline.freshness === 'unknown' || (pipeline.freshness === 'current' && pipeline.status === 'unknown'));
+      const pipelineUnknown = (pr.pipelines ?? []).some((pipeline) => pipeline.freshness === 'unknown'
+        || (pipeline.freshness === 'current' && (pipeline.status === 'unknown' || !knownPipelineStatuses.has(pipeline.status))));
       const plural = (n, word) => `${n} ${word}${n > 1 ? 's' : ''}`;
       const blockerOf = (kind) => (pr.policyBlockers ?? []).find((blocker) => blocker.kind === kind);
       const openThreads = pr.unresolvedThreadsAvailable === true && Number.isSafeInteger(pr.unresolvedThreadCount) && pr.unresolvedThreadCount >= 0 ? pr.unresolvedThreadCount : null;
@@ -5124,7 +5617,7 @@ function renderOverview({ focus, refresh = true } = {}) {
         approvalText, ...requiredPolicyDetails, ...checkSignals.map((signal) => signal.text), unresolvedLabel, ...pipelineReasons];
       const combinedClass = mergeBlockers.some((blocker) => blocker.className === 'failed') ? 'failed'
         : mergeBlockers.length ? 'pending'
-          : mergeLabel.className !== 'passed' || pr.isDraft !== false || approvals === null || pr.checksAvailable !== true || !observedChecks.length || unknownChecks.length || pipelineUnknown || pr.unresolvedThreadsAvailable !== true || !Number.isSafeInteger(pr.unresolvedThreadCount) || pr.unresolvedThreadCount < 0 || pr.pipelinesAvailable !== true ? 'unavailable' : 'passed';
+          : mergeLabel.className !== 'passed' || pr.isDraft !== false || approvals === null || pr.checksAvailable !== true || unknownChecks.length || pipelineUnknown || pr.unresolvedThreadsAvailable !== true || !Number.isSafeInteger(pr.unresolvedThreadCount) || pr.unresolvedThreadCount < 0 || pr.pipelinesAvailable !== true ? 'unavailable' : 'passed';
       const combinedText = mergeBlockers.length
         ? mergeBlockers[0].text
         : combinedClass === 'passed' ? 'Fusion possible' : 'À vérifier';
@@ -5171,7 +5664,11 @@ function renderOverview({ focus, refresh = true } = {}) {
             reviewCell(commentsStatus, commentsStatus.visibleText || commentsStatus.text, true),
           ]),
           reviewCell(combinedStatus, combinedStatus.displayText || combinedText, true),
-          h('div', { class: 'c-actions' }, renderRowActions(`la PR !${pr.id}`, review ? [renderNoteButton('pullrequest', pr)] : [renderPullRequestReviewCopy(pr), renderNoteButton('pullrequest', pr)])),
+          h('div', { class: 'c-actions' }, renderRowActions(`la PR !${pr.id}`, [
+            ...(completeButton ? [completeButton] : []),
+            ...(!review ? [renderPullRequestReviewCopy(pr)] : []),
+            renderNoteButton('pullrequest', pr),
+          ])),
         ],
       });
       row.className = 'strip pr-review-row';
@@ -6205,7 +6702,8 @@ function renderFeaturesCard() {
   }
   const render = (data) => {
     if (!Array.isArray(data.features) || !data.features.every((f) => typeof f.id === 'string' && typeof f.name === 'string' && typeof f.description === 'string' && typeof f.enabled === 'boolean')) throw new Error('Réponse de fonctionnalités invalide.');
-    list.innerHTML = ''; controls = [];
+    applyFeatureMotion(data);
+    list.innerHTML = ''; controls = []; featureMotionNotice = null;
     for (const feature of data.features) {
       const input = h('input', { type: 'checkbox', role: 'switch', 'aria-label': feature.name }); input.checked = feature.enabled; controls.push(input);
       input.addEventListener('change', async () => {
@@ -6231,6 +6729,11 @@ function renderFeaturesCard() {
       const option = h('div', { class: 'card feature-entry' }, [
         h('label', { class: 'feature-option' }, [h('span', {}, [h('strong', {}, feature.name), h('span', { class: 'muted feature-description' }, feature.description)]), input]),
       ]);
+      if (feature.id === 'animations') {
+        option.appendChild(h('p', { class: 'muted' }, 'La préférence système de réduction des mouvements a priorité.'));
+        featureMotionNotice = makeMotionNotice();
+        option.appendChild(featureMotionNotice);
+      }
       if (feature.id === 'autoRecentDeployment') {
         const environment = ['TI', 'TI MIG'].includes(data.autoDeploymentEnvironment) ? data.autoDeploymentEnvironment : null;
         option.appendChild(h('div', { class: 'feature-configuration' }, [
@@ -6773,6 +7276,10 @@ function chooseStartupMessage() {
 }
 
 function renderStartup(message, error = false, canContinue = false) {
+  greetingEl = null;
+  overviewMotionNotice = null;
+  featureMotionNotice = null;
+  stopGreeting();
   if (startupVisible && !error && startupStatusEl) {
     startupStatusEl.textContent = message;
     startupContinueEl.hidden = !canContinue;
@@ -6806,6 +7313,7 @@ function renderStartup(message, error = false, canContinue = false) {
 
 async function init() {
   const generation = ++startupGeneration;
+  void loadMotionPreference();
   clearStartupTimers();
   startupVisible = false;
   let minimumElapsed = false;

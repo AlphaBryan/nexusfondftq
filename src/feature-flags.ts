@@ -7,6 +7,12 @@ import { z } from 'zod';
 /** Fonctionnalités optionnelles que chaque développeur active dans son compte. */
 export const FEATURES = [
   {
+    id: 'animations',
+    name: 'Animations',
+    description: 'Active les animations de Dragon Board. La préférence de réduction des animations de ton système reste prioritaire.',
+    default: true,
+  },
+  {
     id: 'autoInvestigation',
     name: 'Investigation automatique des bugs',
     description: 'Lance l’investigation en lecture seule de chaque bug ou issue Logic App qui t’est assigné, un à la fois, dès que son dépôt est retenu (détecté automatiquement ou validé par toi), son clone local vérifié et Copilot connecté (Azure CLI conseillé pour lire les exécutions). Les captures du ticket ne sont pas transmises en mode automatique (relance manuelle pour les inclure). Rien n’est modifié dans la Logic App, Azure ou le code.',

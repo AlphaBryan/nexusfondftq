@@ -15,6 +15,7 @@ import type { RepositoryAssociations } from '../repository-associations.js';
 import type { ImplementationJob, ImplementationService } from '../implementation.js';
 import type { updateAzureEffort } from '../azure-effort.js';
 import type { createAzureSubtask } from '../azure-subtask.js';
+import type { completeAzurePullRequest, prepareAzurePullRequest } from '../azure-pull-request.js';
 import { PtySessionManager } from './pty-session-manager.js';
 import { createApiRouter } from './routes.js';
 import { PUBLIC_DIR } from '../paths.js';
@@ -150,7 +151,7 @@ const statistics = {
   clear: vi.fn(async () => {}),
 };
 function memoryFeatures(initial = false) {
-  let values = { autoInvestigation: initial, autoRepositoryDetection: true, autoRecentDeployment: false };
+  let values = { animations: true, autoInvestigation: initial, autoRepositoryDetection: true, autoRecentDeployment: false };
   let deploymentTarget: AutoDeploymentTarget | null = null;
   return {
     get: vi.fn(async () => ({ ...values })),
@@ -274,6 +275,22 @@ describe('GET /api/state', () => {
     expect(await response.json()).toEqual(setupStatus);
   });
 
+  it('permet de désactiver et réactiver les animations par l’API locale', async () => {
+    const setAnimations = (enabled: boolean) => fetch(`${baseUrl}/api/features`, {
+      method: 'PUT', headers: { Origin: baseUrl, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ animations: enabled }),
+    });
+    try {
+      const disabled = await setAnimations(false);
+      expect(disabled.status).toBe(200);
+      expect(await disabled.json()).toMatchObject({ features: expect.arrayContaining([expect.objectContaining({ id: 'animations', enabled: false })]) });
+      const current = await (await fetch(`${baseUrl}/api/features`)).json();
+      expect(current).toMatchObject({ features: expect.arrayContaining([expect.objectContaining({ id: 'animations', enabled: false })]) });
+      const enabled = await setAnimations(true);
+      expect(await enabled.json()).toMatchObject({ features: expect.arrayContaining([expect.objectContaining({ id: 'animations', enabled: true })]) });
+    } finally { await setAnimations(true); }
+  });
+
   it('crée une sous-tâche seulement pour un parent chargé et verrouille la connexion pendant l’écriture', async () => {
     let finish!: (value: { id: number; url: string; assignmentConfirmed: boolean | null }) => void;
     const pending = new Promise<{ id: number; url: string; assignmentConfirmed: boolean | null }>((resolve) => { finish = resolve; });
@@ -314,6 +331,49 @@ describe('GET /api/state', () => {
       finish({ id: 100, url: 'https://fstq.visualstudio.com/Projet/_workitems/edit/100', assignmentConfirmed: true });
       expect(await (await creating).json()).toMatchObject({ subtask: { id: 100 } });
     } finally { local.close(); }
+  });
+
+  it('protège la fusion et ne cible que les PR chargées', async () => {
+      const snapshot = { sourceCommit: 'a'.repeat(40), sourceRefName: 'refs/heads/feature', targetRefName: 'refs/heads/main' };
+      const preparePullRequest = vi.fn<typeof prepareAzurePullRequest>().mockResolvedValue({ id: 10, title: 'PR', ...snapshot });
+      const pending = deferred<'completed' | 'pending'>();
+      const completePullRequest = vi.fn<typeof completeAzurePullRequest>().mockReturnValue(pending.promise);
+      const dashboard = { accountKey: 'synthetic', errors: [], workItems: [], contextParents: [], pullRequests: [
+        { id: 10, title: 'PR', project: 'Projet', repository: 'Repo', repositoryId: 'repo-id', url: 'https://example.invalid/pr', commentCount: 0 },
+      ] };
+      const app = express();
+      app.use(express.json());
+      app.use('/api', createApiRouter({ actionsFile, getRepoContext: () => repoContext, sessions, copilot, azureConnection: connection,
+        getDashboard: async () => dashboard, preparePullRequest, completePullRequest }));
+      const local = app.listen(0, '127.0.0.1');
+      await new Promise<void>((resolve) => local.once('listening', resolve));
+      const address = local.address();
+      if (!address || typeof address === 'string') throw new Error('Port de test indisponible.');
+      const url = `http://127.0.0.1:${address.port}`;
+      const headers = { origin: url, 'content-type': 'application/json' };
+      const post = (id: number, action: string, body: object, origin = url) => fetch(`${url}/api/azure/pull-requests/${id}/${action}`, {
+        method: 'POST', headers: { ...headers, origin }, body: JSON.stringify(body),
+      });
+      try {
+        const { azureConnectionRevision } = await (await fetch(`${url}/api/azure-devops`)).json() as { azureConnectionRevision: string };
+        const prepare = { azureConnectionRevision };
+        const complete = { azureConnectionRevision, ...snapshot, deleteSourceBranch: false };
+        expect((await post(10, 'prepare', prepare, 'https://example.invalid')).status).toBe(403);
+        expect((await post(99, 'prepare', prepare)).status).toBe(403);
+        expect((await post(10, 'prepare', { azureConnectionRevision: 'ancien' })).status).toBe(409);
+        expect((await post(10, 'complete', { ...complete, bypassPolicy: true })).status).toBe(400);
+        expect(await (await post(10, 'prepare', prepare)).json()).toMatchObject({ pullRequest: { id: 10, ...snapshot } });
+        const completing = post(10, 'complete', complete);
+        await vi.waitFor(() => expect(completePullRequest).toHaveBeenCalledWith(
+          { id: 10, project: 'Projet', repositoryId: 'repo-id' }, snapshot, false,
+        ));
+        expect((await post(10, 'complete', complete)).status).toBe(409);
+        expect((await fetch(`${url}/api/connections/azure-devops`, {
+          method: 'POST', headers, body: JSON.stringify({ method: 'none' }),
+        })).status).toBe(409);
+        pending.resolve('pending');
+        expect(await (await completing).json()).toMatchObject({ status: 'pending', azureConnectionRevision });
+      } finally { local.close(); }
   });
 
   it('protège le parcours d’implémentation et vérifie le dépôt confirmé avant l’approbation', async () => {
@@ -508,7 +568,7 @@ describe('GET /api/state', () => {
 
       expect((await fetch(`${url}/api/features`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: '{"autoInvestigation":true}' })).status).toBe(403);
       const put = await fetch(`${url}/api/features`, { method: 'PUT', headers: { Origin: url, 'Content-Type': 'application/json' }, body: '{"autoInvestigation":true}' });
-      expect(await put.json()).toMatchObject({ features: [{ id: 'autoInvestigation', enabled: true }, { id: 'autoRepositoryDetection', enabled: true }, { id: 'autoRecentDeployment', enabled: false }] });
+      expect(await put.json()).toMatchObject({ features: [{ id: 'animations', enabled: true }, { id: 'autoInvestigation', enabled: true }, { id: 'autoRepositoryDetection', enabled: true }, { id: 'autoRecentDeployment', enabled: false }] });
       await vi.waitFor(() => expect(start).toHaveBeenCalledOnce());
       expect(start.mock.calls[0]![0]).toBe(5);
       await vi.waitFor(async () => expect((await statuses()).investigations[7]?.auto).toMatchObject({ state: 'queued' }));
