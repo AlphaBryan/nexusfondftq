@@ -1282,7 +1282,7 @@ describe('pull requests à réviser', () => {
       .toEqual(['ID', 'Titre', 'Dépôt', 'Commentaires', 'Fusion', 'Actions']);
     const fusion = find(section, (element) => element.className === 'strip pr-review-row')!.children[1]!.children[4]!;
     const status = find(fusion, (element) => element.className === 'pr-status-text pending')!;
-    expect(find(status, (element) => element.textContent === '1 approbation requise')).toBeDefined();
+    expect(find(status, (element) => element.textContent === '1 réviseur doit approuver')).toBeDefined();
     expect(status.attributes.title).toContain('1/2 approbations');
   });
 
@@ -1315,9 +1315,9 @@ describe('pull requests à réviser', () => {
     const fusion = (id: number) => find(ui.root, (element) => element.className === 'strip pr-review-row'
       && !!find(element, (child) => child.textContent === `!${id}`))!.children[1]!.children[4]!;
     expect(find(fusion(1), (element) => element.className === 'pr-status-text pending')).toBeDefined();
-    expect(find(fusion(1), (element) => element.textContent === '1 approbation requise')).toBeDefined();
+    expect(find(fusion(1), (element) => element.textContent === '1 réviseur doit approuver')).toBeDefined();
     expect(find(fusion(1), (element) => element.attributes['aria-label']?.includes('1 commentaire à résoudre') ?? false)).toBeDefined();
-    expect(find(fusion(2), (element) => element.textContent === '1 approbation requise')).toBeDefined();
+    expect(find(fusion(2), (element) => element.textContent === '1 réviseur doit approuver')).toBeDefined();
     expect(find(ui.root, (element) => element.textContent === 'Problème détecté')).toBeUndefined();
   });
 
@@ -1353,7 +1353,7 @@ describe('pull requests à réviser', () => {
       expect(onlyComments.attributes.tabindex).toBe('0');
       const multiple = status(cells(2)[4]!);
       expect(multiple.children[0]!.textContent).toBe('Réviseurs obligatoires');
-      expect(multiple.attributes.title).toContain('1 approbation requise');
+      expect(multiple.attributes.title).toContain('1 réviseur doit approuver');
       expect(multiple.attributes.title).toContain('1 commentaire à résoudre');
       expect(multiple.attributes.title).toContain('Élément de travail à lier');
       for (const [id, detail] of [[3, 'Commentaires indisponibles'], [4, 'Aucun commentaire à traiter']] as const) {
@@ -1388,7 +1388,8 @@ describe('pull requests à réviser', () => {
       { ...base, id: 4, policyBlockers: blockers, requiredReviewerPolicies: [policy], requiredReviewers: [] },
       { ...base, id: 5, policyBlockers: blockers, requiredReviewerPolicies: [policy, { minimumApproverCount: 1, requiredReviewerIds: ['person'] }],
         requiredReviewers: [group, { id: 'person', displayName: 'Marie', isContainer: false, vote: 0 }] },
-      { ...base, id: 6, policyBlockers: blockers, requiredReviewerPolicies: [policy, policy], requiredReviewers: [group] },
+      { ...base, id: 6, policyBlockers: blockers, requiredReviewerPolicies: [policy, { ...policy, requiredReviewerIds: ['GROUP', 'group'] }],
+        requiredReviewers: [group] },
       { ...base, id: 7, policyBlockers: blockers, requiredReviewerPolicies: [policy], requiredReviewers: [group], mergeStatus: 'conflicts' },
       { ...base, id: 8, policyBlockers: blockers, requiredReviewerPolicies: [policy], requiredReviewers: [group], checks: [{ name: 'CI', state: 'failed' }] },
       { ...base, id: 9, approvalCount: 0, policyBlockers: [{ kind: 'workItems', status: 'blocked' }], requiredReviewerPolicies: [], requiredReviewers: [{ ...group, vote: 10 }] },
@@ -1450,28 +1451,28 @@ describe('pull requests à réviser', () => {
     expect(visible(12)).toBe(visible(1));
     expect(visible(13)).toBe('Rejetée par un réviseur');
     expect(visible(14)).toBe('Approbations à vérifier');
-    expect(visible(15)).toBe('Approbation requise : intégrateur applicatif et développeur principal');
+    expect(visible(15)).toBe('1 développeur principal doit approuver · Des réviseurs parmi les intégrateurs applicatifs ou les développeurs principaux doivent approuver');
     expect(status(15).attributes.title!.match(/Règle de réviseurs obligatoires/g)).toHaveLength(2);
-    expect(visible(16)).toBe('Approbation requise : groupe « [fstq]\\Integrateur applicatif » et groupe « [autre]\\Intégrateur applicatif »');
-    expect(visible(17)).toBe('Approbation requise : intégrateur applicatif');
+    expect(visible(16)).toBe('Des réviseurs parmi les membres du groupe « [fstq]\\Integrateur applicatif » ou les membres du groupe « [autre]\\Intégrateur applicatif » doivent approuver');
+    expect(visible(17)).toBe('Des réviseurs parmi les intégrateurs applicatifs ou d’autres réviseurs visés par la règle doivent approuver');
     expect(visible(17)).not.toContain('Groupe déjà approuvé');
     expect(visible(18)).toBe('1 développeur principal et 1 intégrateur applicatif doivent approuver');
     expect(status(18).children[0]!.children.filter((element) => element.tag === 'strong').map(textOf)).toEqual(['1 développeur principal', '1 intégrateur applicatif']);
     expect(visible(19)).toBe('2 intégrateurs applicatifs doivent approuver');
-    expect(visible(20)).toBe(visible(17));
-    expect(visible(21)).toBe('1 approbation requise du réviseur « [fstq]\\Integrateur applicatif »');
+    expect(visible(20)).toBe('Au moins 1 intégrateur applicatif doit approuver');
+    expect(visible(21)).toBe('« [fstq]\\Integrateur applicatif » doit approuver');
     expect(visible(22)).toBe('Réviseurs obligatoires');
     expect(visible(23)).toBe(visible(19));
     expect(visible(24)).toContain('Un nom de groupe particulièrement long pour vérifier le retour à la ligne sans modifier son identité');
-    expect(visible(25)).toBe(visible(17));
-    expect(status(25).attributes.title).toContain('1 approbation requise');
+    expect(visible(25)).toBe(visible(20));
+    expect(status(25).attributes.title).toContain('1 réviseur doit approuver');
     expect(status(25).attributes.title).toContain('1/2 approbations');
-    expect(visible(26)).toBe(visible(17));
+    expect(visible(26)).toBe(visible(1));
     expect(status(26).attributes.title).toContain('nom indisponible');
-    expect(visible(27)).toBe(visible(17));
+    expect(visible(27)).toBe(visible(1));
     expect(status(27).attributes.title).toContain('Approbations à vérifier');
-    expect(status(27).attributes.title).not.toContain('2 approbations requises');
-    expect(visible(28)).toBe(visible(17));
+    expect(status(27).attributes.title).not.toContain('2 réviseurs doivent approuver');
+    expect(visible(28)).toBe(visible(1));
     for (const id of [1, 5, 6, 10, 18, 19, 25, 26]) {
       const detail = status(id, id === 10 ? 5 : 4);
       expect(detail.attributes.tabindex).toBe('0');
@@ -1491,13 +1492,15 @@ describe('pull requests à réviser', () => {
   it('uniformise les besoins chiffrés dans chaque vue PR sans inventer les minimums inconnus', () => {
     const ui = app(vi.fn());
     const group = { id: 'group', displayName: '[fstq]\\Développeurs principaux', isContainer: true, vote: 0 };
+    const integrators = { ...group, id: 'integrators', displayName: '[fstq]\\Intégrateur applicatif' };
     const base = { title: 'Exemple local', project: 'Projet', repository: 'Dépôt', url: '#local', commentCount: 0,
       approvalCount: 0, mergeStatus: 'succeeded', isDraft: false, policyStatus: 'blocked',
       checksAvailable: true, checks: [], pipelinesAvailable: true, pipelines: [],
       unresolvedThreadsAvailable: true, unresolvedThreadCount: 0, myOpenThreadCount: 0 };
     const reviewerBlocker = [{ kind: 'requiredReviewers', status: 'blocked' }];
+    const withVotes = { approvalCount: 2, reviewerVotes: { approved: 1, suggestions: 1, waitingForAuthor: 0, rejected: 0, noVote: 2 } };
     const examples = [
-      { ...base, id: 36475, policyBlockers: reviewerBlocker,
+      { ...base, ...withVotes, id: 36475, policyBlockers: reviewerBlocker,
         requiredReviewerPolicies: [{ minimumApproverCount: 1, requiredReviewerIds: ['group'] }], requiredReviewers: [group] },
       { ...base, id: 90001, policyBlockers: reviewerBlocker,
         requiredReviewerPolicies: [{ minimumApproverCount: 1, requiredReviewerIds: ['group'] }],
@@ -1508,15 +1511,31 @@ describe('pull requests à réviser', () => {
         requiredReviewerPolicies: [{ requiredReviewerIds: ['group'] }], requiredReviewers: [group] },
       { ...base, id: 90005, policyBlockers: [{ kind: 'status', status: 'blocked' }], checks: [{ name: 'CI', state: 'failed' }] },
       { ...base, id: 90006, requiredApprovals: 3, policyBlockers: reviewerBlocker },
+      { ...base, ...withVotes, id: 90007, policyBlockers: reviewerBlocker,
+        requiredReviewerPolicies: [{ minimumApproverCount: 1, requiredReviewerIds: ['group'] },
+          { minimumApproverCount: 1, requiredReviewerIds: ['integrators'] }], requiredReviewers: [group, integrators] },
+      { ...base, ...withVotes, id: 90008, policyBlockers: reviewerBlocker,
+        requiredReviewerPolicies: [{ minimumApproverCount: 2, requiredReviewerIds: ['group', 'integrators'] }],
+        requiredReviewers: [group, integrators] },
+      { ...base, ...withVotes, id: 90009, policyBlockers: reviewerBlocker,
+        requiredReviewerPolicies: [{ minimumApproverCount: 2, requiredReviewerIds: ['group', 'unknown'] }], requiredReviewers: [group] },
+      { ...base, id: 90010, approvalCount: 1, requiredApprovals: 2, policyBlockers: [{ kind: 'approvals', status: 'blocked' }] },
+      { ...base, ...withVotes, id: 90011, policyBlockers: reviewerBlocker,
+        requiredReviewerPolicies: [{ minimumApproverCount: 3, requiredReviewerIds: ['group'] }], requiredReviewers: [{ ...group, vote: 10 }] },
     ];
     const expected = [
       '1 développeur principal doit approuver',
       '« Marie » doit approuver',
-      '2 approbations requises',
+      '2 réviseurs doivent approuver',
       '2 commentaires à résoudre',
-      'Approbation requise : développeur principal',
+      'Au moins 1 développeur principal doit approuver',
       'Build en échec',
       'Réviseurs obligatoires',
+      '1 développeur principal et 1 intégrateur applicatif doivent approuver',
+      'Des réviseurs parmi les développeurs principaux ou les intégrateurs applicatifs doivent approuver',
+      'Des réviseurs parmi les développeurs principaux ou d’autres réviseurs visés par la règle doivent approuver',
+      '1 réviseur doit approuver',
+      'Au moins 1 développeur principal doit approuver',
     ];
     const textOf = (element: Element): string => element.tag === '#text' ? element.textContent : element.children.map(textOf).join('');
     for (const review of [false, true]) {
@@ -1528,9 +1547,9 @@ describe('pull requests à réviser', () => {
             && !!find(element, (child) => child.textContent === `!${pr.id}`))!;
           const status = find(row.children[1]!.children[review ? 5 : 4]!, (element) => element.className.startsWith('pr-status-text'))!;
           expect(textOf(status.children[0]!)).toBe(expected[index]);
-          expect(status.attributes.title).toContain(expected[index]);
+          expect(status.attributes.title?.startsWith(expected[index]!)).toBe(true);
           expect(status.attributes['aria-label']).toBe(status.attributes.title);
-          expect(status.attributes.title).not.toMatch(/Il te manque|approbation\(s\) obligatoire\(s\)/);
+          expect(status.attributes.title).not.toMatch(/Approbation requise :|Il te manque|approbation\(s\) obligatoire\(s\)/);
         });
       }
     }

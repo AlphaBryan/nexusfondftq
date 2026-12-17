@@ -65,6 +65,8 @@ La page **Configuration** vérifie localement la disponibilité de Node.js, Git,
 
 Dans **Pull requests**, le hub présente les PR actives créées par l'identité Azure connectée et celles dont elle est réviseur. Les contrôles publiés par les services (builds et autres validations), l'état de fusion et le vote de l'identité sont affichés lorsqu'ils sont accessibles. Une erreur de lecture est signalée ; l'absence de statut publié ne signifie pas que les vérifications ont réussi. L'accès reste en lecture seule.
 
+Dans **Fusion**, l’Overview et la page **Pull requests** affichent les approbations manquantes de la même façon : « 1 développeur principal doit approuver ». Si seul un minimum restant est certain, le libellé précise « Au moins ». Si plusieurs groupes peuvent satisfaire une même règle, leurs membres sont présentés comme des candidats, sans quota par groupe.
+
 Si le port est occupé, le démarrage affiche une erreur explicite plutôt que de choisir une autre adresse. Fermer l'instance déjà ouverte ou choisir volontairement un autre port avec `npm run dev -- --port 6145` (ou `hub --port 6145`). `--no-open` permet de démarrer sans ouvrir le navigateur.
 
 Les préférences et indicateurs de lecture du navigateur sont liés à l'adresse utilisée : ceux enregistrés sous une ancienne adresse à port aléatoire ne sont pas transférés. Utiliser désormais toujours `localhost:6144` pour les conserver d'un démarrage à l'autre. Les données enregistrées côté serveur, comme le calendrier et les associations de dépôts, ne changent pas.

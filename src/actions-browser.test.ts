@@ -159,15 +159,15 @@ describe.skipIf(!browserPath)('actions de PR dans un navigateur local', () => {
       await evaluate('document.fonts.ready');
       // Messages signalés, reproduits avec des données locales : aucune lecture Azure.
       const copyBefore = [
-        'Il te manque au minimum : 1 approbation de « Développeurs principaux ».',
-        'Minimum 1 approbation requise de la personne « Marie »',
-        'Manque 2 approbations',
-        'Il te manque au minimum : 1 approbation de « Développeurs principaux » et 1 approbation de « Integrateur applicatif ».',
+        'Approbation requise : développeur principal',
+        '« Marie » doit approuver',
+        '2 approbations requises',
+        'Approbation requise : intégrateur applicatif et développeur principal',
       ];
       const copyAfter = [
         '1 développeur principal doit approuver',
         '« Marie » doit approuver',
-        '2 approbations requises',
+        '2 réviseurs doivent approuver',
         '1 développeur principal et 1 intégrateur applicatif doivent approuver',
       ];
       await evaluate('window.copyPreviousMotion=document.documentElement.getAttribute("data-motion");document.documentElement.dataset.motion="off"');
@@ -183,15 +183,16 @@ describe.skipIf(!browserPath)('actions de PR dans un navigateur local', () => {
             const policy={minimumApproverCount:1,requiredReviewerIds:['group']};
             const group={id:'group',displayName:'[fstq]\\\\Développeurs principaux',isContainer:true,vote:0};
             const blocker=[{kind:'requiredReviewers',status:'blocked'}];
+            const withVotes={approvalCount:2,reviewerVotes:{approved:1,suggestions:1,waitingForAuthor:0,rejected:0,noVote:2}};
             fixture.state.setupNoticeDismissed=true;
             fixture.state.azure={workItems:[],errors:[],pullRequests:[
-              {...base,id:36475,title:'Message fourni pour PR 36475',policyBlockers:blocker,requiredReviewerPolicies:[policy],
+              {...base,...withVotes,id:36475,title:'Message fourni pour PR 36475',policyBlockers:blocker,requiredReviewerPolicies:[policy],
                 requiredReviewers:[group]},
               {...base,id:90001,title:'Exemple simulé — personne',policyBlockers:blocker,requiredReviewerPolicies:[policy],
                 requiredReviewers:[{id:'group',displayName:'Marie',isContainer:false,vote:0}]},
               {...base,id:90002,title:'Exemple simulé — approbations',approvalCount:1,requiredApprovals:3,
                 policyBlockers:[{kind:'approvals',status:'blocked'}]},
-              {...base,id:90003,title:'Exemple simulé — deux rôles',policyBlockers:blocker,
+              {...base,...withVotes,id:90003,title:'Exemple simulé — deux rôles',policyBlockers:blocker,
                 requiredReviewerPolicies:[policy,{minimumApproverCount:1,requiredReviewerIds:['other']}],
                 requiredReviewers:[group,{...group,id:'other',displayName:'[fstq]\\\\Intégrateur applicatif'}]}
             ]};

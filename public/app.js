@@ -5622,7 +5622,8 @@ function renderOverview({ focus, refresh = true } = {}) {
       const pipelineUnknown = (pr.pipelines ?? []).some((pipeline) => pipeline.freshness === 'unknown'
         || (pipeline.freshness === 'current' && (pipeline.status === 'unknown' || !knownPipelineStatuses.has(pipeline.status))));
       const plural = (n, word) => `${n} ${word}${n > 1 ? 's' : ''}`;
-      const approvalsNeeded = (count) => `${plural(count, 'approbation')} requise${count > 1 ? 's' : ''}`;
+      const approvalVerb = (isPlural) => isPlural ? ' doivent approuver' : ' doit approuver';
+      const approvalsNeeded = (count) => `${plural(count, 'réviseur')}${approvalVerb(count > 1)}`;
       const commentsRule = 'Règle de commentaires non satisfaite';
       const blockerOf = (kind) => (pr.policyBlockers ?? []).find((blocker) => blocker.kind === kind);
       const openThreads = pr.unresolvedThreadsAvailable === true && Number.isSafeInteger(pr.unresolvedThreadCount) && pr.unresolvedThreadCount >= 0 ? pr.unresolvedThreadCount : null;
@@ -5643,9 +5644,20 @@ function renderOverview({ focus, refresh = true } = {}) {
           ? policy.requiredReviewerIds.map((id) => reviewerDescription(reviewerForId(id))).join(', ') : 'réviseurs non précisés';
         return `Règle de réviseurs obligatoires : ${minimum} · ${candidates}`;
       });
-      const pendingRequiredReviewers = [...new Map(requiredPolicies.flatMap((policy) => policy.requiredReviewerIds ?? [])
-        .map((id) => [id.toLowerCase(), reviewerForId(id)])
-        .filter((entry) => entry[1]?.displayName && entry[1].vote !== 5 && entry[1].vote !== 10)).values()];
+      const reviewerRules = requiredPolicies.map((policy) => ({
+        ids: [...new Set((policy.requiredReviewerIds ?? []).map((id) => id.toLowerCase()))],
+        minimum: policy.minimumApproverCount,
+      }));
+      const higherGroupThresholdIds = new Set(reviewerRules.filter(({ ids, minimum }) => ids.length === 1 && minimum > 1)
+        .map(({ ids }) => ids[0]));
+      const pendingRequiredReviewers = [...new Set(reviewerRules.flatMap(({ ids }) => ids))]
+        .flatMap((id) => {
+          const reviewer = reviewerForId(id);
+          if (!reviewer?.displayName) return [];
+          const pendingVote = reviewer.vote !== 5 && reviewer.vote !== 10;
+          // Un vote positif du groupe peut ne représenter qu’une partie du seuil.
+          return pendingVote || (reviewer.isContainer === true && higherGroupThresholdIds.has(id)) ? [{ reviewer, pendingVote }] : [];
+        });
       const nameKey = (name) => name.normalize('NFD').replace(/\p{M}/gu, '').toLowerCase();
       const knownRoles = new Map([
         ['developpeurs principaux', ['développeur principal', 'développeurs principaux']],
@@ -5655,44 +5667,60 @@ function renderOverview({ focus, refresh = true } = {}) {
       const roleFor = (reviewer) => reviewer.isContainer === true ? knownRoles.get(nameKey(reviewerVisibleName(reviewer))) : undefined;
       const collisionKeys = (reviewer) => new Set([reviewerVisibleName(reviewer), ...(roleFor(reviewer) ?? [])].map(nameKey));
       const visibleNameCounts = new Map();
-      for (const reviewer of pendingRequiredReviewers) {
+      for (const { reviewer } of pendingRequiredReviewers) {
         for (const key of collisionKeys(reviewer)) visibleNameCounts.set(key, (visibleNameCounts.get(key) ?? 0) + 1);
       }
-      const requiredNames = pendingRequiredReviewers.map((reviewer) => {
+      const requiredNames = new Map(pendingRequiredReviewers.map(({ reviewer, pendingVote }) => {
         const visibleName = reviewerVisibleName(reviewer);
         const collision = [...collisionKeys(reviewer)].some((key) => visibleNameCounts.get(key) > 1);
         const name = collision ? reviewer.displayName : visibleName;
-        const source = `${reviewer.isContainer === true ? 'groupe' : reviewer.isContainer === false ? 'personne' : 'réviseur'} « ${name} »`;
-        const policies = requiredPolicies.filter((policy) => policy.requiredReviewerIds?.some((id) => id.toLowerCase() === reviewer.id.toLowerCase()));
-        // Un minimum s'applique à toute la règle, pas nécessairement à chacun de ses réviseurs.
-        // Même pour un seul groupe, son vote ne donne pas le nombre de votes déjà acquis.
-        const minimum = policies.length && policies.every((policy) => policy.requiredReviewerIds?.length === 1
-          && Number.isSafeInteger(policy.minimumApproverCount) && policy.minimumApproverCount > 0)
-          ? Math.max(...policies.map((policy) => policy.minimumApproverCount)) : null;
-          return { source, minimum, name, role: collision ? undefined : roleFor(reviewer), isPerson: reviewer.isContainer === false };
-      });
-      const joinSources = (items) => items.flatMap((item, index) => [
-          ...(index ? [index === items.length - 1 ? ' et ' : ', '] : []), item,
+        return [reviewer.id.toLowerCase(), { name: `« ${name} »`, role: collision ? undefined : roleFor(reviewer), isGroup: reviewer.isContainer === true, pendingVote }];
+      }));
+      const joinSources = (items, conjunction = 'et') => items.flatMap((item, index) => [
+        ...(index ? [index === items.length - 1 ? ` ${conjunction} ` : ', '] : []), item,
       ]);
-      // Sans approbation comptée, les minimums connus peuvent être affichés comme demandes.
-      // Une règle partielle ou des votes déjà acquis ne donnent pas un restant par groupe.
-      const showReviewerMinimums = approvals === 0 && !(voteCounts?.approved || voteCounts?.suggestions)
-          && requiredPolicies.every((policy) => policy.requiredReviewerIds?.length === 1
-            && pendingRequiredReviewers.includes(reviewerForId(policy.requiredReviewerIds[0])))
-          && requiredNames.every(({ minimum, isPerson }) => minimum !== null && (!isPerson || minimum === 1));
-      const subjects = showReviewerMinimums ? requiredNames.filter(({ role, isPerson }) => role || isPerson) : [];
-      const reviewerParts = !requiredNames.length ? ['Réviseurs obligatoires']
-          : !showReviewerMinimums ? ['Approbation requise : ', ...joinSources(requiredNames.map(({ role, source }) => role?.[0] ?? source))]
-            : [
-              ...(subjects.length ? [
-                ...joinSources(subjects.map(({ role, minimum, name }) => role
-                  ? { strong: `${minimum} ${role[minimum === 1 ? 0 : 1]}` } : `« ${name} »`)),
-                subjects.length === 1 && subjects[0].minimum === 1 ? ' doit approuver' : ' doivent approuver',
-              ] : []),
-              ...requiredNames.filter(({ role, isPerson }) => !role && !isPerson).flatMap(({ source, minimum }, index) => [
-                ...(subjects.length || index ? [' · '] : []), { strong: approvalsNeeded(minimum) }, ` du ${source}`,
-              ]),
-            ];
+      const singletons = new Map();
+      const sharedRules = new Map();
+      const noApprovals = approvals === 0 && !(voteCounts?.approved || voteCounts?.suggestions);
+      for (const { ids, minimum } of reviewerRules) {
+        const reviewer = ids.length === 1 ? requiredNames.get(ids[0]) : null;
+        if (reviewer && (reviewer.pendingVote || minimum > 1)) {
+          const previous = singletons.get(ids[0]);
+          const threshold = Math.max(previous?.threshold ?? 0, minimum ?? 0);
+          singletons.set(ids[0], { threshold, needsApproval: previous?.needsApproval || minimum !== 0 });
+        } else if (ids.length > 1) {
+          sharedRules.set(JSON.stringify([...ids].sort()), ids);
+        }
+      }
+      const subjects = [...singletons].map(([id, { threshold, needsApproval }], index) => {
+        const { name, role, isGroup, pendingVote } = requiredNames.get(id);
+        if (!isGroup) return { text: name, plural: false };
+        if (!needsApproval) return { text: `${index ? 'le' : 'Le'} groupe ${role ? `des ${role[1]}` : name}`, plural: false };
+        // Sans vote positif, le seuil entier reste à satisfaire. Sinon, seule
+        // la règle à 1 donne un nombre exact sans détail des votes du groupe.
+        const exactCount = threshold === 1 || (threshold > 1 && noApprovals && pendingVote) ? threshold : null;
+        const count = exactCount ?? 1;
+        const quantity = exactCount === null ? (index ? 'au moins 1' : 'Au moins 1') : String(count);
+        const label = role?.[count > 1 ? 1 : 0] ?? `membre${count > 1 ? 's' : ''} du groupe ${name}`;
+        return { text: { strong: `${quantity} ${label}` }, plural: count > 1 };
+      });
+      const reviewerParts = subjects.length
+        ? [...joinSources(subjects.map(({ text }) => text)), approvalVerb(subjects.length > 1 || subjects[0].plural)]
+        : [];
+      for (const ids of sharedRules.values()) {
+        // Le minimum est commun à la règle : les noms sont des candidats, pas des obligations distinctes.
+        const candidates = ids.flatMap((id) => {
+          const reviewer = requiredNames.get(id);
+          if (!reviewer?.pendingVote) return [];
+          const { name, role, isGroup } = reviewer;
+          return [role ? `les ${role[1]}` : isGroup ? `les membres du groupe ${name}` : name];
+        });
+        if (candidates.length && candidates.length < ids.length) candidates.push('d’autres réviseurs visés par la règle');
+        reviewerParts.push(...(reviewerParts.length ? [' · '] : []),
+          ...(candidates.length ? ['Des réviseurs parmi ', ...joinSources(candidates, 'ou')] : ['Des réviseurs visés par la règle']),
+          approvalVerb(true));
+      }
+      if (!reviewerParts.length) reviewerParts.push('Réviseurs obligatoires');
       const requiredText = reviewerParts.map((part) => part.strong ?? part).join('');
       const reviewerApprovalDisplay = reviewerParts.some((part) => part.strong)
           ? h('span', {}, reviewerParts.map((part) => part.strong ? h('strong', {}, part.strong) : part)) : null;
