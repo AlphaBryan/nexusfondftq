@@ -186,6 +186,8 @@ const ICONS = {
   copy: '<rect x="7" y="7" width="10" height="10" rx="1.5"/><path d="M13 7V4.5A1.5 1.5 0 0 0 11.5 3h-7A1.5 1.5 0 0 0 3 4.5v7A1.5 1.5 0 0 0 4.5 13H7"/>',
   pull:
     '<circle cx="6" cy="5" r="2"/><circle cx="6" cy="15" r="2"/><circle cx="15" cy="10" r="2"/><path d="M6 7v6M6 10.5c0-3 2.4-5.5 5.4-5.5H13"/>',
+  merge:
+    '<circle cx="5" cy="4.5" r="2"/><circle cx="5" cy="15.5" r="2"/><circle cx="15" cy="10" r="2"/><path d="M5 6.5v7M5 6.5A3.5 3.5 0 0 0 8.5 10H13"/>',
   bug: '<circle cx="10" cy="11.5" r="4.6"/><path d="M7 5.2 8.6 7.6M13 5.2 11.4 7.6M3 9.4l2.6.6M17 9.4l-2.6.6M3 14l2.6-.6M17 14l-2.6-.6M10 7v9"/>',
   spark: '<path d="M10 2.2 11.3 8 17 9.4 11.3 10.8 10 16.6 8.7 10.8 3 9.4 8.7 8Z"/>',
   wrench: '<circle cx="5.3" cy="14.7" r="2.4"/><path d="M7 13l6.8-6.8M12.8 4.6h4v4"/>',
@@ -1339,9 +1341,9 @@ const HELP_TOPICS = [
     'Dans l’analyse, ouvre Implémenter avec Copilot, choisis un dépôt confirmé, une référence locale et un plan ou une investigation. Dragon Board crée une branche et un worktree séparés avant l’analyse.',
     'Échange avec Copilot et examine les permissions. Valide le plan avant de demander les modifications, puis consulte la revue, les fichiers et les tests. Aucun commit ni push automatique ; vérifie et publie toi-même les changements.',
   ]],
-  ['Investiguer un bug Logic App', [
+  ['Investiguer un bug', [
     'Sur un Bug ou une Issue de la liste des tâches, choisis Investiguer. Confirme le dépôt associé : Dragon Board cherche son clone local, vérifie que son remote correspond au dépôt Azure DevOps et te demande le chemin s’il ne le trouve pas. Le chemin est mémorisé pour ce dépôt et redemandé s’il devient invalide.',
-    'Copilot lit le ticket, ses commentaires et ses captures, puis le code et l’historique Git du clone et les exécutions Azure de la Logic App. Le rapport distingue causes confirmées et hypothèses, avec preuves, correctif proposé non appliqué et limites.',
+    'Copilot lit le ticket, ses commentaires et ses captures, puis le code et l’historique Git du clone. Pour une Logic App, il consulte ensuite ses exécutions Azure ; pour un microservice, la version déployée et la télémétrie Application Insights. Le type est détecté d’après le clone. Le rapport distingue causes confirmées et hypothèses, avec preuves, correctif proposé non appliqué et limites.',
     'L’investigation est en lecture seule : aucune modification du code ni d’Azure, aucun message Service Bus, aucune donnée envoyée à un service tiers. Pour valider un correctif par un message de test, utilise séparément le skill send-logic-app-test-message, avec ton consentement.',
   ], { id: 'investigation', featured: true, newVersion: '2026-12-10' }],
   ['Vérifier un déploiement', [
@@ -2126,7 +2128,7 @@ const COPILOT_KIND_CONFIG = {
     relaunchLabel: 'Relancer l’investigation',
     runningLabel: 'Investigation en cours…',
     cancelNoun: 'l’investigation',
-    description: 'Lit le ticket et ses captures, le code et l’historique Git du clone, puis les exécutions Azure de la Logic App. Lecture seule : rien n’est modifié ni envoyé.',
+    description: 'Lit le ticket et ses captures, le code et l’historique Git du clone, puis les exécutions de la Logic App ou le déploiement et la télémétrie Azure du microservice. Lecture seule : rien n’est modifié ni envoyé.',
     runningStatus: 'Investigation en cours (ticket, code, exécutions Azure). Tu peux quitter cette page et y revenir.',
     completedStatus: 'Investigation terminée · Causes, preuves et limites ci-dessous.',
     idleStatus: 'Aucune investigation lancée pour ce bug.',
@@ -3188,7 +3190,7 @@ function openInvestigation(item) {
         repositoryContent.appendChild(h('p', {}, [association.confirmed ? 'Dépôt validé : ' : 'Dépôt détecté automatiquement : ', h('a', { href: association.matches[0].repository.url, target: '_blank', rel: 'noopener noreferrer' }, association.matches[0].repository.name)]));
         selectRepository(association.matches[0].repository.id);
       } else {
-        repositoryContent.appendChild(h('p', { class: 'muted' }, 'Plusieurs dépôts validés : choisis celui de la Logic App.'));
+        repositoryContent.appendChild(h('p', { class: 'muted' }, 'Plusieurs dépôts validés : choisis celui à investiguer.'));
         for (const match of association.matches) {
           const radio = h('input', { type: 'radio', name: `investigation-repository-${id}` });
           radio.checked = match.repository.id === repositoryId;
@@ -3224,7 +3226,7 @@ function openInvestigation(item) {
 
   content.appendChild(h('section', { class: 'copilot-panel investigation-panel', 'aria-label': 'Investigation du bug' }, [
     h('h2', {}, 'Investiguer le bug'),
-    h('p', { class: 'muted' }, `${COPILOT_KIND_CONFIG.investigation.description} Pour l’instant, seuls les bugs Logic App (Standard) sont pris en charge.`),
+    h('p', { class: 'muted' }, `${COPILOT_KIND_CONFIG.investigation.description} Bugs Logic App (Standard) et microservice / API pris en charge ; le type est détecté d’après le clone.`),
     h('ol', { class: 'investigation-steps' }, [
       h('li', {}, [h('h3', {}, 'Dépôt associé'), repositoryContent]),
       h('li', {}, [h('h3', {}, 'Clone local'), cloneContent]),
@@ -4504,6 +4506,7 @@ function renderPullRequestCompletionButton(pr) {
   return h('button', {
     type: 'button',
     class: 'pr-complete-action',
+    'data-action-icon': 'merge',
     'aria-label': `${label} !${pr.id}`,
     title: uncertain ? 'Vérifie l’état dans Azure DevOps avant une nouvelle tentative' : 'Préparer la fusion de cette PR',
     onclick: (event) => openPullRequestCompletion(pr, event.currentTarget),

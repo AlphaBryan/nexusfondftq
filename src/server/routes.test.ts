@@ -516,11 +516,12 @@ describe('GET /api/state', () => {
     };
     const loadBugReport = vi.fn(async () => ({ id: 5, title: '[LA] Bug', url: '', project: 'Projet', meta: {}, fields: [], comments: [], relations: [], images: [], warnings: [] }));
     const start = vi.fn<CopilotService['start']>(() => ({ ...copilotJob, kind: 'investigation' as const }));
+    let workflows = ['Source/Wf/workflow.json'];
     const app = express();
     app.use(express.json());
     app.use('/api', createApiRouter({ actionsFile, getRepoContext: () => repoContext, sessions, azureAnalysis: analysis,
       azureConnection: connection, copilot: { ...copilot, start }, azurePortal: portal, repositoryAssociations: repositories,
-      getDashboard: async () => dashboard, localClones, loadBugReport, logicAppWorkflows: async () => ['Source/Wf/workflow.json'], statistics, features: memoryFeatures() }));
+      getDashboard: async () => dashboard, localClones, loadBugReport, logicAppWorkflows: async () => workflows, statistics, features: memoryFeatures() }));
     const local = app.listen(0, '127.0.0.1');
     await new Promise<void>((resolve) => local.once('listening', resolve));
     const address = local.address();
@@ -543,14 +544,23 @@ describe('GET /api/state', () => {
       expect(await (await post(`/api/azure-devops/repositories/${repository.id}/clone`, { path: clone.path })).json())
         .toMatchObject({ status: 'found', path: clone.path, head: clone.head });
       expect((await post('/api/copilot/workitems/5/investigation', body)).status).toBe(202);
-      const [id, , kind, , , loadInvestigation] = start.mock.calls[0]!;
-      expect([id, kind]).toEqual([5, 'investigation-logic-app']);
+      const [id, , kind, , , loadInvestigation, skill] = start.mock.calls[0]!;
+      expect([id, kind, skill]).toEqual([5, 'investigation', 'investigation-logic-app']);
       const setup = await loadInvestigation!(portalAccess, new AbortController().signal);
       try {
         expect(setup).toMatchObject({ clonePath: clone.path, head: clone.head, readRoots: [clone.path, setup.evidenceDirectory] });
         expect(setup.tools.map((tool) => tool.name)).toEqual(['compare_logic_app_workflow']);
         expect(loadBugReport).toHaveBeenCalledWith(5, expect.objectContaining({ includeImages: true, evidenceDirectory: setup.evidenceDirectory }));
       } finally { await rm(setup.evidenceDirectory, { recursive: true, force: true }); }
+
+      workflows = [];
+      expect((await post('/api/copilot/workitems/5/investigation', body)).status).toBe(202);
+      const [, , microKind, , , loadMicro, microSkill] = start.mock.calls[1]!;
+      expect([microKind, microSkill]).toEqual(['investigation', 'investigation-microservice']);
+      const microSetup = await loadMicro!(portalAccess, new AbortController().signal);
+      try {
+        expect(microSetup.tools).toEqual([]);
+      } finally { await rm(microSetup.evidenceDirectory, { recursive: true, force: true }); }
     } finally { local.close(); }
   });
 

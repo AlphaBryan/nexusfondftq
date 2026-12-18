@@ -13,7 +13,7 @@ import { AzureAnalysis, type AnalysisContext } from '../azure-analysis.js';
 import { AzureEffortError, effortChangesSchema, updateAzureEffort } from '../azure-effort.js';
 import { AzureSubtaskError, createAzureSubtask, subtaskSchema } from '../azure-subtask.js';
 import { AzurePullRequestError, completeAzurePullRequest, mergeSnapshotSchema, prepareAzurePullRequest } from '../azure-pull-request.js';
-import { CopilotService, type DeploymentEnvironment } from '../copilot.js';
+import { CopilotService, type DeploymentEnvironment, type InvestigationSkill } from '../copilot.js';
 import { ImplementationService } from '../implementation.js';
 import { defaultBaseBranch, listBaseBranches } from '../implementation-repository.js';
 import { RepositoryAssociations, type Repository } from '../repository-associations.js';
@@ -875,7 +875,8 @@ export function createApiRouter(deps: RouteDeps): Router {
 
   /**
    * Lance une investigation en lecture seule après les mêmes contrôles que le
-   * bouton : bug chargé, dépôt confirmé, clone vérifié et workflows Logic App.
+   * bouton : bug chargé, dépôt confirmé et clone vérifié. Le skill (Logic App
+   * ou microservice) dépend de la présence de workflows Logic App dans le clone.
    */
   async function launchInvestigation(id: number, repositoryId: string, includeImages: boolean, revision: string) {
     const stale = () => changingConnection || revision !== azureConnectionRevision;
@@ -891,9 +892,9 @@ export function createApiRouter(deps: RouteDeps): Router {
     if (resolution.status !== 'found') throw new InvestigationRefused(resolution.reason, 409, 'clone-required');
     const workflows = await (deps.logicAppWorkflows ?? logicAppWorkflows)(resolution.clone);
     if (stale()) throw new InvestigationRefused('La connexion Azure DevOps a changé. Actualise les tâches.');
-    // Choose investigation type based on whether Logic App workflows were found
-    const investigationType: 'investigation-logic-app' | 'investigation-microservice' = workflows.length > 0 ? 'investigation-logic-app' : 'investigation-microservice';
-    return copilot.start(id, async () => (await loadAnalysis(id)).context, investigationType,
+    // Sans workflow Logic App dans le clone, le bug est investigué comme un microservice/API.
+    const investigationSkill: InvestigationSkill = workflows.length > 0 ? 'investigation-logic-app' : 'investigation-microservice';
+    return copilot.start(id, async () => (await loadAnalysis(id)).context, 'investigation',
       async () => ({ repositories: association, azure: await portal.cliAccess() }), undefined,
       async (azure, signal) => {
         const current = await localClones.resolve(repository);
@@ -913,13 +914,13 @@ export function createApiRouter(deps: RouteDeps): Router {
             clonePath: current.clone.path, head: current.clone.head,
             repository: { name: repository.name, project: repository.project },
             evidenceDirectory, readRoots: [current.clone.path, evidenceDirectory],
-            tools: [compareWorkflowTool(current.clone.path, azure, signal)],
+            tools: workflows.length > 0 ? [compareWorkflowTool(current.clone.path, azure, signal)] : [],
           };
         } catch (error) {
           await removeEvidenceDirectory(evidenceDirectory);
           throw error;
         }
-      });
+      }, investigationSkill);
   }
 
   /**

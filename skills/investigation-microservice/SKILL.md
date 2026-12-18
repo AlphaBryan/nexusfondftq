@@ -102,14 +102,18 @@ Interpréter les tests côté client (Postman, curl) :
 - Une exécution locale peut appeler des instances aval ou données différentes : succès 
   local ≠ succès en environnement.
 
-## 5. Rapport (JSON structuré)
+## 5. Rapport (JSON demandé par le hub)
+
+Le schéma imposé par le hub prime sur toute autre forme de rapport.
 
 - `summary` : conclusion courte (cause principale ou absence).
-- `context` : microservice/API, endpoint, environnement, payload exemple, symptôme.
-- `deploymentInfo` : branche/commit déployé, timestamp, pipeline utilisée, URL de base.
-- `failures` : un élément par symptôme distinct (code HTTP, type erreur, nombre de fois). 
+- `context` : texte de 3 phrases au plus : microservice/API, endpoint, environnement,
+  branche/commit déployé et symptôme.
+- `failures` : un élément par symptôme distinct : `action` (endpoint ou opération),
+  `count` (nombre d'occurrences observées) et `error` (code HTTP ou message exact).
   Liste vide si aucune exécution observable.
-- `rootCauses` : une entrée par cause, avec preuves du ticket, du code, d'Azure. 
+- `rootCauses` : une entrée par cause : `title`, `status`, `bugEvidence` (ticket),
+  `codeEvidence` (code) et `azureEvidence` (déploiement, télémétrie).
   `status` = `confirmed` seulement si Azure ou code l'établit ; sinon `hypothesis`. 
   Si une preuve manque, l'indiquer. `fix` : correctif proposé **non appliqué**.
 - `codeReview` : fichiers du clone **réellement ouverts avec `view`** et ce qu'ils montrent. 

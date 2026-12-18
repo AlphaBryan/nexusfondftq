@@ -1109,8 +1109,9 @@ describe('pull requests à réviser', () => {
     ui.state.azureConnectionRevision = 'rev-91';
     ui.state.azure = { ...dashboard, pullRequests: [activePullRequest] };
     ui.renderOverview({ refresh: false });
-    expect(find(ui.root, (element) => element.attributes['aria-label'] === 'Compléter la PR… !91')).toBeDefined();
     const opener = find(ui.root, (element) => element.attributes['aria-label'] === 'Compléter la PR… !91')!;
+    expect(opener.attributes['data-action-icon']).toBe('merge');
+    expect(find(opener, (element) => element.tag === 'svg')?.attributes['aria-hidden']).toBe('true');
     opener.listeners.click!();
     const dialog = find(ui.root, (element) => element.className.includes('pr-completion-dialog'))!;
     await vi.waitFor(() => expect(find(dialog, (element) => element.tag === 'dl')).toBeDefined());
@@ -2024,7 +2025,7 @@ describe('aide et avis', () => {
     expect(helpDot(ui.root).hidden).toBe(false);
     expect(helpButton(ui.root).attributes['aria-label']).toContain('nouveautés à consulter');
     ui.navigate('help');
-    for (const [index, title] of ['Créer une sous-tâche et suivre les heures', 'Investiguer un bug Logic App', 'Vérifier un déploiement', 'Organiser mon calendrier'].entries()) {
+    for (const [index, title] of ['Créer une sous-tâche et suivre les heures', 'Investiguer un bug', 'Vérifier un déploiement', 'Organiser mon calendrier'].entries()) {
       const entry = topic(ui.root, title);
       entry.open = true;
       entry.listeners.toggle!();
